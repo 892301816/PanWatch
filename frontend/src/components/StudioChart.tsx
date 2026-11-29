@@ -126,10 +126,11 @@ export default function StudioChart({
       stopPropagation: () => void
     },
     key: string,
+    explicit?: HTMLElement | null,
   ) {
     event.preventDefault()
     event.stopPropagation()
-    const section = paneHosts.current.get(key)?.parentElement
+    const section = explicit ?? paneHosts.current.get(key)?.parentElement
     if (!section) return
     const startY = event.clientY
     const startH = section.getBoundingClientRect().height
@@ -165,6 +166,7 @@ export default function StudioChart({
   }
   // 指标浮层用 fixed 定位（图表区可滚动，absolute 会被裁掉）
   const legendAnchor = useRef<HTMLDivElement>(null)
+  const priceHost = useRef<HTMLDivElement>(null)
   const [popPos, setPopPos] = useState<{ top: number; left: number } | null>(null)
   // 点浮层外部 / 按 Esc 关闭
   useEffect(() => {
@@ -915,6 +917,8 @@ export default function StudioChart({
       {hint && <small>{hint}</small>}
       <div
         className="st-plot-wrap"
+        style={paneHeights['price'] ? { flex: '0 0 auto', height: paneHeights['price'] } : undefined}
+        ref={priceHost}
         onPointerMoveCapture={(e) => {
           if (e.pointerType === 'mouse' && touchDate) setTouchDate('')
         }}
@@ -1009,6 +1013,15 @@ export default function StudioChart({
           />
         )}
       </div>
+        <span
+          className="st-pane-resize st-price-resize"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整主图高度"
+          title="拖动调整主图高度，双击恢复自适应"
+          onPointerDown={(event) => startPaneDrag(event, 'price', priceHost.current)}
+          onDoubleClick={() => resetPane('price')}
+        />
       {computed
         .filter((s) => s.study.place === 'pane')
         .map((s) => (

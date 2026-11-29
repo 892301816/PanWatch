@@ -4151,3 +4151,33 @@
 .stm-sheet-list {
   padding-bottom: 8px;
 }
+
+/* 主图高度可拖拽：给定高度后图表容器随内容滚动，副图可以推到可视区下方 */
+.st-workbench .st-stage {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.st-workbench .st-stage > .st-chart {
+  min-height: min-content;
+}
+.st-price-resize {
+  flex: 0 0 auto;
+  height: 8px;
+  cursor: row-resize;
+  background: transparent;
+  position: relative;
+}
+.st-price-resize::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 42px;
+  height: 2px;
+  margin-left: -21px;
+  border-radius: 2px;
+  background: hsl(var(--border));
+}
+.st-price-resize:hover::after {
+  background: hsl(var(--primary));
+}
