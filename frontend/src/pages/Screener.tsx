@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import { CandleSpark, type SparkBar } from '@/components/CandleSpark'
+import SentimentTrend from '@/components/SentimentTrend'
 import {
   fetchAPI,
   screenerApi,
@@ -23,6 +24,8 @@ import {
   type ScreenerField,
   type ScreenerItem,
   type ScreenerMetaResponse,
+  type SentimentResponse,
+  type SentimentHistoryResponse,
   type ScreenerStrategy,
 } from '@panwatch/api'
 
@@ -180,10 +183,19 @@ export default function ScreenerPage() {
   const [groupMsg, setGroupMsg] = useState('')
 
   const [ladder, setLadder] = useState<LadderResponse | null>(null)
+  const [sentiment, setSentiment] = useState<SentimentResponse | null>(null)
+  const [sentimentHistory, setSentimentHistory] = useState<SentimentHistoryResponse | null>(null)
   const [ladderLoading, setLadderLoading] = useState(false)
   const [boards, setBoards] = useState<BoardItem[]>([])
   const [boardsLoading, setBoardsLoading] = useState(false)
   const [showStyleBoards, setShowStyleBoards] = useState(false)
+  const [boardSort, setBoardSort] = useState<'score' | 'limit_up'>('score')
+  const [boardQuery, setBoardQuery] = useState('')
+  const [topicAiOpen, setTopicAiOpen] = useState(false)
+  const [topicAiText, setTopicAiText] = useState('')
+  const [topicAiBusy, setTopicAiBusy] = useState(false)
+  const [topicAiDraft, setTopicAiDraft] = useState<{ name: string; concepts: string[]; note: string } | null>(null)
+  const [topicAiError, setTopicAiError] = useState('')
   // 连涨天梯的板块筛选（只显示该板块的涨停股）
   const [ladderConcept, setLadderConcept] = useState<string | null>(null)
   const [ladderSide, setLadderSide] = useState<'up' | 'down'>('up')
@@ -310,6 +322,30 @@ export default function ScreenerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  useEffect(() => {
+    if (view !== 'ladder' || ladderSide !== 'up') return
+    let alive = true
+    void screenerApi
+      .sentimentHistory(20)
+      .then((data) => {
+        if (alive) setSentimentHistory(data)
+      })
+      .catch(() => {
+        if (alive) setSentimentHistory(null)
+      })
+    void screenerApi
+      .sentiment()
+      .then((data) => {
+        if (alive) setSentiment(data)
+      })
+      .catch(() => {
+        if (alive) setSentiment(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [view, ladderSide, ladder?.trade_date])
+
   const loadLadder = useCallback((side: 'up' | 'down') => {
     setLadderLoading(true)
     setError('')
@@ -324,15 +360,27 @@ export default function ScreenerPage() {
     if (view === 'ladder' && !ladder) {
       loadLadder(ladderSide)
     }
-    if ((view === 'boards' || view === 'ladder') && !boards.length) {
+    if (view !== 'boards' && view !== 'ladder') return
+    let alive = true
+    const timer = setTimeout(() => {
       setBoardsLoading(true)
       screenerApi
-        .boards(undefined, 30)
-        .then((r) => setBoards(r.items))
-        .catch((e) => setError(e instanceof Error ? e.message : '板块加载失败'))
-        .finally(() => setBoardsLoading(false))
+        .boards(undefined, 24, showStyleBoards, boardSort, boardQuery.trim() || undefined)
+        .then((r) => {
+          if (alive) setBoards(r.items)
+        })
+        .catch((e) => {
+          if (alive) setError(e instanceof Error ? e.message : '板块加载失败')
+        })
+        .finally(() => {
+          if (alive) setBoardsLoading(false)
+        })
+    }, boardQuery ? 300 : 0)
+    return () => {
+      alive = false
+      clearTimeout(timer)
     }
-  }, [view, ladder, boards.length, ladderSide, loadLadder])
+  }, [view, ladder, ladderSide, loadLadder, boardSort, boardQuery, showStyleBoards])
 
   const switchLadderSide = (side: 'up' | 'down') => {
     if (side === ladderSide) return
@@ -1269,12 +1317,43 @@ export default function ScreenerPage() {
 
           {ladderSide === 'up' && boards.length > 0 && (
             <div className="card p-2 sm:p-3">
+                <div className="ml-auto flex items-center gap-2">
+                  <input
+                    value={boardQuery}
+                    onChange={(event) => setBoardQuery(event.target.value)}
+                    placeholder="搜索板块/题材"
+                    className="h-6 w-24 rounded-md border border-border bg-background px-2 text-[11px] outline-none focus:border-primary/60 sm:w-32"
+                  />
+                  <div className="flex overflow-hidden rounded-md border border-border text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setBoardSort('score')}
+                      className={'px-2 py-1 ' + (boardSort === 'score' ? 'bg-primary/15 font-medium text-primary' : 'text-muted-foreground')}
+                    >
+                      按强度
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBoardSort('limit_up')}
+                      className={'border-l border-border px-2 py-1 ' + (boardSort === 'limit_up' ? 'bg-primary/15 font-medium text-primary' : 'text-muted-foreground')}
+                    >
+                      按涨停数
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTopicAiOpen(true)}
+                    className="rounded-md border border-primary/40 px-2 py-1 text-[10px] text-primary"
+                  >
+                    AI 加题材
+                  </button>
+                </div>
               <div className="mb-2 flex items-center gap-2 px-1">
                 <div className="text-[11px] font-medium">今日强势板块</div>
                 <div className="text-[10px] text-muted-foreground">点击板块只看该板块的涨停股</div>
               </div>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-                {boards.slice(0, 6).map((b) => {
+                {boards.slice(0, 12).map((b) => {
                   const active = ladderConcept === b.name
                   return (
                     <button
@@ -1294,6 +1373,9 @@ export default function ScreenerPage() {
                         >
                           {b.name}
                         </span>
+                        {b.kind === 'topic' && (
+                          <span className="shrink-0 rounded bg-primary/12 px-1 text-[9px] text-primary">题材</span>
+                        )}
                         <span className="shrink-0 text-[10px] text-muted-foreground">{b.limit_up_count} 涨</span>
                       </div>
                       <div className="mt-1 flex items-center justify-between text-[10px]">
@@ -1309,6 +1391,36 @@ export default function ScreenerPage() {
             </div>
           )}
 
+          {ladderSide === 'up' && sentiment?.available && (
+            <div className="card mb-2 p-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[11px] text-muted-foreground">情绪温度</span>
+                  <strong className="text-2xl font-semibold tabular-nums">{sentiment.score ?? '--'}</strong>
+                  <span className={'rounded px-1.5 py-0.5 text-[11px] font-medium ' + (String(sentiment.stage).includes('退潮') ? 'bg-emerald-500/15 text-emerald-600' : String(sentiment.stage).includes('高潮') ? 'bg-red-500/15 text-red-600' : 'bg-amber-500/15 text-amber-600')}>
+                    {sentiment.stage}
+                  </span>
+                </div>
+                <div className="text-xs font-medium">{sentiment.verdict}</div>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-muted-foreground sm:grid-cols-3 lg:grid-cols-6">
+                <span>涨停 <b className="text-foreground">{sentiment.zt_count}</b> / 跌停 <b className="text-foreground">{sentiment.dt_count}</b></span>
+                <span>最高 <b className="text-foreground">{sentiment.max_height} 板</b></span>
+                <span>炸板率 <b className="text-foreground">{sentiment.zhaban_rate}%</b></span>
+                <span>昨涨停溢价 <b className="text-foreground">{sentiment.prev_zt_premium == null ? '--' : `${sentiment.prev_zt_premium > 0 ? '+' : ''}${sentiment.prev_zt_premium}%`}</b></span>
+                <span>晋级 1→2 <b className="text-foreground">{sentiment.promotion?.['1->2'] ?? '--'}%</b> · 2→3 <b className="text-foreground">{sentiment.promotion?.['2->3'] ?? '--'}%</b></span>
+                <span>断板 <b className="text-foreground">{sentiment.broken?.count ?? 0}</b> 只（均 {sentiment.broken?.avg_pct ?? '--'}%）</span>
+              </div>
+              {!!sentimentHistory?.points?.length && (
+                <SentimentTrend points={sentimentHistory.points} />
+              )}
+            {!!sentiment.reasons?.length && (
+                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+                  {sentiment.reasons.map((reason) => (<span key={reason}>· {reason}</span>))}
+                </div>
+              )}
+            </div>
+          )}
           <div className="card p-2">
             <div className="mb-1 flex flex-wrap items-center gap-2 px-1">
               <div className="text-[11px] font-medium">{ladderSide === 'down' ? '跌停梯队' : '涨停梯队'}</div>
@@ -1335,15 +1447,31 @@ export default function ScreenerPage() {
             )}
             {(ladder?.groups || []).map((g) => (
               <div key={g.level} className="grid grid-cols-[70px_1fr] gap-2 border-b py-2 last:border-0">
-                <div className="flex items-center justify-center rounded bg-muted/50 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                  {g.level}
+                <div className="flex flex-col items-center justify-center rounded bg-muted/50 px-1 text-amber-600 dark:text-amber-400">
+                  <span className="text-[11px] font-medium">{g.level}</span>
+                  {g.promotion != null && (
+                    <span
+                      className="text-[9px] text-muted-foreground"
+                      title={`今日 ${g.days} 板家数 ÷ 昨日 ${g.days - 1} 板家数`}
+                    >
+                      晋级 {g.promotion}%
+                    </span>
+                  )}
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                   {g.items.map((it) => (
                     <button
                       key={it.symbol}
                       onClick={() => void openLadderStock(it)}
-                      className="relative rounded-md border bg-background p-2 text-left transition hover:border-primary/40 active:border-primary/60"
+                      className={
+                    'relative rounded-md border bg-background p-2 text-left transition hover:border-primary/40 active:border-primary/60' +
+                    (it.broken ? ' border-dashed opacity-70' : '')
+                  }
+                  title={
+                    it.broken
+                      ? `昨日 ${it.broken_from || ''} 连板，今日断板（连板中断）`
+                      : undefined
+                  }
                     >
                       <span className="absolute right-2 top-1 text-[10px] text-muted-foreground">
                         {ladderDetailLoading === it.symbol ? (
@@ -1354,6 +1482,11 @@ export default function ScreenerPage() {
                       </span>
                       <div className="flex items-center gap-1 pr-10">
                         <span className="truncate text-xs font-semibold">{it.name}</span>
+                        {it.broken && (
+                          <span className="shrink-0 text-[11px] font-bold leading-none text-red-500" aria-label="断板">
+                            ×
+                          </span>
+                        )}
                         {it.source === 'local' && (
                           <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9px] text-amber-600">本地</span>
                         )}
@@ -1375,7 +1508,45 @@ export default function ScreenerPage() {
                           </span>
                         ))}
                       </div>
-                      {it.stat && <div className="mt-0.5 text-[10px] text-muted-foreground">{it.stat}</div>}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                    {it.broken && (
+                      <span
+                        className={
+                          'rounded px-1 text-[9px] ' +
+                          (it.broken_reason === 'abnormal'
+                            ? 'bg-amber-500/15 text-amber-600'
+                            : 'bg-red-500/12 text-red-500')
+                        }
+                        title={
+                          it.broken_reason === 'abnormal'
+                            ? `昨日距监管异动 ${it.broken_room ?? '--'}%，属监管停板`
+                            : '非监管原因断板'
+                        }
+                      >
+                        昨日 {it.broken_from || ''} 板
+                        {it.broken_reason === 'abnormal' ? '异动停板' : '情绪断板'}
+                      </span>
+                    )}
+                    {it.abnormal_hit ? (
+                      <span className="rounded bg-red-500/15 px-1 text-[9px] font-medium text-red-600">已触发异动</span>
+                    ) : it.abnormal_room != null ? (
+                      <span
+                        className={
+                          'rounded px-1 text-[9px] ' +
+                          ((it.abnormal_room ?? 99) <= 5
+                            ? 'bg-amber-500/15 font-medium text-amber-600'
+                            : 'bg-muted/60 text-muted-foreground')
+                        }
+                        title={
+                          `近3日累计偏离 ${it.abnormal_deviation?.toFixed(2) ?? '--'}%，` +
+                          `阈值 ${it.abnormal_threshold ?? '--'}%，再涨 ${it.abnormal_room.toFixed(2)}% 触发`
+                        }
+                      >
+                        距异动 {it.abnormal_room.toFixed(1)}%
+                      </span>
+                    ) : null}
+                    {it.stat && <span className="text-[10px] text-muted-foreground">{it.stat}</span>}
+                  </div>
                     </button>
                   ))}
                 </div>
@@ -1383,6 +1554,85 @@ export default function ScreenerPage() {
             ))}
             {ladder && !ladder.groups.length && (
               <div className="py-16 text-center text-xs text-muted-foreground">{ladderSide === 'down' ? '暂无跌停数据' : '暂无涨停数据'}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+
+      {topicAiOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-label="AI 新增题材">
+          <div className="w-full max-w-lg rounded-xl border border-border bg-card p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-sm font-medium">AI 新增题材</h3>
+              <button type="button" className="text-xs text-muted-foreground" onClick={() => setTopicAiOpen(false)}>
+                关闭
+              </button>
+            </div>
+            <p className="mb-2 text-[11px] text-muted-foreground">
+              描述一个题材，AI 会给出题材名与对应的概念板块，确认后保存。例：「光刻机国产替代」「AI 医疗」「智能电网」。
+            </p>
+            <textarea
+              value={topicAiText}
+              onChange={(event) => setTopicAiText(event.target.value)}
+              rows={3}
+              placeholder="例如：低空经济里的 eVTOL 整机与空管"
+              className="w-full rounded-md border border-border bg-background p-2 text-xs outline-none focus:border-primary/60"
+            />
+            <div className="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={topicAiBusy || !topicAiText.trim()}
+                onClick={async () => {
+                  setTopicAiBusy(true)
+                  setTopicAiError('')
+                  setTopicAiDraft(null)
+                  try {
+                    const draft = await screenerApi.aiTopic(topicAiText.trim())
+                    setTopicAiDraft({ name: draft.name, concepts: draft.concepts, note: draft.note })
+                  } catch (error) {
+                    setTopicAiError(error instanceof Error ? error.message : 'AI 生成失败')
+                  } finally {
+                    setTopicAiBusy(false)
+                  }
+                }}
+                className="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50"
+              >
+                {topicAiBusy ? '生成中…' : '生成题材草案'}
+              </button>
+              {topicAiError && <span className="text-[11px] text-red-500">{topicAiError}</span>}
+            </div>
+            {topicAiDraft && (
+              <div className="mt-3 rounded-lg border border-border p-2">
+                <div className="text-xs font-medium">{topicAiDraft.name || '（未命名）'}</div>
+                {topicAiDraft.note && <div className="mt-0.5 text-[10px] text-muted-foreground">{topicAiDraft.note}</div>}
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {topicAiDraft.concepts.map((name) => (
+                    <span key={name} className="rounded bg-muted/60 px-1 text-[10px]">{name}</span>
+                  ))}
+                  {!topicAiDraft.concepts.length && (
+                    <span className="text-[10px] text-red-500">没有匹配到概念，换个说法再试</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={!topicAiDraft.name || !topicAiDraft.concepts.length}
+                  onClick={async () => {
+                    try {
+                      await screenerApi.saveTopic(topicAiDraft.name, topicAiDraft.concepts)
+                      setTopicAiOpen(false)
+                      setTopicAiDraft(null)
+                      setTopicAiText('')
+                      window.location.reload()
+                    } catch (error) {
+                      setTopicAiError(error instanceof Error ? error.message : '保存失败')
+                    }
+                  }}
+                  className="mt-2 rounded-md border border-primary/40 px-3 py-1.5 text-xs text-primary disabled:opacity-50"
+                >
+                  保存题材
+                </button>
+              </div>
             )}
           </div>
         </div>

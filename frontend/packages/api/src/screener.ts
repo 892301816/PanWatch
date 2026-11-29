@@ -114,6 +114,16 @@ export interface LadderItem {
   stat: string
   seal_fund: number | null
   break_count: number
+  /** 昨日涨停、今日未涨停：板位记在「昨日板数+1」并打 × */
+  broken?: boolean
+  broken_from?: number
+  broken_reason?: 'abnormal' | 'emotion' | ''
+  broken_room?: number | null
+  /** 距监管异动的涨幅空间（近3日累计偏离，主板20%/创业板30%） */
+  abnormal_threshold?: number | null
+  abnormal_deviation?: number | null
+  abnormal_room?: number | null
+  abnormal_hit?: boolean | null
   source?: 'eastmoney' | 'local' | string
   fields_complete?: boolean
   confirmed_local?: boolean
@@ -123,7 +133,7 @@ export interface LadderItem {
 export interface LadderResponse {
   trade_date: string
   stats: { trade_date: string; limit_up: number; limit_down: number; limit_down_source?: string; max_days: number }
-  groups: Array<{ level: string; days: number; items: LadderItem[] }>
+  groups: Array<{ level: string; days: number; promotion?: number | null; items: LadderItem[] }>
   filter?: { concept: string | null; count: number; max_days: number }
   concept_index_ready: boolean
   source?: 'eastmoney' | 'eastmoney+local' | 'local' | string
@@ -133,6 +143,8 @@ export interface LadderResponse {
 }
 
 export interface BoardItem {
+  kind?: 'concept' | 'topic'
+  concepts?: string[]
   code: string
   name: string
   change_pct: number | null
@@ -165,6 +177,10 @@ const json = (body: unknown): RequestInit => ({
 })
 
 export const screenerApi = {
+  sentimentHistory: (days = 20) =>
+    fetchAPI<SentimentHistoryResponse>(`/screener/sentiment/history?days=${days}`),
+  sentiment: (date?: string) =>
+    fetchAPI<SentimentResponse>(`/screener/sentiment${date ? `?date=${encodeURIComponent(date)}` : ''}`),
   meta: () => fetchAPI<ScreenerMetaResponse>('/screener/meta'),
 
   run: (payload: {
@@ -199,8 +215,9 @@ export const screenerApi = {
     return fetchAPI<LadderResponse>(query ? `/screener/ladder/down?${query}` : '/screener/ladder/down')
   },
 
-  boards: (date?: string, limit = 30, includeStyle = false) => {
-    const qs = new URLSearchParams({ limit: String(limit) })
+  boards: (date?: string, limit = 30, includeStyle = false, sort: 'score' | 'limit_up' = 'score', q?: string) => {
+    const qs = new URLSearchParams({ limit: String(limit), sort })
+    if (q) qs.set('q', q)
     if (date) qs.set('date', date)
     if (includeStyle) qs.set('include_style', 'true')
     return fetchAPI<{ trade_date: string; items: BoardItem[]; error?: string }>(
@@ -209,6 +226,25 @@ export const screenerApi = {
   },
 
   /** 今日概念名候选(条件编辑器用) */
+  topics: () =>
+    fetchAPI<{ items: Array<{ name: string; concepts: string[]; user: boolean }>; concept_total: number }>(
+      '/screener/topics'
+    ),
+  aiTopic: (text: string, modelId?: number) =>
+    fetchAPI<{ name: string; keywords: string[]; concepts: string[]; matched: number; note: string }>(
+      '/screener/topics/ai',
+      { method: 'POST', body: JSON.stringify({ text, model_id: modelId ?? null }), timeoutMs: 90000 }
+    ),
+  saveTopic: (name: string, concepts: string[]) =>
+    fetchAPI<{ name: string; concepts: string[]; saved: boolean }>('/screener/topics', {
+      method: 'POST',
+      body: JSON.stringify({ name, concepts }),
+    }),
+  deleteTopic: (name: string) =>
+    fetchAPI<{ name: string; removed: boolean }>(`/screener/topics/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
   concepts: () =>
     fetchAPI<{ trade_date: string; items: Array<{ name: string; rank: number }>; source: string }>(
       '/screener/concepts',
@@ -238,4 +274,52 @@ export const screenerApi = {
 
   deleteRule: (id: number) =>
     fetchAPI<{ deleted: number }>(`/screener/rules/${id}`, { method: 'DELETE' }),
+}
+
+
+export interface SentimentResponse {
+  trade_date: string
+  available: boolean
+  zt_count?: number
+  zb_count?: number
+  dt_count?: number
+  max_height?: number
+  zhaban_rate?: number
+  prev_zt_premium?: number | null
+  promotion?: Record<string, number | null>
+  broken?: { count: number; avg_pct: number | null; limit_down: number }
+  leader?: {
+    symbol: string | null
+    name: string
+    height: number
+    status: 'limit_up' | 'broken' | 'unknown'
+    reason?: string
+    abnormal_room?: number | null
+  }
+  relay?: { concept: string; today_zt: number; prev_zt: number; new_two_board: number }
+  score?: number
+  stage?: string
+  verdict?: string
+  reasons?: string[]
+}
+
+
+export interface SentimentHistoryPoint {
+  trade_date: string
+  score: number
+  stage: string
+  zt_count: number
+  dt_count: number
+  max_height: number
+  zhaban_rate: number
+  premium: number | null
+  broken_count: number
+  promotion_1_2: number | null
+  promotion_2_3: number | null
+}
+
+export interface SentimentHistoryResponse {
+  trade_date: string
+  days: number
+  points: SentimentHistoryPoint[]
 }
