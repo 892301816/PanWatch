@@ -61,6 +61,9 @@ class Bar:
     adjustment: str = "unknown"
     amount: float | None = None
     raw_close: float | None = None
+    raw_open: float | None = None
+    raw_high: float | None = None
+    raw_low: float | None = None
     turnover_rate: float | None = None
     price_limit_pct: float | None = None
     limit_up_locked: float | None = None
@@ -108,7 +111,22 @@ def load_bars(
     symbol = str(symbol or "").strip()
     db = SessionLocal()
     try:
-        for table in ("daily_bars_qfq", "daily_bars"):
+        # 选择更"新鲜"的数据表：前复权表若长期未同步，会读出旧数据
+        # （本地曾出现 qfq 停在 11-06、raw 已到 11-27 的情况）
+        order = ["daily_bars_qfq", "daily_bars"]
+        latest = {}
+        for table in order:
+            try:
+                latest[table] = db.execute(
+                    text(f"SELECT MAX(trade_date) FROM {table} WHERE symbol = :symbol"),
+                    {"symbol": symbol},
+                ).scalar()
+            except Exception:  # noqa: BLE001
+                latest[table] = None
+        qfq_latest, raw_latest = latest.get("daily_bars_qfq"), latest.get("daily_bars")
+        if raw_latest and (not qfq_latest or str(raw_latest) > str(qfq_latest)):
+            order = ["daily_bars", "daily_bars_qfq"]
+        for table in order:
             try:
                 rows = db.execute(
                     text(
@@ -134,11 +152,13 @@ def load_bars(
                     if c is not None and float(c) > 0
                 ]
                 # Extra inputs retain their real date; never fill historical gaps with today's snapshot.
-                extra = db.execute(text('SELECT d.trade_date,d.amount,d.close,s.turnover_rate FROM daily_bars d LEFT JOIN screener_snapshots s ON s.symbol=d.symbol AND s.trade_date=d.trade_date AND s.market=\'CN\' WHERE d.symbol=:symbol'), {'symbol':symbol}).fetchall()
-                by_date = {str(d):(a,c,t) for d,a,c,t in extra}
+                extra = db.execute(text('SELECT d.trade_date,d.open,d.high,d.low,d.amount,d.close,s.turnover_rate FROM daily_bars d LEFT JOIN screener_snapshots s ON s.symbol=d.symbol AND s.trade_date=d.trade_date AND s.market=\'CN\' WHERE d.symbol=:symbol'), {'symbol':symbol}).fetchall()
+                by_date = {str(d):(o,h,l,a,c,t) for d,o,h,l,a,c,t in extra}
                 for bar in result:
                     values=by_date.get(bar.date)
-                    if values:bar.amount,bar.raw_close,bar.turnover_rate=values
+                    if values:
+                        bar.amount, bar.raw_close, bar.turnover_rate = values[3], values[4], values[5]
+                        bar.raw_open, bar.raw_high, bar.raw_low = values[0], values[1], values[2]
                 from src.modules.strategy.data_capabilities import attach_references
                 return attach_references(db,symbol,result)
     finally:
@@ -293,6 +313,28 @@ def _affordable_fill(cost: CostModel, cash: float, price: float, lot_size: int):
     return result
 
 
+def _exec_open(bar) -> float:
+    """撮合用的开盘价：优先原始价（不复权），缺失时回退。"""
+    value = getattr(bar, "raw_open", None)
+    return float(value) if value else float(bar.open)
+
+
+def _exec_high(bar) -> float:
+    value = getattr(bar, "raw_high", None)
+    return float(value) if value else float(bar.high)
+
+
+def _exec_low(bar) -> float:
+    value = getattr(bar, "raw_low", None)
+    return float(value) if value else float(bar.low)
+
+
+def _exec_close(bar) -> float:
+    """撮合/估值用的收盘价：优先原始价（不复权）。"""
+    value = getattr(bar, "raw_close", None)
+    return float(value) if value else float(bar.close)
+
+
 def _execution_failure(bar: Bar, previous_close: float, side: str, limit_pct: float) -> tuple[str, str] | None:
     if not math.isfinite(bar.volume) or bar.volume <= 0:
         return "suspended_or_zero_volume", "停牌或成交量为零，保守视为未成交"
@@ -301,14 +343,23 @@ def _execution_failure(bar: Bar, previous_close: float, side: str, limit_pct: fl
         return "invalid_ohlc", "开高低收行情缺失或无效，未成交"
     if bar.high < max(bar.open, bar.close, bar.low) or bar.low > min(bar.open, bar.close, bar.high):
         return "invalid_ohlc", "开高低收关系异常，未成交"
+    # 原始价（不复权）存在时同样校验，避免撮合用脏数据
+    raw_prices = [
+        value
+        for value in (getattr(bar, 'raw_open', None), getattr(bar, 'raw_high', None),
+                      getattr(bar, 'raw_low', None), getattr(bar, 'raw_close', None))
+        if value is not None
+    ]
+    if any(not math.isfinite(float(value)) or float(value) <= 0 for value in raw_prices):
+        return "invalid_ohlc", "原始行情缺失或无效，未成交"
     if previous_close <= 0:
         return "missing_previous_close", "缺少昨收，无法核验涨跌停"
     # Ordinary A-share limits are quoted to one fen; use decimal half-up rounding.
     upper = float((Decimal(str(previous_close)) * (Decimal(1) + Decimal(str(limit_pct)))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     lower = float((Decimal(str(previous_close)) * (Decimal(1) - Decimal(str(limit_pct)))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    if side == "buy" and bar.open >= upper - 1e-8:
+    if side == "buy" and _exec_open(bar) >= upper - 1e-8:
         return "limit_up", "开盘达到涨停价，日线无法验证排队成交，保守不买入"
-    if side == "sell" and bar.open <= lower + 1e-8:
+    if side == "sell" and _exec_open(bar) <= lower + 1e-8:
         return "limit_down", "开盘达到跌停价，日线无法验证排队成交，保守不卖出"
     return None
 
@@ -489,21 +540,21 @@ def run_single_backtest(
             order = pending
             pending = None
             order["execution_date"] = bar.date
-            failure = _execution_failure(bar, bars[index - 1].close, order["side"], limit_pct)
+            failure = _execution_failure(bar, _exec_close(bars[index - 1]), order["side"], limit_pct)
             fill = None
             if failure is None and order["side"] == "buy" and shares == 0:
-                fill = _affordable_fill(cost, cash, bar.open, lot_size)
+                fill = _affordable_fill(cost, cash, _exec_open(bar), lot_size)
                 if fill is None:
                     failure = ("insufficient_cash_for_lot", f"扣除费用与滑点后不足买入 {lot_size} 股，未成交")
             elif failure is None and order["side"] == "sell" and shares > 0:
                 if index <= entry_index:
                     failure = ("t_plus_one", "当日买入不能当日卖出")
                 else:
-                    fill = cost.fill("sell", bar.open, shares)
+                    fill = cost.fill("sell", _exec_open(bar), shares)
             if fill is not None:
                 order.update({
                     "status": "filled", "quantity": fill.quantity,
-                    "reference_price": bar.open, "fill_price": fill.fill_price,
+                    "reference_price": _exec_open(bar), "fill_price": fill.fill_price,
                     "gross": fill.gross, "cash_delta": fill.cash_delta,
                     "cash_before": round(cash, 4), "fees": _fee_evidence(fill),
                 })
@@ -561,17 +612,17 @@ def run_single_backtest(
                     orders.append(candidate)
                 else:
                     pending = candidate
-        equity = cash + shares * bar.close
-        curve.append({"date": bar.date, "close": bar.close, "equity": equity, "cash": cash, "shares": shares})
+        equity = cash + shares * _exec_close(bar)
+        curve.append({"date": bar.date, "close": _exec_close(bar), "equity": equity, "cash": cash, "shares": shares})
     if pending is not None:
         pending.update({"status": "unfilled", "reason_code": "no_next_bar", "reason": "区间已结束，没有下一根可执行日线"})
         orders.append(pending)
 
     last = bars[last_index]
-    equity = cash + shares * last.close
+    equity = cash + shares * _exec_close(last)
     period_bars = [bars[index] for index in period]
-    base_close = bars[first].close
-    buy_hold = (last.close / base_close - 1) * 100
+    base_close = _exec_close(bars[first])
+    buy_hold = (_exec_close(last) / base_close - 1) * 100
     buy_dates = {order["execution_date"] for order in orders if order["status"] == "filled" and order["side"] == "buy"}
     sell_dates = {order["execution_date"] for order in orders if order["status"] == "filled" and order["side"] == "sell"}
     curve_out = [
@@ -598,8 +649,8 @@ def run_single_backtest(
         open_position = {
             "entry_signal_date": entry_order["signal_date"], "entry_date": entry_order["execution_date"],
             "entry_price": entry_order["fill_price"], "quantity": shares,
-            "invested": round(-entry_order["cash_delta"], 4), "market_value": round(shares * last.close, 4),
-            "unrealized_pnl": round(shares * last.close + entry_order["cash_delta"], 4),
+            "invested": round(-entry_order["cash_delta"], 4), "market_value": round(shares * _exec_close(last), 4),
+            "unrealized_pnl": round(shares * _exec_close(last) + entry_order["cash_delta"], 4),
             "fees": entry_order["fees"], "trigger_conditions": entry_order["conditions"],
         }
     return {

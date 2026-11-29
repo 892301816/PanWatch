@@ -241,6 +241,93 @@ def sync_symbols(
     return {"symbols": len(symbols), "rows": written, "failed": failed}
 
 
+def sync_incremental(
+    *,
+    history_days: int = 1095,
+    window_days: int = 10,
+    workers: int = 8,
+    factor_tolerance: float = 0.001,
+) -> dict:
+    """智能增量同步前复权日K。
+
+    规则：
+    - 该股没有前复权数据          → 全量拉 history_days（默认 3 年）
+    - 前复权最新日期落后于原始日线 → 只拉最近 window_days（覆盖停牌/缺口）
+    - 检测到除权（复权因子跳变）   → 该股全量重算
+    - 已经是最新且因子稳定        → 跳过
+    """
+    from sqlalchemy import text as _text
+
+    db = SessionLocal()
+    latest: dict[str, dict] = {}
+    try:
+        db_rows = db.execute(_text(
+            "SELECT symbol, trade_date, close FROM ("
+            "  SELECT symbol, trade_date, close,"
+            "         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) rn"
+            "  FROM daily_bars"
+            ") WHERE rn <= 2"
+        )).fetchall()
+        raw_last: dict[str, list[tuple[str, float]]] = {}
+        for symbol, day, close in db_rows:
+            raw_last.setdefault(str(symbol), []).append((str(day), float(close or 0)))
+
+        db_rows = db.execute(_text(
+            "SELECT symbol, trade_date, close FROM ("
+            "  SELECT symbol, trade_date, close,"
+            "         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) rn"
+            "  FROM daily_bars_qfq"
+            ") WHERE rn <= 2"
+        )).fetchall()
+        qfq_last: dict[str, list[tuple[str, float]]] = {}
+        for symbol, day, close in db_rows:
+            qfq_last.setdefault(str(symbol), []).append((str(day), float(close or 0)))
+        latest = {"raw": raw_last, "qfq": qfq_last}
+    finally:
+        db.close()
+
+    full: list[str] = []
+    window: list[str] = []
+    for symbol, raws in latest["raw"].items():
+        if not raws:
+            continue
+        qfqs = latest.get("qfq", {}).get(symbol) or []
+        if not qfqs:
+            full.append(symbol)
+            continue
+        raw_day, raw_close = raws[0]
+        qfq_day, qfq_close = qfqs[0]
+        if qfq_day < raw_day:
+            window.append(symbol)
+            continue
+        # 除权检测：最新一天 raw/qfq 比值应与前一天一致（前复权锚定最新价，比值≈1）
+        if len(qfqs) >= 2 and len(raws) >= 2 and qfq_close > 0 and raw_close > 0:
+            # 只有两表"同一天"都有数据时才能比较因子（停牌股日期会错位，不能据此判除权）
+            raw_prev = dict(raws).get(raws[1][0])
+            qfq_prev = dict(qfqs).get(raws[1][0])
+            if raw_prev and qfq_prev and raw_prev > 0 and qfq_prev > 0:
+                f_now = raw_close / qfq_close
+                f_prev = raw_prev / qfq_prev
+                if f_prev > 0 and abs(f_now / f_prev - 1) > factor_tolerance:
+                    full.append(symbol)
+    result = {"full": 0, "window": 0, "rows": 0, "failed": 0}
+    if full:
+        done = sync_symbols(full, days=history_days, workers=workers)
+        result["full"] = done["symbols"]
+        result["rows"] += done["rows"]
+        result["failed"] += done["failed"]
+    if window:
+        done = sync_symbols(window, days=window_days, workers=workers)
+        result["window"] = done["symbols"]
+        result["rows"] += done["rows"]
+        result["failed"] += done["failed"]
+    logger.info(
+        f"[前复权] 智能增量: 全量 {result['full']} 只 / 增量 {result['window']} 只 / "
+        f"写入 {result['rows']} 行 / 失败 {result['failed']} 只"
+    )
+    return result
+
+
 def sync_all(*, days: int = 260, workers: int = 6, only_missing: bool = True) -> dict:
     """同步全市场(以 daily_bars 里的代码为准)。
 

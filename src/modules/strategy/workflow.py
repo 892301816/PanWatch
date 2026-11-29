@@ -25,6 +25,31 @@ def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
+def normalize_boolean_conditions(rows):
+    from src.modules.strategy.patterns import FIELD_MAP
+
+    if not isinstance(rows, list):
+        return rows
+    fixed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            fixed.append(row)
+            continue
+        field = FIELD_MAP.get(row.get("field"))
+        if field and field.get("kind") == "boolean":
+            value = row.get("value")
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else 0
+            if isinstance(value, str):
+                value = 1 if value.strip().lower() in ("1", "true", "yes", "是") else 0
+            else:
+                value = 1 if value else 0
+            fixed.append({**row, "op": "eq", "value": value})
+        else:
+            fixed.append(row)
+    return fixed
+
+
 def validate_rules(payload: dict) -> dict:
     """Reject invalid/unknown rules, especially avoid rules: never silently drop them."""
     scope = str(payload.get("scope") or "stock")
@@ -140,17 +165,32 @@ async def generate_draft(db: Session, payload: dict) -> dict:
     if not text:
         raise ValueError("请描述策略想法")
     system = (
-        "把用户想法整理成交易策略草稿，不建议买卖，不应用策略。只输出JSON对象："
-        '{"name":"名称","buy":[],"sell":[],"avoid":[],"note":"不能执行的背景解释","questions":[]}。'
-        "每条条件必须是{field,op,value}；可用{field:'__group__',op:'eq',value:1,logic:'all'或'any',children:[]}表达条件组。offset为历史交易日偏移，consecutive为连续满足交易日。"
-        "config.execution支持stop_loss_pct(负百分数)、take_profit_pct(正百分数)、max_hold_days(整数)。比值单位ratio输入0.05表示5%，%单位输入5。"
+        "把用户的想法整理成交易策略草稿，不建议买卖、不应用策略。只输出 JSON 对象："
+        '{"name":"名称","buy":[],"sell":[],"avoid":[],"note":"默认假设","questions":[]}。'
+        "每条条件必须是 {field,op,value}；可用 {field:'__group__',op:'eq',value:1,logic:'all'|'any',children:[]} 表达条件组。"
+        "offset 为历史交易日偏移，consecutive 为连续满足交易日。"
+        "config.execution 支持 stop_loss_pct(负百分数)、take_profit_pct(正百分数)、max_hold_days(整数)。比值单位 ratio 输入 0.05 表示 5%；% 单位输入 5。"
         "只允许以下字段及数字阈值：" + json.dumps([{k:f[k] for k in ('key','label','unit') if k in f} for f in FEATURES if f['key'] not in ('template_entry','template_exit')], ensure_ascii=False) +
-        "；op只允许eq/ne/gt/gte/lt/lte/between/in/not_in。buy全部满足，sell或avoid任一满足。"
-        "严格区分近N日涨跌与持仓盈亏。缺少字段或阈值、账户仓位、止损成本、情绪描述等不能执行的语义，"
-        "必须逐条加入questions，不能悄悄忽略、近似成别的指标或放进备注就当已实现。备注不是执行规则。"
-        "对模糊阈值向用户提问，不擅自发明。不要输出Python或可执行代码。"
+        "；op 只允许 eq/ne/gt/gte/lt/lte/between/in/not_in。buy 全部满足，sell 或 avoid 任一满足。"
+        "【重要】用户想要的东西通常很简单，不要把它复杂化："
+        "1) 能用常识默认值解决的，一律不提问，直接把默认写进 note，格式为「默认假设：A、B、C」。"
+        "   常用默认：价格用收盘价；周期用交易日；卖出为全部卖出；单票全仓；涨停按所属板块涨跌幅判定；"
+        "   「放量」用量能比(5日) ≥ 2；「高开低走」用 放量高开低走(当日)=1；「回调不超过涨停的4%」用 当日回撤幅度 ≤ 4。"
+        "2) buy 只生成 2-5 条最必要的条件，不要为每个细节单开一条，也不要把同一条件拆成多条。"
+        "3) questions 最多 3 条，且只允许问「现有字段完全无法表达」的语义（例如需要账户仓位、需要分时数据）。"
+        "   表达模糊但有合理默认的，放进 note 的默认假设，不要提问。"
+        "4) 严禁编造字段；字段清单里没有的概念要么用最接近的字段加默认假设，要么进 questions。"
+        "5) 如果用户描述里的关键概念在字段清单中不存在，但可以用「已有字段 + 表达式」表达，可以在 JSON 顶层附加 \"field_proposals\":[{\"key\":\"snake_case\",\"label\":\"中文名\",\"unit\":\"%\",\"expr\":\"表达式\"}]（最多 3 条），供用户一键注册；表达式只能引用已有字段和 last_when/bars_since/where/roll_mean 等内置函数。"
+        "6) 不要输出 Python 或可执行代码。"
     )
-    content = await asyncio.wait_for(get_configured_failover_client(db, payload.get("model_id")).chat(system, text[:12000], temperature=0.1), timeout=40)
+    # 生成完整 JSON 通常需要 30-60 秒，40 秒会频繁超时；默认放宽到 180 秒
+    import os
+
+    timeout_s = float(os.environ.get("AI_DRAFT_TIMEOUT", "180"))
+    content = await asyncio.wait_for(
+        get_configured_failover_client(db, payload.get("model_id")).chat(system, text[:12000], temperature=0.1),
+        timeout=timeout_s,
+    )
     raw = (content or "").strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
@@ -160,6 +200,10 @@ async def generate_draft(db: Session, payload: dict) -> dict:
             raise ValueError()
     except (ValueError, TypeError):
         result = {"buy": [], "sell": [], "avoid": [], "questions": ["AI 未返回可验证规则，请手工填写条件或重试。"]}
+    proposals = result.pop("field_proposals", None)
+    if not isinstance(proposals, list):
+        proposals = []
+    proposals = [p for p in proposals if isinstance(p, dict) and p.get("key") and p.get("expr")][:3]
     questions = result.get("questions") if isinstance(result.get("questions"), list) else ["AI 返回的问题格式异常，请核对所有原始要求。"]
     draft = {**result, "draft_id": payload.get("draft_id"), "expected_hash": expected_hash, "scope": payload.get("scope", "stock"), "symbol": payload.get("symbol", ""), "market": payload.get("market", "CN"), "timing": "completed_daily", "source_text": text, "questions": questions}
     try:
@@ -167,7 +211,10 @@ async def generate_draft(db: Session, payload: dict) -> dict:
     except ValueError as exc:
         draft.update(buy=[], sell=[], avoid=[], questions=questions + [str(exc)])
     db.expire_all()
-    return save_draft(db, draft)
+    saved = save_draft(db, draft)
+    if isinstance(saved, dict) and proposals:
+        saved["field_proposals"] = proposals
+    return saved
 
 
 def load_quote_snapshots(symbols: list[tuple[str, str]]) -> dict:

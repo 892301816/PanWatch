@@ -62,11 +62,28 @@ _QFQ_JOB_ID = "dataset-qfq-sync"
 
 
 def _qfq_job() -> None:
-    """收盘后补前复权日K(技术指标用),失败不影响主同步。"""
-    from src.platform.dataset import qfq
+    """收盘后补前复权日K(技术指标用),失败不影响主同步。
 
+    要求：
+    1. 必须等主同步落库完成（qfq 依赖 daily_bars 的最新数据）
+    2. 必须用 only_missing=False —— 默认的 only_missing=True 只补"整只股票缺失"，
+       已存在 qfq 数据的股票永远不会更新到最新交易日（曾导致 qfq 停在 3 周前）
+    """
+    import time
+
+    from src.platform.dataset import qfq, sync as sync_service
+
+    deadline = time.time() + 45 * 60
+    while time.time() < deadline:
+        try:
+            if not sync_service.get_progress().get("running"):
+                break
+        except Exception:  # noqa: BLE001
+            break
+        time.sleep(15)
     try:
-        qfq.sync_all(days=260)
+        # 智能增量：正常情况下每只股票只补最新几根，只有缺数据/除权才整段重算
+        qfq.sync_incremental(history_days=1095, window_days=10)
     except Exception:  # noqa: BLE001
         logger.exception("[数据集] 前复权同步失败")
 

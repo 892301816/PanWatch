@@ -41,9 +41,11 @@ def normalize_config(config):
     if set(config)-{'template_id','template_ref','mode','legacy_script','params','execution','scoring','directions','factor_version'}:raise ValueError('策略配置包含不支持的字段')
     if config.get('factor_version') not in (None,CATALOG['version']):raise ValueError('公式版本不受支持，请保留旧报告并重新核对策略')
     if config.get('factor_version'):out['factor_version']=config['factor_version']
-    template=config.get('template_id')
+    template=config.get('template_id') or config.get('template_ref')
     if template:
         if template not in TEMPLATES:raise ValueError('未知策略模板')
+        out['template_id']=template
+        out['template_ref']=template
         spec=TEMPLATES[template];params={}
         if set(config.get('params',{}))-{p['id'] for p in spec.get('params',[])}:raise ValueError('模板参数包含未知字段')
         for p in spec.get('params',[]):

@@ -18,6 +18,7 @@ from datetime import date
 from sqlalchemy.orm import Session
 
 from src.modules.strategy.backtest.single import Bar, _match, load_bars
+from src.modules.strategy.chart_script import attach_factor_fields
 from src.modules.strategy.patterns import (
     FEATURES,
     VALID_FIELDS,
@@ -184,7 +185,43 @@ def list_playbooks(db: Session | None = None) -> dict:
 
 def presets() -> dict:
     """策略模板目录(含字段目录)。"""
+    try:
+        from src.modules.strategy import custom_fields as _cf
+
+        _db = SessionLocal()
+        try:
+            _cf.register(_cf.load_definitions(_db))
+        finally:
+            _db.close()
+    except Exception:  # noqa: BLE001
+        pass
     return {"presets": PRESETS, "fields": FEATURES}
+
+
+def _normalize_boolean_rows(rows):
+    """布尔字段：op 统一为 eq，value 统一为 0/1（用户选"是/否"即 1/0）。"""
+    if not isinstance(rows, list):
+        return rows
+    from src.modules.strategy.patterns import FIELD_MAP
+
+    fixed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            fixed.append(row)
+            continue
+        field = FIELD_MAP.get(row.get("field"))
+        if field and field.get("kind") == "boolean":
+            value = row.get("value")
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else 0
+            if isinstance(value, str):
+                value = 1 if value.strip().lower() in ("1", "true", "yes", "是") else 0
+            else:
+                value = 1 if value else 0
+            fixed.append({**row, "op": "eq", "value": value})
+        else:
+            fixed.append(row)
+    return fixed
 
 
 def _upsert(
@@ -210,9 +247,9 @@ def _upsert(
         _cfg['mode'] = 'conditions'
     _cfg.setdefault('mode', 'conditions' if _has_cond else 'script')
     row.policy_config = _cfg
-    row.buy_conditions = _clean(payload.get("buy"))
-    row.sell_conditions = _clean(payload.get("sell"))
-    row.avoid_conditions = _clean(payload.get("avoid"))
+    row.buy_conditions = _clean(_normalize_boolean_rows(payload.get("buy")))
+    row.sell_conditions = _clean(_normalize_boolean_rows(payload.get("sell")))
+    row.avoid_conditions = _clean(_normalize_boolean_rows(payload.get("avoid")))
     row.note = str(payload.get("note") or "")
     row.enabled = bool(payload.get("enabled", True))
     db.flush()
@@ -459,6 +496,7 @@ def check_symbol(
     from src.modules.strategy.factor_engine import field_rows
     from src.modules.strategy.template_runtime import attach
     rows=[compute_features(bars,i,False) for i in range(len(bars))]
+    attach_factor_fields(rows, bars)
     if config or any('tf_' in str(c) for c in buy+sell+avoid):
         for row,values in zip(rows,field_rows(bars)):
             for key,value in values.items():

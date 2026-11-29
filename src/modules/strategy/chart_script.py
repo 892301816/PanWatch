@@ -182,12 +182,38 @@ def apply_paired_markers(rows, buy, sell, avoid):
             row['template_entry'] = row['template_exit'] = None
     return rows
 
+def attach_factor_fields(rows, bars):
+    """把因子引擎的 tf_* 字段并入行情行。
+
+    ``compute_features(extended=False)`` 出于性能考虑把因子字段留空，
+    但条件编辑器里能选到这些字段，所以必须在这里补齐。
+    """
+    if not rows or not bars:
+        return rows
+    try:
+        from src.modules.strategy.factor_engine import field_rows
+
+        factor_rows = field_rows(bars)
+    except Exception:  # noqa: BLE001
+        return rows
+    for index, row in enumerate(rows):
+        if index >= len(factor_rows):
+            break
+        for key, value in factor_rows[index].items():
+            if key.startswith("tf_"):
+                row[key] = value
+            else:
+                row.setdefault(key, value)
+    return rows
+
+
 def strategy_rows(bars, config, conditions, symbol, sides=None):
     from src.modules.strategy.patterns import compute_features
     from src.modules.strategy.factor_engine import field_rows
     from src.modules.strategy.template_runtime import attach
 
     rows = [compute_features(bars, index, extended=False) for index in range(len(bars))]
+    attach_factor_fields(rows, bars)
     # 涨停/连板：与 tick-stock-panel 的 price_limits 完全一致
     #   涨停价 = 四舍五入(前收 × (1+板块涨跌幅))，按整数分计算
     #   板块：.BJ→30%，300/301/688/689→20%，其余→10%（ST 5% 需股票名称，回测无名称则不处理）
@@ -220,6 +246,19 @@ def strategy_rows(bars, config, conditions, symbol, sides=None):
             row.update({key: value for key, value in extra.items() if key.startswith("tf_")})
 
     rows = attach(rows, bars, config, symbol)
+
+    # 自定义派生字段（用户/ AI 注册的表达式字段）在此统一求值
+    try:
+        from src.modules.strategy import custom_fields as _cf
+        from src.platform.persistence.database import SessionLocal as _Session
+
+        with _Session() as _db:
+            _defs = _cf.load_definitions(_db)
+        if _defs:
+            _cf.register(_defs)
+            _cf.apply(rows, _defs, bars)
+    except Exception:  # noqa: BLE001
+        pass
 
     # 条件型策略：先让脚本/模板写出信号，再用持仓状态机覆盖成配对买卖点
     # （没有买入就不会有卖出；持仓中不加仓，与回测口径一致）

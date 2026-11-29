@@ -244,6 +244,13 @@ class ExplainIn(BaseModel):
 
 @router.get("/playbooks")
 def list_playbooks(db: Session = Depends(get_db)):
+    # 每次返回字段目录前先注册用户自定义字段，避免设置页拿到旧字段表
+    try:
+        from src.modules.strategy import custom_fields as _cf
+
+        _cf.register(_cf.load_definitions(db))
+    except Exception:  # noqa: BLE001
+        pass
     return playbooks.list_playbooks(db=db)
 
 
@@ -584,10 +591,203 @@ def save_draft(payload: DraftIn, db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
 
 
+class CustomFieldIn(BaseModel):
+    key: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=64)
+    expr: str = Field(min_length=1, max_length=2000)
+    unit: str = ""
+    group: str = "自定义"
+    kind: str = "number"
+    description: str = ""
+
+
+class CustomFieldsIn(BaseModel):
+    items: list[CustomFieldIn] = []
+
+
+class CustomFieldPreviewIn(BaseModel):
+    expr: str = Field(min_length=1, max_length=2000)
+    symbol: str = "000001"
+    market: Literal["CN", "HK", "US"] = "CN"
+    days: int = 20
+
+
+class CustomFieldAIIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    symbol: str = "000001"
+    market: Literal["CN", "HK", "US"] = "CN"
+
+
+@router.post("/custom-fields/ai")
+async def ai_custom_field(payload: CustomFieldAIIn, db: Session = Depends(get_db)):
+    """用一句中文描述生成字段表达式（内置字段 + 内置函数），并试算一遍。"""
+    import asyncio
+
+    from src.modules.strategy import custom_fields
+    from src.platform.ai.ai_failover import get_configured_failover_client
+
+    custom_fields.register(custom_fields.load_definitions(db))
+    from src.modules.strategy.patterns import FEATURES
+
+    catalog = "、".join(f"{f['key']}({f.get('label') or f['key']})" for f in FEATURES if f.get("key") not in ("template_entry", "template_exit"))
+    system = (
+        "把用户的一句话需求写成一个派生字段表达式。只输出 JSON 对象，不要解释："
+        '{"key":"snake_case","label":"中文名","unit":"%(或元/天/倍/空)","expr":"表达式","description":"一句话说明"}。'
+        "表达式运行在每个交易日的序列上。可用函数："
+        "last_when(条件,值)、bars_since(条件)、shift(序列,n)、roll_mean/roll_max/roll_min(序列,n)、"
+        "where(条件,a,b)、abs、四则运算与比较运算。"
+        "【关键约束】where/abs/min/max 的参数可以是标量，也可以是序列（例如 where(x>=2, y, 0) 合法）；"
+        "但只能用上面列出的函数，不能用 python 的 sum/len/if 语句或列表推导。"
+        "【字段语义】pullback_from_limit_pct 是「相对涨停价的回撤」，用当日最低价算，恒为正数；"
+        "若你要的是相对涨停价的涨跌幅，请自己写 (close - limit_up_price) / limit_up_price * 100。"
+        "days_since_limit_up：0 表示当天涨停，1 表示昨天；从未涨停时为 null。"
+        "【示例】涨停后第 2-4 日相对涨停价的涨跌幅："
+        "where(days_since_limit_up >= 2, where(days_since_limit_up <= 4, (close - limit_up_price) / limit_up_price * 100, null), null)。"
+        "只能用下面的字段：" + catalog +
+        "。不要编造字段名。"
+    )
+    timeout_s = 90.0
+    try:
+        content = await asyncio.wait_for(
+            get_configured_failover_client(db, None).chat(system, payload.text[:2000], temperature=0.1),
+            timeout=timeout_s,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "AI 生成字段超时，请稍后重试") from exc
+
+    import json as _json
+
+    def _normalize_expr(expr: str) -> str:
+        return (expr or "").replace("null", "None").replace("true", "True").replace("false", "False")
+
+    def _extract_json(text: str) -> dict | None:
+        body = (text or "").strip()
+        if body.startswith("```"):
+            lines = body.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            body = chr(10).join(lines).strip()
+        start, end = body.find("{"), body.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            value = _json.loads(body[start:end + 1])
+            return value if isinstance(value, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    item = _extract_json(content or "")
+    if item is None:
+        # 再要一次，明确"只输出一行 JSON"
+        try:
+            retry = await asyncio.wait_for(
+                get_configured_failover_client(db, None).chat(
+                    system + " 现在只输出一行 JSON，不要任何解释或代码块标记。",
+                    payload.text[:2000],
+                    temperature=0,
+                ),
+                timeout=60,
+            )
+            item = _extract_json(retry or "")
+        except Exception:  # noqa: BLE001
+            item = None
+    if item is None:
+        raise HTTPException(400, "AI 没有返回可解析的字段定义，请换个说法再试")
+
+    try:
+        definition = custom_fields.validate_definition(
+            {
+                "key": item.get("key"),
+                "label": item.get("label") or item.get("key"),
+                "unit": item.get("unit") or "",
+                "expr": _normalize_expr(item.get("expr")),
+                "description": item.get("description") or payload.text,
+            },
+            [],
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    # 立刻试算一遍，公式引用错字段/除零等问题在这里暴露
+    from src.modules.strategy.backtest.single import load_bars
+    from src.modules.strategy.chart_script import strategy_rows
+
+    bars = load_bars(payload.symbol, 180, market=payload.market)
+    points = []
+    if bars:
+        rows = strategy_rows(bars, {}, [], payload.symbol)
+        errors: list = []
+        rows = custom_fields.apply(rows, [definition], bars, errors)
+        if errors:
+            raise HTTPException(400, f"AI 生成的表达式无法执行：{errors[0]['error']}")
+        values = [row.get(definition["key"]) for row in rows]
+        if not any(value is not None for value in values):
+            raise HTTPException(400, "AI 生成的表达式在最近行情上算不出任何值，请补充说明后重试")
+        points = [
+            {"date": bar.date, "close": bar.close, "value": rows[index].get("preview_value", rows[index].get(definition["key"]))}
+            for index, bar in enumerate(bars)
+        ][-10:]
+    return {"item": definition, "points": points}
+
+
+@router.post("/custom-fields/preview")
+def preview_custom_field(payload: CustomFieldPreviewIn, db: Session = Depends(get_db)):
+    """试算一个字段表达式：用真实行情算最近 N 天，确认公式写得对不对。"""
+    from src.modules.strategy import custom_fields
+    from src.modules.strategy.backtest.single import load_bars
+    from src.modules.strategy.chart_script import strategy_rows
+
+    custom_fields.register(custom_fields.load_definitions(db))
+    bars = load_bars(payload.symbol, max(150, payload.days + 60), market=payload.market)
+    if not bars:
+        raise HTTPException(404, "该标的没有本地行情，无法试算")
+    rows = strategy_rows(bars, {}, [], payload.symbol)
+    definition = custom_fields.validate_definition(
+        {"key": "preview_value", "label": "预览", "expr": payload.expr}, []
+    )
+    errors: list = []
+    rows = custom_fields.apply(rows, [definition], bars, errors)
+    if errors:
+        raise HTTPException(400, f"表达式执行失败：{errors[0]['error']}")
+    days = max(1, min(120, int(payload.days)))
+    points = [
+        {"date": bar.date, "close": bar.close, "value": rows[index].get("preview_value")}
+        for index, bar in enumerate(bars)
+    ][-days:]
+    return {"symbol": payload.symbol, "points": points}
+
+
+@router.get("/custom-fields")
+def list_custom_fields(db: Session = Depends(get_db)):
+    from src.modules.strategy import custom_fields
+
+    items = custom_fields.load_definitions(db)
+    custom_fields.register(items)
+    return {"items": items}
+
+
+@router.put("/custom-fields")
+def save_custom_fields(payload: CustomFieldsIn, db: Session = Depends(get_db)):
+    from src.modules.strategy import custom_fields
+
+    try:
+        items = custom_fields.save_definitions(db, [item.model_dump() for item in payload.items])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    custom_fields.register(items)
+    return {"items": items}
+
+
 @router.post("/drafts/ai")
 async def ai_draft(payload: AIDraftIn, db: Session = Depends(get_db)):
+    import asyncio
+
     try:
         return await workflow.generate_draft(db, payload.model_dump())
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "AI 生成超时，请精简描述后重试（生成完整规则通常需要 30-60 秒）") from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:

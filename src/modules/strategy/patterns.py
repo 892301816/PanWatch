@@ -85,6 +85,18 @@ _EXTRA_VALID = [
 _known_keys = {f["key"] for f in FEATURES}
 FEATURES += [f for f in _EXTRA_VALID if f["key"] not in _known_keys]
 
+
+# 本地行情无法计算的字段（财务/换手历史），条件编辑器里标注为不可用
+UNAVAILABLE_FIELDS = {
+    "tf_roe_latest", "tf_net_margin_latest", "tf_gross_margin_latest",
+    "tf_debt_ratio_latest", "tf_revenue_yoy_latest", "tf_net_income_yoy_latest",
+    "tf_pb_latest", "tf_turnover_z_60d", "tf_turnover_mean_20d",
+    "tf_turnover_std_20d", "tf_turnover_ratio_5d", "tf_turnover_rate",
+}
+for _field in FEATURES:
+    if _field["key"] in UNAVAILABLE_FIELDS:
+        _field["available"] = False
+
 FIELD_MAP = {f["key"]: f for f in FEATURES}
 VALID_FIELDS = set(FIELD_MAP)
 
@@ -271,6 +283,68 @@ def compute_features(bars: Sequence[Any], idx: int, extended: bool = True) -> di
         "gap_drop_days": int(unrepaired["days"]) if unrepaired else 0,
         "profit_ratio": _profit_ratio(bars, idx),
     }
+    # ── 派生技术字段（条件常用；只依赖 OHLCV，回测/检查路径必须算出来）──
+    ma60 = _ma(bars, idx, 60)
+    prev_ma5 = _ma(bars, idx - 1, 5) if idx > 0 else None
+    prev_ma20 = _ma(bars, idx - 1, 20) if idx > 0 else None
+    derived = {}
+    if ma5 is not None:
+        derived["above_ma5"] = 1 if price >= ma5 else 0
+    if ma20 is not None:
+        derived["above_ma20"] = 1 if price >= ma20 else 0
+    if ma60 is not None:
+        derived["above_ma60"] = 1 if price >= ma60 else 0
+    if None not in (ma5, ma20, ma60):
+        derived["ma_bull_alignment"] = 1 if ma5 > ma20 > ma60 else 0
+    if None not in (ma5, ma20, prev_ma5, prev_ma20):
+        derived["ma_golden_cross"] = 1 if prev_ma5 <= prev_ma20 and ma5 > ma20 else 0
+        derived["ma20_breakout"] = 1 if float(bars[idx - 1].close) <= prev_ma20 and price > ma20 else 0
+    closes14 = [float(b.close) for b in bars[max(0, idx - 14): idx + 1]]
+    if len(closes14) >= 15:
+        gains = sum(max(0.0, closes14[i] - closes14[i - 1]) for i in range(1, len(closes14))) / 14
+        losses = sum(max(0.0, closes14[i - 1] - closes14[i]) for i in range(1, len(closes14))) / 14
+        derived["rsi_14"] = round(100.0 if losses == 0 else 100 - 100 / (1 + gains / losses), 2)
+    if idx >= 20:
+        past = float(bars[idx - 20].close)
+        if past > 0:
+            derived["momentum_20d"] = round((price / past - 1) * 100, 2)
+        rets = []
+        for j in range(idx - 19, idx + 1):
+            prev_close = float(bars[j - 1].close)
+            if prev_close > 0:
+                rets.append(float(bars[j].close) / prev_close - 1)
+        if len(rets) >= 10:
+            mean_r = sum(rets) / len(rets)
+            var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+            derived["annual_vol_20d"] = round((var_r ** 0.5) * (250 ** 0.5) * 100, 2)
+    if prev > 0:
+        derived["close_above_prev"] = 1 if price > prev else 0
+    if idx >= 19:
+        window = [float(b.close) for b in bars[idx - 19: idx + 1]]
+        mean_b = sum(window) / len(window)
+        std_b = (sum((x - mean_b) ** 2 for x in window) / len(window)) ** 0.5
+        if mean_b > 0:
+            derived["boll_width"] = round(std_b * 4 / mean_b * 100, 2)
+        derived["boll_breakout"] = 1 if price > mean_b + 2 * std_b else 0
+    lows_window = [float(b.low or b.close) for b in bars[max(0, idx - 19): idx + 1]]
+    if lows_window:
+        derived["n_day_low"] = 1 if low <= min(lows_window) else 0
+    if idx >= 35:
+        closes33 = [float(b.close) for b in bars[: idx + 1]]
+
+        def _ema9(values, span):
+            k = 2 / (span + 1)
+            out = values[0]
+            for value in values[1:]:
+                out = value * k + out * (1 - k)
+            return out
+
+        prev_dif = _ema9(closes33[:-1], 12) - _ema9(closes33[:-1], 26)
+        cur_dif = _ema9(closes33, 12) - _ema9(closes33, 26)
+        derived["macd_golden_cross"] = 1 if prev_dif <= 0 < cur_dif else 0
+    for key, value in derived.items():
+        result[key] = value
+
     if extended:
         from src.modules.strategy.factor_engine import field_rows
         for key,value in field_rows(bars[:idx+1])[-1].items():result.setdefault(key,value)
