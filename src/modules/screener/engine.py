@@ -935,6 +935,196 @@ def get_ladder_down(date_str: str | None = None) -> dict:
     return limit_up_service.get_limit_down_ladder(trade_date)
 
 
+# ── 断板 / 异动提醒 ──────────────────────────────────────────────────
+_ABNORMAL_THRESHOLD = {"main": 20.0, "growth": 30.0}
+
+
+def _threshold_of(symbol: str) -> float:
+    code = str(symbol)
+    for prefix in ("sz", "sh", "bj"):
+        if code.startswith(prefix):
+            code = code[2:]
+            break
+    code = code.split(".")[0]
+    if code.startswith(("300", "301", "688", "689")):
+        return _ABNORMAL_THRESHOLD["growth"]
+    return _ABNORMAL_THRESHOLD["main"]
+
+
+def _index_series_path():
+    from pathlib import Path
+
+    import os
+
+    candidates = []
+    data_dir = os.getenv("PANWATCH_DATA_DIR")
+    if data_dir:
+        candidates.append(Path(data_dir))
+    candidates += [Path("/app/data"), Path("data"), Path(__file__).resolve().parents[3] / "data"]
+    for base in candidates:
+        target = base / "index_closes.json"
+        if target.exists():
+            return target
+    return None
+
+
+def _load_index_map(code: str) -> dict[str, float]:
+    path = _index_series_path()
+    if path is None:
+        return {}
+    try:
+        import json
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        series = raw.get(code) or []
+        return {str(day): float(close) for day, close in series}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def abnormal_metrics(trade_date: str, symbols: list[str]) -> dict[str, dict]:
+    """计算「距监管异动」的涨幅空间。
+
+    口径：连续 3 个交易日收盘价涨跌幅偏离值累计达到阈值（主板 20%、创业板/科创板 30%）。
+    图标里展示「还需再涨多少」= 阈值 − 已累计偏离。
+    """
+    from sqlalchemy import bindparam, text
+
+    from src.platform.persistence.database import SessionLocal
+
+    symbols = [str(item) for item in symbols if item]
+    if not symbols:
+        return {}
+    db = SessionLocal()
+    try:
+        dates = [
+            str(row[0])
+            for row in db.execute(
+                text(
+                    "SELECT DISTINCT trade_date FROM daily_bars "
+                    "WHERE trade_date <= :day ORDER BY trade_date DESC LIMIT 4"
+                ),
+                {"day": trade_date},
+            )
+        ]
+        if len(dates) < 4:
+            return {}
+        first, last = dates[0], dates[3]
+        rows = db.execute(
+            text(
+                "SELECT symbol, trade_date, close FROM daily_bars "
+                "WHERE trade_date IN (:a, :b) AND symbol IN :symbols"
+            ).bindparams(bindparam("symbols", expanding=True)),
+            {"a": first, "b": last, "symbols": symbols},
+        ).fetchall()
+    finally:
+        db.close()
+    closes: dict[str, dict[str, float]] = {}
+    for symbol, day, close in rows:
+        if close is None:
+            continue
+        closes.setdefault(str(symbol), {})[str(day)] = float(close)
+
+    cache: dict[str, dict[str, float]] = {}
+    result: dict[str, dict] = {}
+    for symbol in symbols:
+        prices = closes.get(symbol) or {}
+        start, end = prices.get(last), prices.get(first)
+        if not start or not end:
+            continue
+        code = "399006" if str(symbol).startswith(("300", "301")) else (
+            "399001" if str(symbol).startswith(("0", "2")) else "000001"
+        )
+        index_map = cache.get(code)
+        if index_map is None:
+            index_map = _load_index_map(code)
+            cache[code] = index_map
+        index_start, index_end = index_map.get(last), index_map.get(first)
+        stock_pct = (end / start - 1) * 100
+        index_pct = ((index_end / index_start - 1) * 100) if index_start and index_end else 0.0
+        deviation = stock_pct - index_pct
+        threshold = _threshold_of(symbol)
+        room = threshold - deviation
+        result[symbol] = {
+            "abnormal_threshold": round(threshold, 1),
+            "abnormal_deviation": round(deviation, 2),
+            "abnormal_room": round(max(0.0, room), 2),
+            "abnormal_hit": deviation >= threshold,
+        }
+    return result
+
+
+def _previous_trade_date(trade_date: str) -> str | None:
+    from sqlalchemy import text
+
+    from src.platform.persistence.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day"),
+            {"day": trade_date},
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+    finally:
+        db.close()
+
+
+def broken_items(trade_date: str, today_symbols: set[str]) -> list[dict]:
+    """昨日涨停、今日未涨停的股票：板位记为「昨日连板数 + 1」，标记为断板失败。"""
+    prev_day = _previous_trade_date(trade_date)
+    if not prev_day:
+        return []
+    try:
+        rows = _local_ladder(prev_day)
+    except Exception:  # noqa: BLE001
+        return []
+    if not rows:
+        return []
+    candidates = [row for row in rows if str(row.get("symbol") or "") not in today_symbols]
+    rooms: dict[str, float] = {}
+    if candidates:
+        try:
+            # 用昨日数据判断「今日断板是否由监管异动引发」
+            rooms = {
+                symbol: float(info.get("abnormal_room") or 0.0)
+                for symbol, info in (
+                    abnormal_metrics(prev_day, [str(row.get("symbol")) for row in candidates]) or {}
+                ).items()
+            }
+        except Exception:  # noqa: BLE001
+            rooms = {}
+    items = []
+    for row in candidates:
+        symbol = str(row.get("symbol") or "")
+        if not symbol:
+            continue
+        room = rooms.get(symbol)
+        items.append(
+            {
+                **row,
+                "limit_up_days": int(row.get("limit_up_days") or 1) + 1,
+                "broken": True,
+                "broken_from": int(row.get("limit_up_days") or 1),
+                "broken_reason": "abnormal" if room is not None and room <= 5.0 else "emotion",
+                "broken_room": room,
+                "first_seal_time": "",
+            }
+        )
+    return items
+
+
+def prev_ladder_rows(trade_date: str) -> list[dict]:
+    """上一交易日的连板梯队（用于晋级率与断板）。"""
+    prev_day = _previous_trade_date(trade_date)
+    if not prev_day:
+        return []
+    try:
+        return _local_ladder(prev_day)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
     from src.modules.screener import limit_up_service
 
@@ -969,6 +1159,19 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
 
     # 板块筛选:按概念成分归属过滤涨停池,天梯分组保持不变,空分组不返回
     wanted = (concept or "").strip()
+    topic_member_set: set[str] = set()
+    if wanted:
+        # 先看是不是合成题材：是则按题材成员过滤
+        try:
+            from src.modules.screener import topics as topic_mod
+
+            members = topic_mod.topic_symbols(trade_date, wanted)
+        except Exception:  # noqa: BLE001
+            members = set()
+        if members:
+            pool = [x for x in pool if x["symbol"] in members]
+            topic_member_set = set(members)
+            wanted = ""  # 题材过滤后不再按概念名匹配
     if wanted:
         exact = [x for x in pool if wanted in concept_names(x["symbol"])]
         pool = exact or [
@@ -986,6 +1189,37 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
         days = int(item.get("limit_up_days") or 0)
         buckets.setdefault(days, []).append(item)
 
+    # 断板：昨日涨停、今日未涨停 → 记在「昨日板数+1」并标记 failed
+    today_symbols = {str(item.get("symbol")) for item in pool if item.get("symbol")}
+    broken = broken_items(trade_date, today_symbols)
+    if topic_member_set:
+        broken = [row for row in broken if str(row.get("symbol")) in topic_member_set]
+    elif wanted:
+        broken = [row for row in broken if wanted in concept_names(row["symbol"])]
+    for item in broken:
+        buckets.setdefault(int(item.get("limit_up_days") or 0), []).append(item)
+    stats["broken_count"] = len(broken)
+
+    # 板位晋级率：今日 N 板家数 / 昨日 N-1 板家数
+    prev_rows = prev_ladder_rows(trade_date)
+    prev_levels: dict[int, int] = {}
+    for row in prev_rows:
+        level = int(row.get("limit_up_days") or 1)
+        prev_levels[level] = prev_levels.get(level, 0) + 1
+    today_levels: dict[int, int] = {}
+    for item in pool:
+        level = int(item.get("limit_up_days") or 0)
+        if level > 0:
+            today_levels[level] = today_levels.get(level, 0) + 1
+    promotion: dict[int, float] = {}
+    for level, count in today_levels.items():
+        base = prev_levels.get(level - 1, 0)
+        if base:
+            promotion[level] = round(count / base * 100, 1)
+
+    # 距监管异动的涨幅空间（主板 20%、创业板/科创板 30%，近 3 日累计偏离）
+    abnormal = abnormal_metrics(trade_date, [str(item.get("symbol")) for item in pool + broken if item.get("symbol")])
+
     # 筛选后「打开高度」按当前可见的最高板算,避免空分组占位
     max_days = (max(buckets) if wanted and buckets else (stats.get("max_days") or 0))
     groups = []
@@ -999,6 +1233,7 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
             {
                 "level": label,
                 "days": days,
+            "promotion": promotion.get(days),
                 "items": [
                     {
                         "symbol": x["symbol"],
@@ -1015,6 +1250,14 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
                         "seal_fund": _yi(x.get("seal_fund")),
                         "break_count": x.get("break_count") or 0,
                         "source": x.get("source") or "eastmoney",
+                    "broken": bool(x.get("broken")),
+                    "broken_from": int(x.get("broken_from") or 0),
+                    "broken_reason": x.get("broken_reason") or "",
+                    "broken_room": x.get("broken_room"),
+                    "abnormal_threshold": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_threshold"),
+                    "abnormal_deviation": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_deviation"),
+                    "abnormal_room": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_room"),
+                    "abnormal_hit": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_hit"),
                         "fields_complete": bool(x.get("fields_complete")),
                         "confirmed_local": bool(x.get("confirmed_local")),
                         "conflict": bool(x.get("conflict")),
@@ -1097,7 +1340,49 @@ def _tdx_zt_stats(trade_date: str, zt_codes: set[str]) -> dict[str, dict]:
     return out
 
 
-def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool = False) -> dict:
+def _symbols_avg_change(trade_date: str, symbols: set[str]) -> float | None:
+    """一组股票当日平均涨跌幅（用不复权收盘价）。"""
+    symbols = {str(item) for item in symbols if item}
+    if not symbols:
+        return None
+    from sqlalchemy import bindparam, text
+
+    from src.platform.persistence.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        prev_row = db.execute(
+            text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :d"),
+            {"d": trade_date},
+        ).fetchone()
+        prev_day = str(prev_row[0]) if prev_row and prev_row[0] else None
+        if not prev_day:
+            return None
+        rows = db.execute(
+            text(
+                "SELECT symbol, trade_date, close FROM daily_bars "
+                "WHERE trade_date IN (:a, :b) AND symbol IN :symbols"
+            ).bindparams(bindparam("symbols", expanding=True)),
+            {"a": trade_date, "b": prev_day, "symbols": list(symbols)},
+        ).fetchall()
+    finally:
+        db.close()
+    closes: dict[str, dict[str, float]] = {}
+    for symbol, day, close in rows:
+        if close is None:
+            continue
+        closes.setdefault(str(symbol), {})[str(day)] = float(close)
+    changes = []
+    for values in closes.values():
+        start, end = values.get(prev_day), values.get(trade_date)
+        if start and end and start > 0:
+            changes.append((end / start - 1) * 100)
+    if not changes:
+        return None
+    return round(sum(changes) / len(changes), 2)
+
+
+def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool = False, sort: str = "score", q: str | None = None, include_topics: bool = True) -> dict:
     trade_date = date_str or snapshot_mod.latest_trade_date().isoformat()
     concept_index.ensure_concept_index(trade_date)
     boards = concept_index.fetch_concept_boards()
@@ -1134,6 +1419,7 @@ def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool
             {
                 "code": b["code"],
                 "name": b["name"],
+                "kind": "concept",
                 "change_pct": change_pct,
                 # 通达信兜底时没有资金流数据,给 None 而不是 0,避免误读
                 "main_net_inflow": (
@@ -1149,8 +1435,49 @@ def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool
             }
         )
 
-    items.sort(key=lambda x: x["score"], reverse=True)
+    if include_topics:
+        try:
+            from src.modules.screener import topics as topic_mod
+
+            ladder = _ladder_by_symbol(trade_date)
+            for name, stat in topic_mod.build_topic_stats(trade_date, zt_codes, ladder).items():
+                count = int(stat.get("count") or 0)
+                max_days = int(stat.get("max_days") or 0)
+                if count <= 0:
+                    continue
+                # 题材没有资金流口径，权重改由涨停家数与高度承担
+                score = 0.5 * min(1.0, count / 15) + 0.3 * min(1.0, max_days / 5) + 0.2 * min(1.0, count / 40)
+                members = stat.get("symbols") or set()
+                items.append(
+                    {
+                        "code": f"topic:{name}",
+                        "name": name,
+                        "kind": "topic",
+                        "change_pct": _symbols_avg_change(trade_date, set(members)),
+                        "main_net_inflow": None,
+                        "limit_up_count": count,
+                        "max_days": max_days,
+                        "members": int(stat.get("members") or 0),
+                        "leader_name": "",
+                        "leader_code": "",
+                        "leader_change_pct": None,
+                        "concepts": stat.get("concepts") or [],
+                        "score": round(score * 100, 1),
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    keyword = (q or "").strip()
+    if keyword:
+        items = [item for item in items if keyword in str(item.get("name") or "")]
+    if (sort or "score") == "limit_up":
+        items.sort(key=lambda x: (x.get("limit_up_count") or 0, x.get("score") or 0), reverse=True)
+    else:
+        items.sort(key=lambda x: (x.get("score") or 0, x.get("limit_up_count") or 0), reverse=True)
     return {
         "trade_date": trade_date,
-        "items": items[: max(1, min(int(limit), 100))],
+        "sort": sort or "score",
+        "items": items[: max(1, min(int(limit), 200))],
+        "total": len(items),
     }
