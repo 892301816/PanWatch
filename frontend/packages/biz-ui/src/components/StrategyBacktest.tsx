@@ -246,7 +246,268 @@ export default function StrategyBacktest({ symbol: initialSymbol, market = 'CN',
 
 function Metric({ label, value, description }: { label: string; value: string; description?: string }) { return <div className="rounded-lg bg-muted/30 p-3"><p className="text-xs text-muted-foreground">{label}</p><strong className="mt-1 block text-lg font-semibold tabular-nums">{value}</strong>{description && <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>}</div> }
 
+type CandleBar = { date: string; open: number; high: number; low: number; close: number }
+
+
+
+
+function ResultCandles({ bars, orders, selectedOrder, onSelectOrder }: {
+  bars: CandleBar[]
+  orders: BacktestOrder[]
+  selectedOrder: number | null
+  onSelectOrder: (index: number) => void
+}) {
+  const canvas = useRef<HTMLDivElement>(null)
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const [width, setWidth] = useState(760)
+  const [range, setRange] = useState<{ start: number; end: number }>({ start: 0, end: bars.length })
+  const [hover, setHover] = useState<number | null>(null)
+  const dragRef = useRef<{ x: number; start: number; end: number; moved: boolean } | null>(null)
+  const touchRef = useRef<{ mode: 'pan' | 'pinch'; x: number; dist: number; start: number; end: number; moved: boolean } | null>(null)
+  const total = bars.length
+  const start = Math.max(0, Math.min(range.start, total - 2))
+  const end = Math.max(start + 2, Math.min(range.end, total))
+  const mobile = width < 520
+
+  useEffect(() => {
+    const node = canvas.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const resize = new ResizeObserver(() => { if (node.clientWidth) setWidth(Math.max(240, node.clientWidth)) })
+    resize.observe(node)
+    return () => resize.disconnect()
+  }, [total])
+
+  useEffect(() => { setRange({ start: 0, end: bars.length }) }, [bars.length])
+
+  // 缩放/平移几何参数
+  const geom = useRef({ left: 56, right: 14, w: 760 })
+  geom.current = { left: mobile ? 44 : 56, right: mobile ? 8 : 14, w: width }
+
+  const clampRange = (nextStart: number, count: number) => {
+    const safeCount = Math.max(10, Math.min(total, Math.round(count)))
+    const safeStart = Math.max(0, Math.min(Math.round(nextStart), total - safeCount))
+    return { start: safeStart, end: safeStart + safeCount }
+  }
+
+  // 原生 wheel（React onWheel 为被动监听，无法阻止页面滚动）
+  useEffect(() => {
+    const node = svgRef.current
+    if (!node) return
+    const handler = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = node.getBoundingClientRect()
+      const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)))
+      setRange((prev) => {
+        const count = Math.max(2, prev.end - prev.start)
+        const nextCount = Math.max(10, Math.min(total, count * (event.deltaY > 0 ? 1.18 : 0.85)))
+        const anchor = prev.start + Math.round(ratio * count)
+        return clampRange(anchor - ratio * nextCount, nextCount)
+      })
+    }
+    node.addEventListener('wheel', handler, { passive: false })
+    return () => node.removeEventListener('wheel', handler)
+  }, [total])
+
+  // 原生触摸：单指平移、双指捏合缩放、轻点查看
+  useEffect(() => {
+    const node = svgRef.current
+    if (!node) return
+    const { left, right } = geom.current
+    const indexAt = (clientX: number) => {
+      const rect = node.getBoundingClientRect()
+      const scale = rect.width / Math.max(1, geom.current.w)
+      const x = (clientX - rect.left) / scale
+      const usable = geom.current.w - left - right
+      const ratio = Math.max(0, Math.min(1, (x - left) / Math.max(1, usable)))
+      const state = touchRef.current
+      const from = state ? state.start : range.start
+      const count = state ? state.end - state.start : range.end - range.start
+      return from + Math.round(ratio * Math.max(1, count - 1))
+    }
+    const onStart = (event: TouchEvent) => {
+      if (event.touches.length === 1) {
+        touchRef.current = { mode: 'pan', x: event.touches[0].clientX, dist: 0, start, end, moved: false }
+      } else if (event.touches.length === 2) {
+        const dx = Math.abs(event.touches[0].clientX - event.touches[1].clientX) || 1
+        touchRef.current = { mode: 'pinch', x: 0, dist: dx, start, end, moved: true }
+      }
+    }
+    const onMove = (event: TouchEvent) => {
+      const state = touchRef.current
+      if (!state) return
+      if (state.mode === 'pan' && event.touches.length === 1) {
+        const dx = event.touches[0].clientX - state.x
+        if (Math.abs(dx) > 6) state.moved = true
+        if (state.moved) {
+          event.preventDefault()
+          const count = state.end - state.start
+          const rect = node.getBoundingClientRect()
+          const scale = rect.width / Math.max(1, geom.current.w)
+          const pxPerBar = ((geom.current.w - left - right) * scale) / Math.max(1, count)
+          const shift = Math.round(-dx / Math.max(1, pxPerBar))
+          setRange(clampRange(state.start + shift, count))
+        }
+      } else if (state.mode === 'pinch' && event.touches.length === 2) {
+        event.preventDefault()
+        const dx = Math.abs(event.touches[0].clientX - event.touches[1].clientX) || 1
+        const ratio = dx / state.dist
+        const count = state.end - state.start
+        const nextCount = count / ratio
+        const center = state.start + count / 2
+        setRange(clampRange(center - nextCount / 2, nextCount))
+      }
+    }
+    const onEnd = (event: TouchEvent) => {
+      const state = touchRef.current
+      if (state && !state.moved && event.changedTouches.length) {
+        setHover(indexAt(event.changedTouches[0].clientX))
+      }
+      touchRef.current = null
+    }
+    node.addEventListener('touchstart', onStart, { passive: true })
+    node.addEventListener('touchmove', onMove, { passive: false })
+    node.addEventListener('touchend', onEnd)
+    node.addEventListener('touchcancel', onEnd)
+    return () => {
+      node.removeEventListener('touchstart', onStart)
+      node.removeEventListener('touchmove', onMove)
+      node.removeEventListener('touchend', onEnd)
+      node.removeEventListener('touchcancel', onEnd)
+    }
+  }, [total, start, end])
+
+  if (!bars.length) return <p className="text-sm text-muted-foreground">此报告未提供 K 线数据。</p>
+
+  const visible = bars.slice(start, end)
+  const w = width, h = mobile ? 210 : 320, left = mobile ? 44 : 56, top = 12, bottom = mobile ? 24 : 30, right = mobile ? 8 : 14
+  const high = Math.max(...visible.map((bar) => bar.high))
+  const low = Math.min(...visible.map((bar) => bar.low))
+  const span = high - low || 1
+  const step = (w - left - right) / Math.max(1, visible.length)
+  const x = (index: number) => left + index * step + step / 2
+  const y = (value: number) => top + (high - value) / span * (h - top - bottom)
+  const bodyWidth = Math.max(1, Math.min(10, step * 0.62))
+  const indexByDate = new Map(bars.map((bar, index) => [bar.date, index]))
+  const tickFont = mobile ? 10 : 12
+
+  const onMouseDown = (event: React.MouseEvent<SVGSVGElement>) => {
+    dragRef.current = { x: event.clientX, start, end, moved: false }
+  }
+  const onMouseMove = (event: React.MouseEvent<SVGSVGElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    const scale = rect.width / Math.max(1, w)
+    const ratio = ((event.clientX - rect.left) / scale - left) / Math.max(1, w - left - right)
+    const index = start + Math.round(ratio * (visible.length - 1))
+    setHover(index >= start && index < end ? index : null)
+    const drag = dragRef.current
+    if (!drag) return
+    const dx = event.clientX - drag.x
+    const shift = Math.round(-dx / Math.max(1, step * scale))
+    const count = drag.end - drag.start
+    setRange(clampRange(drag.start + shift, count))
+  }
+  const stopDrag = () => { dragRef.current = null }
+
+  const markerFor = (order: BacktestOrder) => {
+    const signalIndex = indexByDate.get(order.signal_date)
+    const fillIndex = order.execution_date ? indexByDate.get(order.execution_date) : undefined
+    const anchor = signalIndex ?? fillIndex
+    if (anchor === undefined) return null
+    return { anchor }
+  }
+
+  const hoverBar = hover !== null ? bars[hover] : null
+  const hoverPrev = hover !== null && hover > 0 ? bars[hover - 1].close : null
+  const hoverPct = hoverBar && hoverPrev ? (hoverBar.close / hoverPrev - 1) * 100 : null
+
+  const dateTicks = mobile ? [visible.length - 1] : [0, Math.floor((visible.length - 1) / 2), visible.length - 1]
+
+  return <div ref={canvas} className="min-w-0">
+    <svg ref={svgRef} viewBox={`0 0 ${w} ${h}`} className="w-full cursor-crosshair" role="group" aria-label="K线与买卖点"
+      style={{ touchAction: 'pan-y' }}
+      onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={stopDrag} onMouseLeave={() => { stopDrag(); setHover(null) }}>
+      {[0, 0.5, 1].map((tick) => {
+        const value = low + (1 - tick) * span
+        return <g key={tick}>
+          <line x1={left} x2={w - right} y1={y(value)} y2={y(value)} stroke="currentColor" opacity="0.12" />
+          <text x={left - 4} y={y(value) + 4} fontSize={tickFont} textAnchor="end" fill="currentColor">{value.toFixed(2)}</text>
+        </g>
+      })}
+      {visible.map((bar, local) => {
+        const up = bar.close >= bar.open
+        const color = up ? '#e5484d' : '#1f9d55'
+        const bodyTop = y(Math.max(bar.open, bar.close))
+        const bodyBottom = y(Math.min(bar.open, bar.close))
+        return <g key={bar.date}>
+          <line x1={x(local)} x2={x(local)} y1={y(bar.high)} y2={y(bar.low)} stroke={color} strokeWidth="1" />
+          <rect x={x(local) - bodyWidth / 2} y={bodyTop} width={bodyWidth} height={Math.max(1, bodyBottom - bodyTop)} fill={color} />
+        </g>
+      })}
+      {orders.map((order, index) => {
+        if (order.status !== 'filled') return null
+        const marker = markerFor(order)
+        if (!marker) return null
+        const local = marker.anchor - start
+        if (local < 0 || local >= visible.length) return null
+        const isBuy = order.side === 'buy'
+        const bar = bars[marker.anchor]
+        const anchorY = isBuy ? y(bar.low) + 11 : y(bar.high) - 11
+        const size = (selectedOrder === index ? 7 : 5) + (mobile ? 1 : 0)
+        return <g key={`${order.side}-${index}`} role="button" tabIndex={0}
+          aria-label={`${isBuy ? '买入' : '卖出'}信号 ${order.signal_date}`}
+          onClick={() => onSelectOrder(index)}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelectOrder(index) } }}
+          className="cursor-pointer">
+          <title>{`${isBuy ? '买入' : '卖出'}信号 ${order.signal_date}（条件成立日）→ 次日开盘 ${order.execution_date || '-'} 成交 @ ${order.fill_price ?? order.price ?? '-'}`}</title>
+          <circle cx={x(local)} cy={anchorY} r={size} fill={isBuy ? '#be123c' : '#047857'} stroke="white" strokeWidth="1.5" />
+          {!mobile && <text x={x(local)} y={anchorY + 4} fontSize="9" textAnchor="middle" fill="white">{isBuy ? 'B' : 'S'}</text>}
+          <circle cx={x(local)} cy={anchorY} r={size + 9} fill="transparent" />
+        </g>
+      })}
+      {hover !== null && hover >= start && hover < end && (
+        <line x1={x(hover - start)} x2={x(hover - start)} y1={top} y2={h - bottom} stroke="currentColor" opacity="0.35" strokeDasharray="3 3" />
+      )}
+      {dateTicks.map((index, tick) => (
+        <text key={tick} x={x(index)} y={h - 6} fontSize={tickFont}
+          textAnchor={dateTicks.length === 1 ? 'end' : tick === 0 ? 'start' : tick === dateTicks.length - 1 ? 'end' : 'middle'} fill="currentColor">{visible[index]?.date}</text>
+      ))}
+    </svg>
+    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <button type="button" className="rounded border border-border px-2 py-1" onClick={() => setRange({ start: 0, end: total })}>重置</button>
+      <span>{mobile ? '单指拖动 · 双指缩放 · 轻点查看' : '滚轮缩放 · 拖动平移'}</span>
+      {hoverBar && (
+        <span className="tabular-nums">
+          {hoverBar.date} 收 {hoverBar.close.toFixed(2)}
+          {hoverPct !== null && <strong className={hoverPct >= 0 ? 'ml-1 text-red-500' : 'ml-1 text-emerald-500'}>
+            {hoverPct >= 0 ? '+' : ''}{hoverPct.toFixed(2)}%
+          </strong>}
+        </span>
+      )}
+    </div>
+  </div>
+}
+
+
 export function ResultChart({ result, orders, selectedOrder, onSelectOrder }: { result: BacktestResult; orders: BacktestOrder[]; selectedOrder: number | null; onSelectOrder: (index: number) => void }) {
+  const [view, setView] = useState<'equity' | 'candles'>('equity')
+  const bars = ((result as unknown as { chart_bars?: CandleBar[] }).chart_bars) || []
+  return <div>
+    <div className="mb-2 flex gap-2 text-xs">
+      <button type="button" aria-pressed={view === 'equity'}
+        className={'rounded-lg border border-border px-2 py-1 ' + (view === 'equity' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground')}
+        onClick={() => setView('equity')}>收益曲线</button>
+      <button type="button" aria-pressed={view === 'candles'} disabled={!bars.length}
+        className={'rounded-lg border border-border px-2 py-1 ' + (view === 'candles' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground')}
+        onClick={() => setView('candles')}>K线买卖点</button>
+    </div>
+    {view === 'candles' && bars.length
+      ? <ResultCandles bars={bars} orders={orders} selectedOrder={selectedOrder} onSelectOrder={onSelectOrder} />
+      : <EquityChart result={result} orders={orders} selectedOrder={selectedOrder} onSelectOrder={onSelectOrder} />}
+  </div>
+}
+
+
+function EquityChart({ result, orders, selectedOrder, onSelectOrder }: { result: BacktestResult; orders: BacktestOrder[]; selectedOrder: number | null; onSelectOrder: (index: number) => void }) {
   const canvas=useRef<HTMLDivElement>(null)
   const [width,setWidth]=useState(760)
   useEffect(()=>{

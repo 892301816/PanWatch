@@ -76,6 +76,8 @@ type Props = {
   onPick: (date: string) => void
   /** Pine 脚本声明的绘图：overlay 画主图，其余各占一个副图 pane。 */
   plots?: StudioPlotSpec[]
+  /** 外部（工具条/移动端）请求打开指标菜单：值变化即打开。 */
+  openIndicatorsToken?: number
 }
 function readLines(key: string): Line[] {
   try {
@@ -96,9 +98,13 @@ export default function StudioChart({
   orders,
   onPick,
   plots = noPlots,
+  openIndicatorsToken = 0,
 }: Props) {
   const [studies, setStudies] = useState(readStudies)
   const [menu, setMenu] = useState(false)
+  useEffect(() => {
+    if (openIndicatorsToken > 0) setMenu(true)
+  }, [openIndicatorsToken])
   // 每个副图自己的高度（px）；拖拽写入 localStorage，双击恢复自动比例
   const [paneHeights, setPaneHeights] = useState<Record<string, number>>(() => {
     try {

@@ -4086,3 +4086,68 @@
   background-color: hsl(var(--primary));
   color: hsl(var(--primary-foreground));
 }
+
+/* ==========================================================================
+   手机版：副图向下堆叠，页面整体滚动（与桌面一致，不再把所有副图压进一屏）
+   ========================================================================== */
+@media (max-width: 700px) {
+  .stm-scroll-stack {
+    height: auto !important;
+    min-height: calc(100dvh - 124px);
+    overflow: visible;
+  }
+  .stm-scroll-stack .stm-chart {
+    overflow: visible;
+  }
+  .stm-scroll-stack .stm-chart > .st-chart {
+    height: auto;
+    overflow: visible;
+  }
+  /* 主图给固定高度，副图按各自高度往下累加 */
+  .stm-scroll-stack .st-chart > .st-plot-wrap {
+    flex: 0 0 auto;
+    height: min(52vh, 420px);
+  }
+  .stm-scroll-stack .st-subplot {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    min-height: 124px;
+  }
+  .stm-scroll-stack .st-subplot > div {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 96px;
+  }
+}
+
+/* 手机版工作台：页面容器原本是 fixed + overflow hidden（一屏锁死），
+   改为随内容增高、允许整页滚动，副图才能像桌面那样往下堆叠 */
+@media (max-width: 700px) {
+  .sc-studio-page:has(.stm-scroll-stack) {
+    position: static !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+  .sc-studio-page:has(.stm-scroll-stack) > * {
+    overflow: visible;
+  }
+}
+
+/* 标的/周期切换面板：工作台现在随内容增高，absolute inset:0 会跑到页面底部，
+   改为相对视口固定，并压在底部导航之上 */
+.stm-sheet.fixed-viewport-sheet,
+.stm .stm-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+}
+.stm-sheet-inner {
+  max-height: 72dvh;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+}
+.stm-sheet-list {
+  padding-bottom: 8px;
+}

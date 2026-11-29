@@ -12,8 +12,6 @@ export const OPS: Array<[string, string]> = [
   ['eq', '='],
   ['ne', '≠'],
   ['between', '介于'],
-  ['in', '属于'],
-  ['not_in', '不属于'],
 ]
 
 export const OP_TEXT: Record<string, string> = {
@@ -117,26 +115,26 @@ export function ConditionEditor({
             {groups.map(([group, items]) => (
               <optgroup key={group} label={group}>
                 {items.map((f) => (
-                  <option key={f.key} value={f.key}>
-                    {f.label}
+                  <option key={f.key} value={f.key} disabled={(f as { available?: boolean }).available === false}>
+                    {f.label}{(f as { available?: boolean }).available === false ? '（缺数据）' : ''}
                   </option>
                 ))}
               </optgroup>
             ))}
           </select>
-          <select
+          {!(c.field === 'gap_drop_flag' || fields.find(f=>f.key===c.field)?.kind==='boolean') && <select
             value={c.op}
             aria-label={`${title}第${i + 1}条比较方式`}
             onChange={(e) => update(i, { op: e.target.value })}
             className="min-h-10 rounded-lg border border-border bg-background px-3"
           >
-            {OPS.map(([op, label]) => (
+            {!(c.field === 'gap_drop_flag' || fields.find(f=>f.key===c.field)?.kind==='boolean') && OPS.map(([op, label]) => (
               <option key={op} value={op}>
                 {label}
               </option>
             ))}
-          </select>
-          {(c.field === 'gap_drop_flag' || fields.find(f=>f.key===c.field)?.kind==='boolean') && c.op === 'eq' ? (
+          </select>}
+          {(c.field === 'gap_drop_flag' || fields.find(f=>f.key===c.field)?.kind==='boolean') ? (
             <select
               value={String(c.value)}
               aria-label={`${title}第${i + 1}条数值`}

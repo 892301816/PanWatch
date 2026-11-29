@@ -339,6 +339,8 @@ export default function StrategyStudio({
   const [reportOpen, setReportOpen] = useState(false)
   const [layout, setLayout] = useState<'default' | 'compact'>('default')
   const [chartType, setChartType] = useState<StudioChartType>('candle')
+  const [indicatorToken, setIndicatorToken] = useState(0)
+  const [chartVersion, setChartVersion] = useState(0)
   const [statusState, setStatusState] = useState<'ready' | 'running' | 'error'>(
     'ready',
   )
@@ -737,6 +739,7 @@ export default function StrategyStudio({
    * 不修改图表内核。TODO(P1): 后续可把指标状态提升为受控 props。
    */
   function openIndicators() {
+    setIndicatorToken((value) => value + 1)
     const button = canvasSection.current?.querySelector<HTMLButtonElement>(
       '.st-legend button[aria-expanded]',
     )
@@ -1069,6 +1072,7 @@ export default function StrategyStudio({
         focus={focus}
         onPick={inspect}
         storageKey={'pw:lines:' + keyOf(instrument) + period}
+        chartVersion={chartVersion}
         loading={loading}
         failure={failure}
         onReload={() => setReload((n) => n + 1)}
@@ -1083,6 +1087,8 @@ export default function StrategyStudio({
         }
         favorite={favorite}
         indicatorCount={indicatorCount}
+        openIndicatorsToken={indicatorToken}
+        onIndicatorsChanged={() => setChartVersion((value) => value + 1)}
         onBacktest={runBacktest}
         onFavorite={toggleFavorite}
         onGallery={openLibrary}

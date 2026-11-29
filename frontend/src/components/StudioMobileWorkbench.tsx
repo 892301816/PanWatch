@@ -18,6 +18,7 @@ import type {
   StudioTrade,
 } from '@panwatch/api'
 import StudioChart from '@/components/StudioChart'
+import MobileIndicatorSheet from '@/components/MobileIndicatorSheet'
 import StudioPineInputs from '@/components/StudioPineInputs'
 import StudioPineStats from '@/components/StudioPineStats'
 import type { StudioScriptKind } from '@/components/StudioTopbar'
@@ -63,6 +64,11 @@ type Props = {
   onGallery: () => void
   onKnowledge: () => void
   onIndicators: () => void
+  /** 指标抽屉关闭后需要重建图表以重新读取指标配置 */
+  onIndicatorsChanged?: () => void
+  openIndicatorsToken: number
+  /** 指标配置变更后的版本号，用于重建图表 */
+  chartVersion?: number
 
   draft: Draft
   onDraft: (next: Draft) => void
@@ -90,6 +96,7 @@ type Props = {
 type View = 'chart' | 'code' | 'report'
 
 export default function StudioMobileWorkbench(props: Props) {
+  const [indicatorOpen, setIndicatorOpen] = useState(false)
   const [view, setView] = useState<View>('chart')
   const [symbolOpen, setSymbolOpen] = useState(false)
   const [periodOpen, setPeriodOpen] = useState(false)
@@ -157,7 +164,7 @@ export default function StudioMobileWorkbench(props: Props) {
       <button
         type="button"
         className="stm-icon"
-        onClick={props.onIndicators}
+        onClick={() => setIndicatorOpen(true)}
         aria-label="指标"
       >
         <SlidersHorizontal size={16} />
@@ -236,6 +243,7 @@ export default function StudioMobileWorkbench(props: Props) {
       <div className="stm-chart">
         {props.bars.length > 0 ? (
           <StudioChart
+            key={'stm-' + (props.chartVersion ?? 0)}
             bars={props.bars}
             orders={props.orders}
             storageKey={props.storageKey}
@@ -404,8 +412,16 @@ export default function StudioMobileWorkbench(props: Props) {
     </div>
   )
 
+  const indicatorSheet = (
+    <MobileIndicatorSheet
+      open={indicatorOpen}
+      onClose={() => setIndicatorOpen(false)}
+      onChanged={() => props.onIndicatorsChanged?.()}
+    />
+  )
+
   return (
-    <div className="stm">
+    <div className="stm stm-scroll-stack">
       {view === 'chart' && (
         <>
           {topbar}
@@ -416,6 +432,7 @@ export default function StudioMobileWorkbench(props: Props) {
       {view === 'report' && reportView}
       {symbolSheet}
       {periodSheet}
+      {indicatorSheet}
     </div>
   )
 }
