@@ -1728,6 +1728,20 @@ async def lifespan(app):
     except Exception as e:  # noqa: BLE001
         logger.warning(f"行情数据集调度器启动失败: {e}")
 
+    # 集合竞价快照:交易日 9:25 三次抓取(打板候选与弱转强观察)
+    try:
+        from src.modules.screener import auction
+        from src.platform.dataset import scheduler as dataset_scheduler
+
+        auction.register_auction_jobs(dataset_scheduler._scheduler)
+        auction.register_candidate_jobs(dataset_scheduler._scheduler)
+        auction.register_watch_jobs(dataset_scheduler._scheduler)
+        from src.modules.screener.desk_rounds import register as register_desk
+        register_desk(dataset_scheduler._scheduler)
+        logger.info("集合竞价抓取任务已注册")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"集合竞价调度器启动失败: {e}")
+
     # 理财账户：定投提醒 + 分红入账
     try:
         from src.modules.portfolio import wealth_scheduler

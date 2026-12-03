@@ -119,6 +119,10 @@ export interface LadderItem {
   broken_from?: number
   broken_reason?: 'abnormal' | 'emotion' | ''
   broken_room?: number | null
+  /** 连板概率分（游资 9 因子，0-100） */
+  score?: number | null
+  score_factors?: Array<{ key: string; label: string; points: number; detail: string; missing?: boolean }>
+  auction_pct?: number | null
   /** 距监管异动的涨幅空间（近3日累计偏离，主板20%/创业板30%） */
   abnormal_threshold?: number | null
   abnormal_deviation?: number | null
@@ -177,8 +181,10 @@ const json = (body: unknown): RequestInit => ({
 })
 
 export const screenerApi = {
-  sentimentHistory: (days = 20) =>
-    fetchAPI<SentimentHistoryResponse>(`/screener/sentiment/history?days=${days}`),
+  sentimentHistory: (days = 20, date?: string) =>
+    fetchAPI<SentimentHistoryResponse>(
+      `/screener/sentiment/history?days=${days}${date ? `&date=${encodeURIComponent(date)}` : ''}`
+    ),
   sentiment: (date?: string) =>
     fetchAPI<SentimentResponse>(`/screener/sentiment${date ? `?date=${encodeURIComponent(date)}` : ''}`),
   meta: () => fetchAPI<ScreenerMetaResponse>('/screener/meta'),
@@ -226,6 +232,37 @@ export const screenerApi = {
   },
 
   /** 今日概念名候选(条件编辑器用) */
+  candidates: (date?: string) =>
+    fetchAPI<CandidatesResponse>(`/screener/candidates${date ? `?date=${encodeURIComponent(date)}` : ''}`, {
+      timeoutMs: 120000,
+    }),
+  auction: (date?: string) =>
+    fetchAPI<AuctionResponse>(`/screener/auction${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  scoreBacktest: (days = 120) =>
+    fetchAPI<ScoreBacktestResponse>(`/screener/score/backtest?days=${days}`, { timeoutMs: 400000 }),
+  scoreSamples: (days = 120, scoreMin?: number, level?: number) =>
+    fetchAPI<{ total: number; items: ScoreSample[] }>(
+      `/screener/score/samples?days=${days}${scoreMin != null ? `&score_min=${scoreMin}` : ''}${level != null ? `&level=${level}` : ''}`,
+      { timeoutMs: 400000 }
+    ),
+
+  addWatch: (payload: { symbol: string; name?: string; source?: string; score?: number | null; date?: string; add_to_watchlist?: boolean; group_key?: string }) =>
+    fetchAPI<WatchTrackItem>('/screener/watch', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 60000 }),
+  listWatch: (date?: string, days = 10, withContext = false) =>
+    fetchAPI<{ items: WatchTrackItem[]; count: number }>(
+      `/screener/watch?days=${days}${date ? `&date=${encodeURIComponent(date)}` : ''}${withContext ? '&with_context=true' : ''}`
+    ),
+  archiveWatch: (id: number) => fetchAPI<WatchTrackItem>(`/screener/watch/${id}/archive`, { method: 'PUT' }),
+  removeWatch: (id: number) =>
+    fetchAPI<{ removed: boolean }>(`/screener/watch/${id}`, { method: 'DELETE' }),
+  watchStats: () => fetchAPI<WatchStats>('/screener/watch/stats', { timeoutMs: 60000 }),
+  analyzeWatch: (id: number, modelId?: number) =>
+    fetchAPI<{ analysis: Record<string, unknown>; text: string }>('/screener/watch/ai', {
+      method: 'POST',
+      body: JSON.stringify({ id, model_id: modelId ?? null }),
+      timeoutMs: 90000,
+    }),
+
   topics: () =>
     fetchAPI<{ items: Array<{ name: string; concepts: string[]; user: boolean }>; concept_total: number }>(
       '/screener/topics'
@@ -298,6 +335,7 @@ export interface SentimentResponse {
   }
   relay?: { concept: string; today_zt: number; prev_zt: number; new_two_board: number }
   score?: number
+  breakdown?: Array<{ label: string; value: number; detail: string }>
   stage?: string
   verdict?: string
   reasons?: string[]
@@ -322,4 +360,111 @@ export interface SentimentHistoryResponse {
   trade_date: string
   days: number
   points: SentimentHistoryPoint[]
+}
+
+export interface CandidateItem {
+  symbol: string
+  name: string
+  score: number | null
+  limit_up_days?: number
+  broken_from?: number
+  broken_reason?: string
+  change_pct?: number
+  first_seal_time?: string
+  turnover_rate?: number | null
+  concept?: string
+  factors?: Array<{ key: string; label: string; points: number; detail: string; missing?: boolean }>
+  auction_pct?: number | null
+  auction_volume?: number | null
+  auction_fetched_at?: string
+}
+
+export interface CandidatesResponse {
+  observation_date: string
+  market_stage: string
+  reconstructed: boolean
+  concept_date: string|null
+  dates: string[]
+  groups: Array<{key:string;theme:string;theme_code?:string|null;cycle?:string;level:number;candidates:string[];members:{symbol:string;name:string}[];auctions?:Record<string,{pct:number|null;amount?:number|null;open_price?:number|null;fetched_at?:string}>}>
+
+  trade_date: string
+  yijiner: CandidateItem[]
+  erjinsan: CandidateItem[]
+  weak_to_strong: CandidateItem[]
+  weak_to_strong_confirmed: CandidateItem[]
+  auction_count: number
+}
+
+export interface AuctionResponse {
+  trade_date: string
+  count: number
+  items: Array<{ symbol: string; name: string; pct: number | null; volume: number | null; open_price: number | null; fetched_at: string }>
+}
+
+export interface ScoreLayer {
+  label: string
+  samples: number
+  wins: number
+  rate: number
+  lift: number
+}
+
+export interface ScoreLevelLayer {
+  level: number
+  level_label: string
+  samples: number
+  baseline_rate: number
+  buckets: ScoreLayer[]
+}
+
+export interface ScoreSample {
+  trade_date: string
+  symbol: string
+  name: string
+  limit_up_days: number
+  score: number
+  next_limit_up: boolean
+}
+
+export interface ScoreBacktestResponse {
+  trade_date: string
+  days: number
+  baseline: number
+  total_samples: number
+  layers: ScoreLayer[]
+  level_layers: ScoreLevelLayer[]
+  factors_available: string[]
+  note: string
+}
+
+export interface WatchTrackItem {
+  group_key?: string
+  archived?: boolean
+  observation_date?: string
+  theme?: string | null
+  level?: number | null
+  has_candidate?: boolean
+  status?: 'waiting' | 'live' | 'result' | 'archived'
+  latest?: { label: string; pct: number | null; time: string }
+  id: number
+  trade_date: string
+  symbol: string
+  name: string
+  source: string
+  source_label: string
+  score: number | null
+  set_price: number | null
+  added_at: string
+  ai_view: string
+  ai_at: string
+  next_limit_up: number | null
+  next_pct: number | null
+  settled: boolean
+  watchlist_added?: boolean
+  duplicated?: boolean
+}
+
+export interface WatchStats {
+  total: { samples: number; limit_up: number; win_rate: number; avg_next_pct: number }
+  groups: Array<{ source: string; source_label: string; samples: number; limit_up: number; win_rate: number; avg_next_pct: number }>
 }

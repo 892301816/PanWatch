@@ -362,6 +362,12 @@ def classify_board(name: str) -> str:
     return "theme"
 
 
+def theme_first(members: list[dict]) -> list[dict]:
+    """Keep source order within each category, with usable theme names first."""
+    return sorted((item for item in members if item.get("name")),
+                  key=lambda item: classify_board(item["name"]) != "theme")
+
+
 def select_boards(boards: list[dict]) -> list[dict]:
     """挑出要建索引的板块:主题按成交额取前 N,风格按净流入取前 M,指数类丢弃。
 

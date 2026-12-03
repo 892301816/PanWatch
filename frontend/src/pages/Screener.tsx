@@ -1,3 +1,6 @@
+import CandidateDesk, { type CandidateTarget } from '@/components/CandidateDesk'
+import CandidateTracking from '@/components/CandidateTracking'
+import CandidateValidation from '@/components/CandidateValidation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ExternalLink,
@@ -26,10 +29,14 @@ import {
   type ScreenerMetaResponse,
   type SentimentResponse,
   type SentimentHistoryResponse,
+  type CandidatesResponse,
+  type ScoreSample,
+  type ScoreBacktestResponse,
+  type WatchTrackItem,
   type ScreenerStrategy,
 } from '@panwatch/api'
 
-type View = 'screen' | 'ladder' | 'boards'
+type View = 'screen' | 'ladder' | 'boards' | 'candidates'
 
 const PAGE_SIZE = 80
 
@@ -139,7 +146,7 @@ export default function ScreenerPage() {
   const [candleVersion, setCandleVersion] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
   const [meta, setMeta] = useState<ScreenerMetaResponse | null>(null)
-  const [view, setView] = useState<View>('screen')
+  const [view, setView] = useState<View>(new URLSearchParams(window.location.search).get('view') === 'candidates' ? 'candidates' : 'screen')
 
   const [conditions, setConditions] = useState<ScreenerCondition[]>([])
   const [logic, setLogic] = useState<'all' | 'any'>('all')
@@ -191,6 +198,17 @@ export default function ScreenerPage() {
   const [showStyleBoards, setShowStyleBoards] = useState(false)
   const [boardSort, setBoardSort] = useState<'score' | 'limit_up'>('score')
   const [boardQuery, setBoardQuery] = useState('')
+  const [candidateDay,setCandidateDay]=useState<string>()
+  const [candidatesData, setCandidatesData] = useState<CandidatesResponse | null>(null)
+  const [watchItems, setWatchItems] = useState<WatchTrackItem[]>([])
+  const [candidateTab, setCandidateTab] = useState<'pool' | 'tracking' | 'validation'>('pool')
+  const [candidateTarget, setCandidateTarget] = useState<CandidateTarget>()
+  const [trackingFailed, setTrackingFailed] = useState(false)
+  const [trackingLoading, setTrackingLoading] = useState(true)
+  const [watchBusy, setWatchBusy] = useState<string | null>(null)
+  const watchRequest = useRef(0)
+  const [candidatesLoading, setCandidatesLoading] = useState(false)
+  const [backtestOpen, setBacktestOpen] = useState(false)
   const [topicAiOpen, setTopicAiOpen] = useState(false)
   const [topicAiText, setTopicAiText] = useState('')
   const [topicAiBusy, setTopicAiBusy] = useState(false)
@@ -204,6 +222,7 @@ export default function ScreenerPage() {
 
   const [detail, setDetail] = useState<ScreenerItem | null>(null)
   const [insightOpen, setInsightOpen] = useState(false)
+  const [candidateStock, setCandidateStock] = useState<{symbol:string;name:string} | null>(null)
   const [kline, setKline] = useState<KlineBar[]>([])
 
   const fields = meta?.fields || []
@@ -323,28 +342,118 @@ export default function ScreenerPage() {
   }, [])
 
   useEffect(() => {
-    if (view !== 'ladder' || ladderSide !== 'up') return
+    if (view !== 'candidates') return
     let alive = true
-    void screenerApi
-      .sentimentHistory(20)
+    setCandidatesLoading(true)
+    setCandidatesData(null)
+    const load = () => screenerApi
+      .candidates(candidateDay)
       .then((data) => {
-        if (alive) setSentimentHistory(data)
+        if (alive) setCandidatesData(data)
       })
       .catch(() => {
-        if (alive) setSentimentHistory(null)
+        if (alive) setCandidatesData(null)
       })
-    void screenerApi
-      .sentiment()
-      .then((data) => {
-        if (alive) setSentiment(data)
+      .finally(() => {
+        if (alive) setCandidatesLoading(false)
       })
-      .catch(() => {
-        if (alive) setSentiment(null)
-      })
+    void load()
+    const timer = window.setInterval(() => { if (!document.hidden) void load() }, 60000)
     return () => {
       alive = false
+      clearInterval(timer)
     }
-  }, [view, ladderSide, ladder?.trade_date])
+  }, [view, candidateDay])
+
+  useEffect(() => {
+    let alive = true
+    let pending = false
+    const day = tradeDate || undefined
+    async function load() {
+      if (pending) return
+      pending = true
+      const [current, history] = await Promise.allSettled([
+        screenerApi.sentiment(day), screenerApi.sentimentHistory(20, day),
+      ])
+      pending = false
+      if (!alive) return
+      if (current.status === 'fulfilled') setSentiment(current.value)
+      if (history.status === 'fulfilled') setSentimentHistory(history.value)
+    }
+    void load()
+    const timer = window.setInterval(() => { if (!document.hidden) void load() }, 60000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [tradeDate])
+
+  const watchByStock = useMemo(() => new Map(watchItems
+    .filter(item => item.trade_date === candidatesData?.trade_date && !item.archived)
+    .map(item => [item.symbol, item])), [watchItems, candidatesData?.trade_date])
+  const watchedSymbols = useMemo(() => new Set(watchByStock.keys()), [watchByStock])
+
+  const reloadWatch = useCallback(async () => {
+    const request = ++watchRequest.current
+    try {
+      const data = await screenerApi.listWatch(undefined, 30, true)
+      if (request === watchRequest.current) {
+        setWatchItems(data.items)
+        setTrackingFailed(false)
+      }
+    } catch {
+      if (request === watchRequest.current) setTrackingFailed(true)
+    } finally {
+      if (request === watchRequest.current) setTrackingLoading(false)
+    }
+  }, [])
+
+  async function changeTracking(row: {symbol:string; name:string; score?:number|null},
+    source: 'yijiner' | 'erjinsan' | 'weak', date: string, groupKey?: string, archiveId?: number) {
+    if (watchBusy) return
+    setWatchBusy(row.symbol)
+    setError('')
+    // Invalidate requests that began before this change, then refresh to get observation context.
+    ++watchRequest.current
+    try {
+      const saved = archiveId
+        ? await screenerApi.archiveWatch(archiveId)
+        : await screenerApi.addWatch({symbol:row.symbol, name:row.name, score:row.score,
+            source, date, group_key:groupKey, add_to_watchlist:false})
+      setWatchItems(items => [{...items.find(item => item.id === saved.id), ...saved,
+        status: saved.archived ? 'archived' : 'waiting'}, ...items.filter(item => item.id !== saved.id)])
+      await reloadWatch()
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '更新跟踪失败')
+      void reloadWatch()
+    } finally {
+      setWatchBusy(null)
+    }
+  }
+
+  async function addTrackedToWatchlist(row: WatchTrackItem) {
+    if (watchBusy) return
+    setWatchBusy(row.symbol)
+    setError('')
+    try {
+      await stocksApi.createBatch([{symbol:row.symbol, name:row.name, market:'CN'}])
+      setWatchlist(prev => new Set([...prev, row.symbol]))
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '加入自选失败')
+    } finally {
+      setWatchBusy(null)
+    }
+  }
+
+  useEffect(() => {
+    if (view !== 'candidates') return
+    void reloadWatch()
+    const timer = window.setInterval(() => { if (!document.hidden) void reloadWatch() }, 60000)
+    return () => window.clearInterval(timer)
+  }, [view, reloadWatch])
+
+  const openStudio = (symbol: string, date?: string) => {
+    const params = new URLSearchParams({ view: 'studio', symbol, market: 'CN' })
+    if (date) params.set('focus', date)
+    window.open(`/opportunities?${params.toString()}`, '_blank', 'noopener')
+  }
 
   const loadLadder = useCallback((side: 'up' | 'down') => {
     setLadderLoading(true)
@@ -680,6 +789,61 @@ export default function ScreenerPage() {
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-3 p-3">
+      {sentiment?.available ? (
+            <section className="card p-3" aria-label="市场情绪温度">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[11px] text-muted-foreground">情绪温度</span>
+                  <strong className="text-2xl font-semibold tabular-nums">{sentiment.score ?? '--'}</strong>
+                  <span className={'rounded px-1.5 py-0.5 text-[11px] font-medium ' + (String(sentiment.stage).includes('退潮') ? 'bg-emerald-500/15 text-emerald-600' : String(sentiment.stage).includes('高潮') ? 'bg-red-500/15 text-red-600' : 'bg-amber-500/15 text-amber-600')}>
+                    {sentiment.stage}
+                  </span>
+                </div>
+                <div className="text-xs font-medium">{sentiment.verdict}</div>
+                <small className="text-xs text-muted-foreground">{sentiment.trade_date}</small>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-muted-foreground sm:grid-cols-3 lg:grid-cols-6">
+                <span>涨停 <b className="text-foreground">{sentiment.zt_count}</b> / 跌停 <b className="text-foreground">{sentiment.dt_count}</b></span>
+                <span>最高 <b className="text-foreground">{sentiment.max_height} 板</b></span>
+                <span>炸板率 <b className="text-foreground">{sentiment.zhaban_rate}%</b></span>
+                <span>昨涨停溢价 <b className="text-foreground">{sentiment.prev_zt_premium == null ? '--' : `${sentiment.prev_zt_premium > 0 ? '+' : ''}${sentiment.prev_zt_premium}%`}</b></span>
+                <span>晋级 1→2 <b className="text-foreground">{sentiment.promotion?.['1->2'] ?? '--'}%</b> · 2→3 <b className="text-foreground">{sentiment.promotion?.['2->3'] ?? '--'}%</b></span>
+                <span>断板 <b className="text-foreground">{sentiment.broken?.count ?? 0}</b> 只（均 {sentiment.broken?.avg_pct ?? '--'}%）</span>
+              </div>
+              {!!sentimentHistory?.points?.length && (
+                <SentimentTrend points={sentimentHistory.points} />
+              )}
+            {!!sentiment.reasons?.length && (
+                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+                  {sentiment.reasons.map((reason) => (<span key={reason}>· {reason}</span>))}
+                </div>
+              )}
+              <details className="mt-1.5">
+                <summary className="cursor-pointer text-[10px] text-muted-foreground hover:text-foreground">
+                  温度怎么算出来的？
+                </summary>
+                <div className="mt-1 rounded-md border border-border/60 bg-muted/20 p-2 text-[10px] leading-relaxed">
+                  <p className="mb-1 text-muted-foreground">0–100 分，50 分是中性基准；各因子加减后截断到 0–100。</p>
+                  <table className="w-full">
+                    <tbody>
+                      {(sentiment.breakdown || []).map((part: { label: string; value: number; detail: string }) => (
+                        <tr key={part.label} className="align-top">
+                          <td className="whitespace-nowrap pr-2 font-medium">{part.label}</td>
+                          <td className={'whitespace-nowrap pr-2 tabular-nums ' + (part.label === '合计' ? 'font-semibold text-foreground' : part.value > 0 ? 'text-stock-up' : part.value < 0 ? 'text-stock-down' : 'text-muted-foreground')}>
+                            {part.label === '合计' ? '' : part.value > 0 ? '+' : ''}{part.value}
+                          </td>
+                          <td className="text-muted-foreground">{part.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className="mt-1 text-muted-foreground">
+                    阶段：龙一涨停且高度≥6、炸板率&lt;30% → 高潮；高度≥4、炸板率&lt;32%、晋级率≥20% → 发酵；炸板率&gt;35% 或 1→2 晋级率&lt;15% → 分歧；高度≤2 且涨停&lt;40 → 冰点。
+                  </p>
+                </div>
+              </details>
+            </section>
+          ) : <section className="card p-3 text-sm" aria-label="市场情绪温度">情绪温度 <span className="ml-2 text-muted-foreground">暂无可用数据</span></section>}
       {/* 顶部 */}
       <div className="card p-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -690,6 +854,7 @@ export default function ScreenerPage() {
               ['screen', '选股'],
               ['ladder', '连涨天梯'],
               ['boards', '板块强弱'],
+              ['candidates', '候选池'],
             ] as Array<[View, string]>).map(([key, label]) => (
               <button
                 key={key}
@@ -1391,36 +1556,7 @@ export default function ScreenerPage() {
             </div>
           )}
 
-          {ladderSide === 'up' && sentiment?.available && (
-            <div className="card mb-2 p-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-[11px] text-muted-foreground">情绪温度</span>
-                  <strong className="text-2xl font-semibold tabular-nums">{sentiment.score ?? '--'}</strong>
-                  <span className={'rounded px-1.5 py-0.5 text-[11px] font-medium ' + (String(sentiment.stage).includes('退潮') ? 'bg-emerald-500/15 text-emerald-600' : String(sentiment.stage).includes('高潮') ? 'bg-red-500/15 text-red-600' : 'bg-amber-500/15 text-amber-600')}>
-                    {sentiment.stage}
-                  </span>
-                </div>
-                <div className="text-xs font-medium">{sentiment.verdict}</div>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-muted-foreground sm:grid-cols-3 lg:grid-cols-6">
-                <span>涨停 <b className="text-foreground">{sentiment.zt_count}</b> / 跌停 <b className="text-foreground">{sentiment.dt_count}</b></span>
-                <span>最高 <b className="text-foreground">{sentiment.max_height} 板</b></span>
-                <span>炸板率 <b className="text-foreground">{sentiment.zhaban_rate}%</b></span>
-                <span>昨涨停溢价 <b className="text-foreground">{sentiment.prev_zt_premium == null ? '--' : `${sentiment.prev_zt_premium > 0 ? '+' : ''}${sentiment.prev_zt_premium}%`}</b></span>
-                <span>晋级 1→2 <b className="text-foreground">{sentiment.promotion?.['1->2'] ?? '--'}%</b> · 2→3 <b className="text-foreground">{sentiment.promotion?.['2->3'] ?? '--'}%</b></span>
-                <span>断板 <b className="text-foreground">{sentiment.broken?.count ?? 0}</b> 只（均 {sentiment.broken?.avg_pct ?? '--'}%）</span>
-              </div>
-              {!!sentimentHistory?.points?.length && (
-                <SentimentTrend points={sentimentHistory.points} />
-              )}
-            {!!sentiment.reasons?.length && (
-                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-                  {sentiment.reasons.map((reason) => (<span key={reason}>· {reason}</span>))}
-                </div>
-              )}
-            </div>
-          )}
+
           <div className="card p-2">
             <div className="mb-1 flex flex-wrap items-center gap-2 px-1">
               <div className="text-[11px] font-medium">{ladderSide === 'down' ? '跌停梯队' : '涨停梯队'}</div>
@@ -1465,12 +1601,19 @@ export default function ScreenerPage() {
                       onClick={() => void openLadderStock(it)}
                       className={
                     'relative rounded-md border bg-background p-2 text-left transition hover:border-primary/40 active:border-primary/60' +
-                    (it.broken ? ' border-dashed opacity-70' : '')
+                    (it.broken ? ' border-dashed pr-7 opacity-70 sm:pr-8' : '')
                   }
                   title={
                     it.broken
                       ? `昨日 ${it.broken_from || ''} 连板，今日断板（连板中断）`
-                      : undefined
+                      : it.score != null
+                        ? [
+                            `连板分 ${it.score}`,
+                            ...(it.score_factors || [])
+                              .filter((factor) => !factor.missing)
+                              .map((factor) => `${factor.label} ${factor.points > 0 ? '+' : ''}${factor.points}（${factor.detail}）`),
+                          ].join('\n')
+                        : undefined
                   }
                     >
                       <span className="absolute right-2 top-1 text-[10px] text-muted-foreground">
@@ -1480,13 +1623,8 @@ export default function ScreenerPage() {
                           it.time
                         )}
                       </span>
-                      <div className="flex items-center gap-1 pr-10">
-                        <span className="truncate text-xs font-semibold">{it.name}</span>
-                        {it.broken && (
-                          <span className="shrink-0 text-[11px] font-bold leading-none text-red-500" aria-label="断板">
-                            ×
-                          </span>
-                        )}
+                      <div className="flex items-start gap-1 pr-8 sm:pr-10">
+                        <span className="min-w-0 flex-1 break-all text-xs font-semibold leading-snug">{it.name}</span>
                         {it.source === 'local' && (
                           <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9px] text-amber-600">本地</span>
                         )}
@@ -1545,8 +1683,42 @@ export default function ScreenerPage() {
                         距异动 {it.abnormal_room.toFixed(1)}%
                       </span>
                     ) : null}
+                    {it.score != null && (
+                      <span
+                        className={
+                          'shrink-0 rounded px-1 text-[10px] font-medium tabular-nums ' +
+                          (it.score >= 75
+                            ? 'bg-red-500/15 text-red-600'
+                            : it.score >= 60
+                              ? 'bg-amber-500/15 text-amber-600'
+                              : 'bg-muted/60 text-muted-foreground')
+                        }
+                      >
+                        {it.score} 分
+                      </span>
+                    )}
+                    {it.auction_pct != null && (
+                      <span
+                        className={
+                          'shrink-0 rounded px-1 text-[10px] tabular-nums ' +
+                          ((it.auction_pct || 0) >= 2 ? 'bg-red-500/12 text-red-500' : 'bg-muted/60 text-muted-foreground')
+                        }
+                        title="集合竞价涨幅（9:25 撮合）"
+                      >
+                        竞价 {it.auction_pct > 0 ? '+' : ''}
+                        {it.auction_pct}%
+                      </span>
+                    )}
                     {it.stat && <span className="text-[10px] text-muted-foreground">{it.stat}</span>}
                   </div>
+                    {it.broken && (
+                      <span
+                        className="pointer-events-none absolute right-0.5 top-1/2 -translate-y-1/2 text-lg font-bold leading-none text-red-500"
+                        aria-label="断板"
+                      >
+                        ×
+                      </span>
+                    )}
                     </button>
                   ))}
                 </div>
@@ -1636,6 +1808,46 @@ export default function ScreenerPage() {
             )}
           </div>
         </div>
+      )}
+
+      {view === 'candidates' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-1 rounded-lg bg-muted p-1" aria-label="候选池工作区">
+              <button className="rounded-md px-3 py-2 text-sm aria-pressed:bg-background"
+                aria-pressed={candidateTab === 'pool'} onClick={() => setCandidateTab('pool')}>接力候选池</button>
+              <button className="rounded-md px-3 py-2 text-sm aria-pressed:bg-background"
+                aria-pressed={candidateTab === 'tracking'} onClick={() => setCandidateTab('tracking')}>我的跟踪</button>
+              <button className="rounded-md px-3 py-2 text-sm aria-pressed:bg-background"
+                aria-pressed={candidateTab === 'validation'} onClick={() => setCandidateTab('validation')}>策略验证</button>
+            </div>
+          </div>
+          <div hidden={candidateTab !== 'pool'}>
+            {candidatesLoading && <p className="py-10 text-center text-sm text-muted-foreground">正在读取候选…</p>}
+            {!candidatesLoading && !candidatesData && <p className="py-10 text-center text-sm text-muted-foreground">候选池读取失败，请稍后重试。</p>}
+            {candidatesData && <CandidateDesk data={candidatesData} target={candidateTarget}
+              onDay={day => {setCandidateTarget(undefined); setCandidateDay(day)}} openChart={openStudio} openStock={setCandidateStock}
+              watched={watchedSymbols} busy={watchBusy} toggle={(row,mode,groupKey)=>void changeTracking(
+                row, mode === 'weak_to_strong' ? 'weak' : mode, candidatesData.trade_date, groupKey, watchByStock.get(row.symbol)?.id
+              )}/>}
+          </div>
+          {candidateTab === 'validation' && <CandidateValidation onCalibrate={() => setBacktestOpen(true)} />}
+          {candidateTab === 'tracking' && <CandidateTracking items={watchItems} busy={watchBusy}
+            loading={trackingLoading} failed={trackingFailed} reload={reloadWatch} watchlist={watchlist}
+            openCandidate={item => {
+              setCandidateDay(item.trade_date)
+              setCandidateTarget({day:item.trade_date, symbol:item.symbol, groupKey:item.group_key})
+              setCandidateTab('pool')
+            }}
+            openStock={setCandidateStock} addStock={item => void addTrackedToWatchlist(item)}
+            change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'erjinsan' ? 'erjinsan' : 'yijiner',
+              item.trade_date, item.group_key, item.archived ? undefined : item.id)}
+          />}
+        </div>
+      )}
+
+      {backtestOpen && (
+        <ScoreBacktestDialog open={backtestOpen} onClose={() => setBacktestOpen(false)} onOpen={openStudio} />
       )}
 
       {view === 'boards' && (
@@ -1830,6 +2042,11 @@ export default function ScreenerPage() {
         </>
       )}
 
+      {candidateStock && <StockInsightModal
+        open onOpenChange={(open) => { if (!open) setCandidateStock(null) }}
+        symbol={candidateStock.symbol} market="CN" stockName={candidateStock.name}
+      />}
+
       {detail && (
         <StockInsightModal
           open={insightOpen}
@@ -1839,6 +2056,144 @@ export default function ScreenerPage() {
           stockName={detail.name}
         />
       )}
+    </div>
+  )
+}
+
+
+function ScoreBacktestDialog({
+  open,
+  onClose,
+  onOpen,
+}: {
+  open: boolean
+  onClose: () => void
+  onOpen: (symbol: string, date?: string) => void
+}) {
+  const [data, setData] = useState<ScoreBacktestResponse | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!open || data) return
+    let alive = true
+    setBusy(true)
+    setError('')
+    void screenerApi
+      .scoreBacktest(120)
+      .then((result) => {
+        if (alive) setData(result)
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : '回测失败')
+      })
+      .finally(() => {
+        if (alive) setBusy(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [open, data])
+
+  const [samples, setSamples] = useState<Array<ScoreSample & { loading?: boolean }>>([])
+
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-label="连板分回测校准">
+      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-xl border border-border bg-card p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <h3 className="text-sm font-medium">连板分回测校准（120 个交易日）</h3>
+          <button type="button" className="text-xs text-muted-foreground" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+        {busy && (
+          <div className="py-10 text-center text-xs text-muted-foreground">
+            首次计算约 2–4 分钟（回放 120 个交易日）…
+          </div>
+        )}
+        {error && <div className="py-6 text-center text-xs text-red-500">{error}</div>}
+        {data && (
+          <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+            <p className="text-[11px] text-muted-foreground">
+              样本 {data.total_samples} 只涨停 · 次日连板基线 {data.baseline}% · {data.note}
+            </p>
+            <table className="mt-2 w-full text-[11px]">
+              <thead>
+                <tr className="border-b border-border text-left text-muted-foreground">
+                  <th className="py-1">板位</th>
+                  <th>样本</th>
+                  <th>晋级基线</th>
+                  <th>分数分层（率 / 超额）</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data.level_layers || []).map((lv) => (
+                  <tr key={lv.level} className="border-b border-border/50">
+                    <td className="py-1 font-medium">{lv.level_label}</td>
+                    <td className="tabular-nums">{lv.samples}</td>
+                    <td className="tabular-nums">{lv.baseline_rate}%</td>
+                    <td className="tabular-nums">
+                      {(lv.buckets || []).map((bucket) => (
+                        <span
+                          key={bucket.label}
+                          className={
+                            'mr-2 ' + (bucket.lift >= 2 ? 'text-red-500' : bucket.lift <= -2 ? 'text-emerald-600' : 'text-muted-foreground')
+                          }
+                          title={`${bucket.label} 分：样本 ${bucket.samples}，连板 ${bucket.wins} 只`}
+                        >
+                          {bucket.label}: {bucket.rate}% ({bucket.lift > 0 ? '+' : ''}
+                          {bucket.lift})
+                        </span>
+                      ))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="mt-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] text-muted-foreground">抽查样本：</span>
+                {[1, 2, 3].map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    onClick={() => {
+                      setSamples([])
+                      void screenerApi.scoreSamples(120, level === 1 ? 65 : undefined, level).then((r) =>
+                        setSamples(r.items)
+                      )
+                    }}
+                    className="rounded border border-border px-2 py-0.5 text-[10px] hover:border-primary/50"
+                  >
+                    {level} 板高分
+                  </button>
+                ))}
+              </div>
+              {samples.length > 0 && (
+                <div className="mt-2 grid max-h-64 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
+                  {samples.slice(0, 40).map((row) => (
+                    <button
+                      key={`${row.trade_date}-${row.symbol}`}
+                      type="button"
+                      onClick={() => onOpen(row.symbol, row.trade_date)}
+                      className="flex items-center gap-1.5 rounded border border-border/60 px-2 py-1 text-left text-[11px] hover:border-primary/50"
+                    >
+                      <span className={row.next_limit_up ? 'text-red-500' : 'text-muted-foreground'}>
+                        {row.next_limit_up ? '✓' : '✗'}
+                      </span>
+                      <span className="truncate">{row.name || row.symbol}</span>
+                      <span className="ml-auto tabular-nums text-muted-foreground">
+                        {row.score} 分 · {row.trade_date.slice(5)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

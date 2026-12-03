@@ -149,6 +149,8 @@ class ThemeVendor:
                         turnover_rate=_safe_float(it.get("hs")),
                         limit_up_days=_safe_int(it.get("lbc")),
                         first_seal_time=_fmt_seal_time(it.get("fbt")),
+                        last_seal_time=_fmt_seal_time(it.get("lbt")),
+                        breaks_reported=it.get("zbc") is not None,
                         seal_fund=_safe_float(it.get("fund")),
                         break_count=_safe_int(it.get("zbc")),
                         industry=str(it.get("hybk") or "").strip(),

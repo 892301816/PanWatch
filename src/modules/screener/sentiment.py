@@ -37,7 +37,7 @@ def _limit_price_of(symbol: str, prev_close: float) -> float:
     return _limit_price(prev_close, _board_limit_pct(symbol))
 
 
-def _load_window(trade_date: str, days: int = WINDOW_DAYS + 2) -> tuple[list[str], dict[str, list[tuple[str, float, float, float]]]]:
+def _load_window(trade_date: str, days: int = WINDOW_DAYS + 2, *, include_previous: bool = False) -> tuple[list[str], dict[str, list[tuple[str, float, float, float]]]]:
     db = SessionLocal()
     try:
         dates = [
@@ -50,7 +50,7 @@ def _load_window(trade_date: str, days: int = WINDOW_DAYS + 2) -> tuple[list[str
                 {"day": trade_date, "n": max(3, int(days))},
             )
         ]
-        if trade_date not in dates:
+        if not dates or trade_date not in dates and not include_previous:
             return [], {}
         rows = db.execute(
             text(
@@ -240,6 +240,65 @@ def _abnormal_room(prev_state: dict) -> dict[str, float]:
 prev_date_holder: dict[str, str] = {}
 
 
+def _snapshot_rows(trade_date: str) -> dict[str, dict]:
+    """当日快照（盘中实时），返回 symbol → 行。"""
+    try:
+        from src.modules.screener import snapshot as snapshot_mod
+
+        rows = snapshot_mod.get_snapshot() or []
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "")
+        if symbol:
+            out[symbol] = row
+    return out
+
+
+def _intraday_state(trade_date: str, prev_day: str, series: dict, prev_state: dict) -> dict | None:
+    """盘中（当日日K还没落库）时，用涨停池 + 实时快照构造当日状态。"""
+    try:
+        from src.modules.screener import limit_up_service
+
+        pool_meta = limit_up_service.get_pool(trade_date)
+        pool = pool_meta.get("items") or []
+    except Exception:  # noqa: BLE001
+        pool = []
+    snaps = _snapshot_rows(trade_date)
+    if not pool and not snaps:
+        return None
+
+    zt: set[str] = set()
+    streak: dict[str, int] = {}
+    for item in pool:
+        symbol = str(item.get("symbol") or "")
+        if not symbol:
+            continue
+        zt.add(symbol)
+        streak[symbol] = int(item.get("limit_up_days") or 0) or 1
+
+    zb: set[str] = set()
+    dt: set[str] = set()
+    for symbol, row in snaps.items():
+        if symbol in zt:
+            continue
+        change = row.get("change_pct")
+        high = row.get("high")
+        previous = None
+        for day, close, _high, _v in series.get(symbol, []):
+            if day == prev_day:
+                previous = close
+                break
+        if previous and previous > 0:
+            limit_price = _limit_price_of(symbol, previous)
+            if high is not None and float(high) >= limit_price - 1e-6:
+                zb.add(symbol)
+        if change is not None and float(change) <= -9.5:
+            dt.add(symbol)
+    return {"zt": zt, "zb": zb, "dt": dt, "streak": streak, "snaps": snaps}
+
+
 def compute_sentiment(trade_date: str | None = None) -> dict:
     if trade_date:
         key = trade_date
@@ -250,29 +309,67 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
             key = str(row[0]) if row and row[0] else str(date.today())
         finally:
             db.close()
-    if key in _cache:
-        return _cache[key]
+    import time as _time
 
-    dates, series = _load_window(key)
-    if not dates or key not in dates:
+    cached = _cache.get(key)
+    if cached:
+        # 盘中数据会变，缓存 60 秒；收盘后长期缓存
+        if not cached.get("_intraday") or _time.time() - float(cached.get("_ts") or 0) < 60:
+            return cached
+    # 最新交易日：无论盘中盘后都以 60 秒 TTL 刷新，避免数据更新后界面卡在旧结论
+
+    dates, series = _load_window(key, include_previous=True)
+    if not dates:
         return {"trade_date": key, "available": False}
 
-    today = _day_states(key, dates, series)
-    pos = dates.index(key)
-    prev_day = dates[pos - 1] if pos > 0 else None
-    prev = _day_states(prev_day, dates, series) if prev_day else {"zt": set(), "zb": set(), "dt": set(), "streak": {}}
+    intraday = key not in dates
+    if intraday:
+        prev_day = max(d for d in dates if d < key)
+        prev = _day_states(prev_day, dates, series)
+        today = _intraday_state(key, prev_day, series, prev)
+        if today is None:
+            return {"trade_date": key, "available": False}
+    else:
+        today = _day_states(key, dates, series)
+        pos = dates.index(key)
+        prev_day = dates[pos - 1] if pos > 0 else None
+        prev = _day_states(prev_day, dates, series) if prev_day else {"zt": set(), "zb": set(), "dt": set(), "streak": {}}
 
     zt_n, zb_n, dt_n = len(today["zt"]), len(today["zb"]), len(today["dt"])
     zhaban_rate = round(zb_n / (zt_n + zb_n) * 100, 1) if (zt_n + zb_n) else 0.0
-    premium, _ = _avg_change(sorted(prev["zt"]), key, dates, series)
-    broken = sorted(prev["zt"] - today["zt"])
-    broken_avg, broken_ld = _avg_change(broken, key, dates, series)
+    if intraday:
+        snaps = today.get("snaps") or {}
+        def _snap_avg(symbols: list[str]) -> tuple[float | None, int]:
+            values = []
+            limit_down = 0
+            for symbol in symbols:
+                row = snaps.get(symbol)
+                if not row or row.get("change_pct") is None:
+                    continue
+                pct = float(row["change_pct"])
+                values.append(pct)
+                if pct <= -9.5:
+                    limit_down += 1
+            if not values:
+                return None, limit_down
+            return sum(values) / len(values), limit_down
+
+        premium, _ = _snap_avg(sorted(prev["zt"]))
+        broken = sorted(prev["zt"] - today["zt"])
+        broken_avg, broken_ld = _snap_avg(broken)
+    else:
+        premium, _ = _avg_change(sorted(prev["zt"]), key, dates, series)
+        broken = sorted(prev["zt"] - today["zt"])
+        broken_avg, broken_ld = _avg_change(broken, key, dates, series)
     promotion = _promotion(prev, today)
 
     leader = _leader_of(today, series, key)
     leader_info: dict = {"symbol": None, "name": "", "height": 0, "status": "unknown", "reason": ""}
     prev_limit_symbols = set(prev["zt"])
-    if leader:
+    prev_streak = prev.get("streak") or {}
+    old_height = max(prev_streak.values(), default=0)
+    old_front = sorted(code for code, height in prev_streak.items() if height == old_height)
+    if leader and (not old_front or any(code in today["zt"] for code in old_front)):
         leader_info.update({"symbol": leader["symbol"], "height": leader["height"], "status": "limit_up"})
     else:
         # 龙一断板：取昨日最高板
@@ -312,7 +409,8 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         try:
             from src.modules.screener import concepts as concept_index
 
-            concept_index.ensure_concept_index(key)
+            if key == date.today().isoformat():
+                concept_index.ensure_concept_index(key)
             concept_map = concept_index.get_concept_map(key) or {}
             names = [item.get("name") for item in (concept_map.get(leader_info["symbol"]) or []) if isinstance(item, dict)]
             concept = next((item for item in names if item), "")
@@ -332,7 +430,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
     fade = _fade_signal(premium, zhaban_rate, broken_avg)
     score_value, stage, verdict = _score_and_stage(
         zt_count=zt_n,
-        max_height=leader_info.get("height") or 0,
+        max_height=(leader or {}).get("height", 0),
         zhaban_rate=zhaban_rate,
         premium=premium,
         promotion=promotion,
@@ -367,7 +465,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         score += (promotion["1->2"] - 35) * 0.25
     score -= max(0, zhaban_rate - 25) * 0.6
     score += min(10, zt_n / 10)
-    score += min(8, leader_info.get("height", 0) * 1.2)
+    score += min(8, (leader or {}).get("height", 0) * 1.2)
     score = max(0, min(100, round(score)))
 
     result = {
@@ -376,7 +474,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         "zt_count": zt_n,
         "zb_count": zb_n,
         "dt_count": dt_n,
-        "max_height": leader_info.get("height") or 0,
+        "max_height": (leader or {}).get("height", 0),
         "zhaban_rate": zhaban_rate,
         "prev_zt_premium": None if premium is None else round(premium, 2),
         "promotion": promotion,
@@ -386,14 +484,25 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
             "limit_down": broken_ld,
         },
         "leader": leader_info,
+        "previous_front": [{"symbol": code, "continued": code in today["zt"]} for code in old_front],
+        "today_front": sorted(code for code, height in today["streak"].items() if height == (leader or {}).get("height")),
         "relay": relay,
         "score": score_value,
         "stage": stage,
         "verdict": verdict,
+        "breakdown": _score_breakdown(
+            zt_count=zt_n,
+            max_height=(leader or {}).get("height", 0),
+            zhaban_rate=zhaban_rate,
+            premium=premium,
+            promotion=promotion,
+        ),
         "reasons": reasons,
     }
+    result["_intraday"] = intraday
+    result["_ts"] = _time.time()
     _cache[key] = result
-    return result
+    return {k: v for k, v in result.items() if not k.startswith("_")}
 
 
 def _relay_strong(premium, promotion, zhaban_rate) -> bool:
@@ -419,12 +528,23 @@ def _score_and_stage(
     stage = "震荡"
     verdict = ""
     if leader_status == "limit_up":
-        if zt_count >= 80 and max_height >= 6:
+        promo_1_2 = promotion.get("1->2")
+        # 发酵必须同时满足：涨停量、高度、炸板率、溢价、晋级率全部健康；
+        # 否则「涨停数+高度」达标但情绪转弱的假发酵会误导决策
+        if zt_count >= 80 and max_height >= 6 and zhaban_rate < 30 and (premium is not None and premium > 2):
             stage, verdict = "高潮", "高度与涨停数同步走高，注意次日不接力"
-        elif zt_count >= 50 and max_height >= 4:
-            stage, verdict = "发酵", "主线明确，梯队完整"
+        elif (
+            zt_count >= 50
+            and max_height >= 4
+            and zhaban_rate < 32
+            and (premium is None or premium >= 0)
+            and (promo_1_2 is None or promo_1_2 >= 20)
+        ):
+            stage, verdict = "发酵", "涨停、高度、炸板率、晋级率全面健康，主线明确"
         elif max_height <= 2 and zt_count < 40:
             stage, verdict = "冰点", "高度被压到 2 板以内，等待修复"
+        elif zhaban_rate > 35 or (promo_1_2 is not None and promo_1_2 < 15):
+            stage, verdict = "分歧", "涨停面尚可但炸板率高、晋级率低，情绪实质转弱"
         else:
             stage, verdict = "修复", "赚钱效应回暖，可轻仓试错"
     else:
@@ -453,6 +573,35 @@ def _score_and_stage(
     return max(0, min(100, round(score))), stage, verdict
 
 
+def _score_breakdown(*, zt_count, max_height, zhaban_rate, premium, promotion) -> list[dict]:
+    """把温度分拆成可解释的加减项（与 _score_and_stage 的权重一一对应）。"""
+    parts: list[dict] = [{"label": "基础分", "value": 50.0, "detail": "所有市场从 50 分起算"}]
+    score = 50.0
+    if premium is not None:
+        delta = max(-20, min(20, premium * 4))
+        score += delta
+        parts.append({"label": "昨日涨停溢价", "value": round(delta, 1), "detail": f"{premium:+.2f}% × 4（上限 ±20）"})
+    if promotion.get("2->3") is not None:
+        delta = (promotion["2->3"] - 45) * 0.4
+        score += delta
+        parts.append({"label": "2→3 晋级率", "value": round(delta, 1), "detail": f"{promotion['2->3']}% − 45%，× 0.4"})
+    if promotion.get("1->2") is not None:
+        delta = (promotion["1->2"] - 35) * 0.25
+        score += delta
+        parts.append({"label": "1→2 晋级率", "value": round(delta, 1), "detail": f"{promotion['1->2']}% − 35%，× 0.25"})
+    delta = -max(0, zhaban_rate - 25) * 0.6
+    score += delta
+    parts.append({"label": "炸板率", "value": round(delta, 1), "detail": f"{zhaban_rate}% 超过 25% 部分 × 0.6 扣分"})
+    delta = min(10, zt_count / 10)
+    score += delta
+    parts.append({"label": "涨停家数", "value": round(delta, 1), "detail": f"{zt_count} 家 ÷ 10（上限 10）"})
+    delta = min(8, (max_height or 0) * 1.2)
+    score += delta
+    parts.append({"label": "最高连板", "value": round(delta, 1), "detail": f"{max_height} 板 × 1.2（上限 8）"})
+    parts.append({"label": "合计", "value": round(max(0, min(100, score)), 1), "detail": "最终温度（0–100）"})
+    return parts
+
+
 def _metrics_for(trade_date: str, dates: list, series: dict, prev_state: dict) -> dict:
     today = _day_states(trade_date, dates, series)
     zt_n, zb_n, dt_n = len(today["zt"]), len(today["zb"]), len(today["dt"])
@@ -479,15 +628,19 @@ def _metrics_for(trade_date: str, dates: list, series: dict, prev_state: dict) -
     }
 
 
-def history(days: int = 20) -> dict:
-    """最近 N 个交易日的情绪序列（用于判断趋势，比单日更可靠）。"""
+def history(days: int = 20, end_date: str | None = None) -> dict:
+    """最近 N 个交易日的情绪序列（用于判断趋势，比单日更可靠）。
+
+    ``end_date`` 可传当日（盘中）：此时末尾会追加一个实时点。
+    """
     days = max(5, min(60, int(days)))
     db = SessionLocal()
     try:
         row = db.execute(text("SELECT MAX(trade_date) FROM daily_bars")).fetchone()
-        end = str(row[0]) if row and row[0] else str(date.today())
+        bar_end = str(row[0]) if row and row[0] else str(date.today())
     finally:
         db.close()
+    end = (end_date or bar_end).strip() or bar_end
     cache_key = f"history:{end}:{days}"
     if cache_key in _cache:
         return _cache[cache_key]
@@ -526,6 +679,28 @@ def history(days: int = 20) -> dict:
             "promotion_2_3": metrics["promotion"].get("2->3"),
         })
         prev_state = _day_states(day, dates, series)
-    result = {"trade_date": end, "days": days, "points": points[-days:]}
+    points = points[-days:]
+    if end > bar_end:
+        try:
+            live = compute_sentiment(end)
+        except Exception:  # noqa: BLE001
+            live = None
+        if live and live.get("available"):
+            points = points[-(days - 1):] + [
+                {
+                    "trade_date": end,
+                    "score": live.get("score"),
+                    "stage": live.get("stage"),
+                    "zt_count": live.get("zt_count"),
+                    "dt_count": live.get("dt_count"),
+                    "max_height": live.get("max_height"),
+                    "zhaban_rate": live.get("zhaban_rate"),
+                    "premium": live.get("prev_zt_premium"),
+                    "broken_count": (live.get("broken") or {}).get("count"),
+                    "promotion_1_2": (live.get("promotion") or {}).get("1->2"),
+                    "promotion_2_3": (live.get("promotion") or {}).get("2->3"),
+                }
+            ]
+    result = {"trade_date": end, "days": days, "points": points}
     _cache[cache_key] = result
     return result

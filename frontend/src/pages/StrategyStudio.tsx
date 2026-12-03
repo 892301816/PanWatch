@@ -310,6 +310,11 @@ export default function StrategyStudio({
   const [focus, setFocus] = useState<{ date: string }>(),
     [picked, setPicked] = useState(''),
     [order, setOrder] = useState<number | null>(null)
+  // 外部跳转（回测样本核对）带 ?focus=YYYY-MM-DD：K线加载完成后定位到该日
+  const focusParam =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('focus')
+      : null
   const [shelf, setShelf] = useState<Draft[]>(() => {
     try {
       const a = JSON.parse(sessionStorage.getItem('pw:studio:shelf') || '[]')
@@ -446,6 +451,14 @@ export default function StrategyStudio({
   const bars =
     (useSnapshot ? report.result.chart_bars : preview?.bars) || emptyBars
   const orders = useSnapshot ? report.result.orders || emptyOrders : emptyOrders
+  useEffect(() => {
+    if (!focusParam || focusParam.length !== 10) return
+    if (focus?.date === focusParam) return
+    if (bars.some((bar) => bar.date === focusParam)) {
+      setFocus({ date: focusParam })
+      setPicked(focusParam)
+    }
+  }, [bars, focusParam, focus])
   const actual = bars.find((b) => b.date === picked)
   const dirty = draft.source !== applied.source || draft.name !== applied.name
   const fullName = structured?.name || applied.name

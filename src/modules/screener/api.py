@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.modules.screener import ai_parse, concepts, engine, snapshot, topics
+from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, topics
 from src.modules.screener.constants import (
     DISCLAIMER,
     FIELD_CATALOG,
@@ -117,11 +117,14 @@ def run_screen(payload: ScreenIn):
 
 
 @router.get("/sentiment/history")
-def get_sentiment_history(days: int = Query(default=20, ge=5, le=60)):
+def get_sentiment_history(
+    days: int = Query(default=20, ge=5, le=60),
+    date: str | None = Query(default=None, description="截止日期，盘中传当日"),
+):
     """最近 N 个交易日的情绪序列，用于判断退潮趋势。"""
     from src.modules.screener import sentiment
 
-    return sentiment.history(days)
+    return sentiment.history(days, date)
 
 
 @router.get("/sentiment")
@@ -408,3 +411,366 @@ def delete_topic(name: str):
     ]
     topics.save_user_topics(items)
     return {"name": name, "removed": True}
+
+
+# ── 连板概率打分 / 竞价 / 候选池 / 回测校准 ───────────────────────────
+
+@router.get("/auction")
+def get_auction(date: str | None = Query(default=None, description="YYYY-MM-DD")):
+    """9:25 集合竞价快照（当日抓取）。"""
+    day = date or snapshot.latest_trade_date().isoformat()
+    snaps = auction.snapshot_map(day)
+    return {
+        "trade_date": day,
+        "count": len(snaps),
+        "items": [
+            {"symbol": symbol, **{k: v for k, v in row.items()}}
+            for symbol, row in snaps.items()
+        ],
+    }
+
+
+@router.get("/candidates")
+def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-DD")):
+    """盘后候选池：一进二 / 二进三 / 弱转强观察（附竞价数据）。"""
+    from datetime import date as Date
+    from src.modules.screener import candidates
+    day = date or desk.latest_completed()
+    try:
+        Date.fromisoformat(day)
+    except ValueError as exc:
+        raise HTTPException(422, "候选日格式无效") from exc
+    now = desk.local_now()
+    if day > now.date().isoformat() or day == now.date().isoformat() and now.hour < 15:
+        raise HTTPException(422, "收盘前请查看上一交易日的候选")
+    pool = desk.freeze(day)
+    observation = pool["observation_date"]
+    snaps = auction.snapshot_map(observation)
+    result = {k:v for k,v in pool.items() if k != "companions"}
+    for mode in desk.GROUPS:
+        result[mode] = [candidates.with_auction(row, observation, snaps) for row in pool[mode]]
+    result["weak_to_strong_confirmed"] = [r for r in result["weak_to_strong"] if (r.get("auction_pct") or 0) >= 2]
+    result["groups"] = [{**g, "auctions": {m["symbol"]: snaps[m["symbol"]] for m in g["members"] if m["symbol"] in snaps}}
+                        for g in pool["groups"]]
+    result["auction_count"] = len(snaps)
+    result["dates"] = sorted(set(candidates.available_days(40)) | {day}, reverse=True)
+    return result
+
+
+class CadenceIn(BaseModel):
+    key: str = Field(min_length=1,max_length=160)
+    minutes: int
+
+
+@router.put("/desk/cadence")
+def update_desk_cadence(payload: CadenceIn):
+    if payload.minutes not in (0, 10, 30):
+        raise HTTPException(422, "周期仅支持关闭、10 或 30 分钟")
+    desk.set_cadence(payload.key, payload.minutes)
+    return {"minutes": payload.minutes}
+
+
+@router.get("/desk/history")
+def desk_history(day: str, key: str):
+    from src.modules.screener.desk_rounds import comparison_metrics, reconstruct
+    pools = desk.records(day, "pool")
+    group = next((g for g in pools[0]["data"]["groups"] if g["key"] == key), None) if pools else None
+    if not group:
+        raise HTTPException(404,"无此竞争组")
+    rounds = desk.records(day, "round", key)
+    if not any(r["observed"] == "15:00" for r in rounds):
+        rebuilt = reconstruct(pools[0]["data"],group)
+        if rebuilt:
+            rounds.append(rebuilt)
+    baseline = comparison_metrics(day, group["members"])
+    closing = {}
+    if any(row["observed"] == "15:00" for row in rounds):
+        closing = comparison_metrics(pools[0]["data"]["observation_date"], group["members"])
+    return {"rounds": rounds, "reviews": desk.records(day, "ai", key), "minutes": desk.cadence(key),
+            "baseline": baseline, "closing": closing}
+
+
+@router.get("/desk/evaluation")
+def desk_evaluation(start: str="2000-01-01", end: str="9999-12-31", holdout: str | None=None):
+    from src.modules.screener.desk_outcomes import evaluate
+    return evaluate(start,end,holdout)
+
+
+@router.get("/score/backtest")
+def get_score_backtest(days: int = Query(default=120, ge=30, le=500)):
+    """连板打分历史回测：分层（整体 + 分板位）统计次日连板率。
+
+    首次计算约 2-4 分钟（120 个交易日），结果按 days 缓存。
+    """
+    from src.modules.screener import score_backtest
+
+    return score_backtest.run_backtest(days)
+
+
+@router.get("/score/samples")
+def get_score_samples(
+    days: int = Query(default=120, ge=30, le=500),
+    score_min: int | None = Query(default=None, ge=0, le=100),
+    level: int | None = Query(default=None, ge=1, le=20),
+):
+    """回测样本明细（可按分数/板位筛选），用于在 K 线工作台逐笔核对。"""
+    from src.modules.screener import score_backtest
+
+    result = score_backtest.run_backtest(days)
+    rows = result.get("samples") or []
+    if score_min is not None:
+        rows = [row for row in rows if (row.get("score") or 0) >= score_min]
+    if level is not None:
+        rows = [row for row in rows if (row.get("limit_up_days") or 0) == level]
+    rows.sort(key=lambda row: (-(row.get("score") or 0), row["trade_date"]))
+    return {"total": len(rows), "items": rows[:200]}
+
+# ── 候选池关注与胜率跟踪 ─────────────────────────────────────────────
+
+class WatchIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=16)
+    name: str = ""
+    source: str = Field(default="yijiner", pattern="^(yijiner|erjinsan|weak)$")
+    score: int | None = None
+    date: str | None = None
+    add_to_watchlist: bool = True
+    group_key: str = Field(default="", max_length=160)
+
+
+@router.post("/watch")
+def add_watch(payload: WatchIn, db: Session = Depends(get_db)):
+    """关注候选票：写入跟踪表，并加入自选股。"""
+    from src.modules.screener import watchtrack
+
+    day = payload.date or snapshot.latest_trade_date().isoformat()
+    row = watchtrack.add(day, payload.symbol, payload.name, source=payload.source, score=payload.score, group_key=payload.group_key)
+
+    added = False
+    if payload.add_to_watchlist:
+        try:
+            from src.platform.persistence.models import Stock
+
+            exists = (
+                db.query(Stock)
+                .filter(Stock.symbol == payload.symbol, Stock.market == "CN")
+                .first()
+            )
+            if not exists:
+                from sqlalchemy import func
+
+                max_order = db.query(func.max(Stock.sort_order)).scalar() or 0
+                db.add(
+                    Stock(
+                        symbol=payload.symbol,
+                        name=payload.name or payload.symbol,
+                        market="CN",
+                        sort_order=int(max_order) + 1,
+                    )
+                )
+                db.commit()
+                added = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[关注] 加入自选失败 %s: %s", payload.symbol, exc)
+    return {**row, "watchlist_added": added}
+
+
+@router.get("/watch")
+def list_watch(date: str | None = Query(default=None), days: int = Query(default=10, ge=1, le=30),
+               with_context: bool = False):
+    from src.modules.screener import watchtrack
+
+    result = watchtrack.listing(date, days)
+    if with_context:
+        result["items"] = watchtrack.with_desk_context(result["items"])
+    return result
+
+
+@router.put("/watch/{track_id}/archive")
+def archive_watch(track_id: int):
+    from src.modules.screener import watchtrack
+
+    row = watchtrack.archive(track_id)
+    if row is None:
+        raise HTTPException(404, "跟踪记录不存在")
+    return row
+
+
+@router.delete("/watch/{track_id}")
+def delete_watch(track_id: int):
+    from src.modules.screener import watchtrack
+
+    return {"removed": watchtrack.remove(track_id)}
+
+
+@router.get("/watch/stats")
+def watch_stats():
+    from src.modules.screener import watchtrack
+
+    return watchtrack.stats()
+
+
+@router.post("/watch/settle")
+def settle_watch(date: str | None = Query(default=None)):
+    """手动回填结果（每日收盘后自动跑，也可手动触发）。"""
+    from src.modules.screener import watchtrack
+
+    return {"settled": watchtrack.settle_pending(date)}
+
+
+class WatchAiIn(BaseModel):
+    id: int | None = None
+    symbol: str | None = None
+    model_id: int | None = None
+
+
+@router.post("/watch/ai")
+async def watch_ai(payload: WatchAiIn, db: Session = Depends(get_db)):
+    """对关注的票做 AI 研判，并把结论记录到跟踪表。"""
+    import asyncio
+    import json
+    import os
+
+    from src.modules.screener import watchtrack
+    from src.platform.persistence.database import SessionLocal
+
+    track = None
+    if payload.id is not None:
+        watchtrack.ensure_table()
+
+        local = SessionLocal()
+        try:
+            track = local.query(watchtrack.CandidateTrack).filter(watchtrack.CandidateTrack.id == payload.id).first()
+            if track:
+                row = watchtrack._to_dict(track)
+            else:
+                row = None
+        finally:
+            local.close()
+    elif payload.symbol:
+        row = {"symbol": payload.symbol, "name": "", "trade_date": snapshot.latest_trade_date().isoformat(), "score": None}
+    else:
+        raise HTTPException(400, "需要 id 或 symbol")
+
+    if not row:
+        raise HTTPException(404, "跟踪记录不存在")
+
+    as_day = row["trade_date"]
+    pools = desk.records(as_day, "pool")
+    groups = [g for g in pools[0]["data"]["groups"] if row["symbol"] in g["candidates"]] if pools else []
+    group = next((g for g in groups if g["key"] == row.get("group_key")), groups[0] if groups else None)
+    context = {"symbol":row["symbol"], "signal_day":as_day, "name":row.get("name"), "score":row.get("score")}
+    if group:
+        context["group"] = group
+        rounds = desk.records(as_day, "round", group["key"])
+        if rounds:
+            context["evidence"] = rounds[-1]["data"]
+            context["available_at"] = rounds[-1]["visible"]
+    if "evidence" not in context:
+        context.update(_stock_context(row["symbol"], as_day))
+    system = (
+        "你是 A 股短线打板研究员。基于给定数据，判断这只票明天可能的走势与风险。\n"
+        "只输出 JSON：{\"verdict\":\"看多/中性/看空\",\"thesis\":\"两句话内的核心逻辑\","
+        "\"risks\":[\"风险点\"],\"plan\":\"次日操作建议（竞价/开盘/止损）\",\"confidence\":0-100}\n"
+        "要求：结论必须落到可执行动作，不写空话；数据不足时明确说不足。"
+    )
+    try:
+        from src.platform.ai.ai_failover import get_configured_failover_client
+
+        client = get_configured_failover_client(db, payload.model_id)
+        content = await asyncio.wait_for(
+            client.chat(system, json.dumps(context, ensure_ascii=False)[:6000], temperature=0.3),
+            timeout=float(os.environ.get("AI_WATCH_TIMEOUT", "60")),
+        )
+        raw = (content or "").strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        start, end = raw.find("{"), raw.rfind("}")
+        result = json.loads(raw[start:end + 1]) if start >= 0 and end > start else {"verdict": "", "thesis": raw}
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "AI 研判超时，请重试") from None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[关注] AI 研判失败: %s", exc)
+        raise HTTPException(502, f"AI 研判失败：{exc}") from exc
+
+    text = " | ".join(
+        part
+        for part in [
+            str(result.get("verdict") or ""),
+            str(result.get("thesis") or ""),
+            "风险：" + "、".join(result.get("risks") or []) if result.get("risks") else "",
+            "计划：" + str(result.get("plan") or "") if result.get("plan") else "",
+        ]
+        if part
+    )
+    if group:
+        desk.save(as_day,"manual",group["key"],desk.local_now().isoformat(timespec="microseconds"),{"symbol":row["symbol"],"text":text})
+    if payload.id is not None:
+        from datetime import datetime
+
+        from src.platform.persistence.database import SessionLocal
+
+        local = SessionLocal()
+        try:
+            record = local.query(watchtrack.CandidateTrack).filter(watchtrack.CandidateTrack.id == payload.id).first()
+            if record:
+                record.ai_view = text
+                record.ai_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                local.commit()
+        finally:
+            local.close()
+    return {"analysis": result, "text": text}
+
+
+def _stock_context(symbol: str, day: str) -> dict:
+    """拼装 AI 研判所需的个股上下文。"""
+    from sqlalchemy import text as _text
+
+    from src.platform.persistence.database import SessionLocal
+
+    context: dict = {"symbol": symbol}
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            _text(
+                "SELECT trade_date, close FROM daily_bars WHERE symbol = :s AND trade_date<=:day "
+                "ORDER BY trade_date DESC LIMIT 25"
+            ),
+            {"s": symbol, "day":day},
+        ).fetchall()
+        closes = [float(row[1]) for row in rows[::-1] if row[1] is not None]
+        if len(closes) >= 2:
+            context["recent_pct"] = [round((closes[i] / closes[i - 1] - 1) * 100, 2) for i in range(1, len(closes))]
+        if closes:
+            context["latest_close"] = closes[-1]
+        pool_row = db.execute(
+            _text(
+                "SELECT trade_date, limit_up_days, first_seal_time, break_count, seal_fund, "
+                "turnover_rate, change_pct FROM limit_up_pool WHERE symbol = :s AND trade_date<=:day "
+                "ORDER BY trade_date DESC LIMIT 1"
+            ),
+            {"s": symbol, "day":day},
+        ).fetchone()
+        if pool_row:
+            context["limit_up"] = {
+                "date": pool_row[0],
+                "days": pool_row[1],
+                "first_seal": pool_row[2],
+                "breaks": pool_row[3],
+                "seal_fund": pool_row[4],
+                "turnover": pool_row[5],
+                "change_pct": pool_row[6],
+            }
+    finally:
+        db.close()
+    try:
+        from src.modules.screener import engine
+
+        ladder = engine.get_ladder(day)
+        context["sentiment"] = {
+            "date": ladder.get("trade_date"),
+            "max_days": (ladder.get("stats") or {}).get("max_days"),
+            "limit_up": (ladder.get("stats") or {}).get("limit_up"),
+        }
+    except Exception:  # noqa: BLE001
+        pass
+    return context

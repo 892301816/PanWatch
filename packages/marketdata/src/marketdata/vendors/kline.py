@@ -199,6 +199,7 @@ def fetch_tencent_intraday(
             out.append(
                 IntradayPoint(
                     time=parts[0],
+                    trade_date=str((node.get("data") or {}).get("date") or "").replace("-", ""),
                     price=float(parts[1]),
                     volume=float(parts[2] or 0.0),
                     amount=float(parts[3] or 0.0),

@@ -22,6 +22,18 @@ def main():
     from src.web.spa import register_spa
 
     init_db()
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from src.modules.screener import auction, desk_rounds
+    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    auction.register_auction_jobs(scheduler)
+    auction.register_candidate_jobs(scheduler)
+    auction.register_watch_jobs(scheduler)
+    desk_rounds.register(scheduler)
+    from src.platform.scheduling.trading_calendar import refresh_blocking
+    scheduler.add_job(refresh_blocking, id="candidate_calendar_warmup", misfire_grace_time=60)
+    scheduler.add_job(refresh_blocking, "cron", hour=8, id="candidate_calendar_refresh")
+    app.router.on_startup.append(scheduler.start)
+    app.router.on_shutdown.append(lambda: scheduler.shutdown(wait=False))
     register_spa(app, str(dist))
     uvicorn.run(app, host="0.0.0.0" if args.lan else "127.0.0.1", port=args.port)
 

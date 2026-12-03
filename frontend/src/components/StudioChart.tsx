@@ -241,6 +241,8 @@ export default function StudioChart({
   const api = useRef<IChartApi>()
   const price = useRef<ISeriesApi<'Candlestick'>>()
   const [cursor, setCursor] = useState('')
+  // focus 定位后读数跟随 focus 日期；用户移动鼠标（有 e.point）后接管
+  const [userMove, setUserMove] = useState(false)
   const [touchDate, setTouchDate] = useState('')
   const tapOrigin = useRef<{ x: number; y: number; id: number }>()
   const retainedRange = useRef<{ from: number; to: number; last: string }>()
@@ -535,9 +537,14 @@ export default function StudioChart({
       })
       peer.chart.subscribeCrosshairMove((e) => {
         if (syncing) return
+        // 无 e.point 的 crosshairMove 来自程序性定位（focus/可视范围变化），
+        // 不更新读数，避免覆盖 focus 定位
+        if (!e.point) return
         const date = dateOf(e.time),
           i = indexByDate.get(date)
+        if (!date) return // crosshair 清除/越界事件，不更新读数
         setCursor(date)
+        setUserMove(true)
         if (peer.chart === chart && e.point && date) {
           // 提示框跟随鼠标，并夹在画布内（右下/左下都不越界）
           const boxW = 176
@@ -649,8 +656,10 @@ export default function StudioChart({
       api.current.setCrosshairPosition(bars[i].close, focus.date, price.current)
     setCursor(focus.date)
     setTouchDate('')
+    setUserMove(false)
   }, [focus, bars])
-  const index = indexByDate.get(touchDate || cursor) ?? bars.length - 1,
+  const effectiveDate = touchDate || (!userMove && focus?.date ? focus.date : '') || cursor
+  const index = indexByDate.get(effectiveDate) ?? bars.length - 1,
     current = bars[index],
     prev = bars[index - 1]?.close
   const change = prev > 0 ? (current.close / prev - 1) * 100 : null

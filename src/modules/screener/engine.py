@@ -1146,10 +1146,7 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
 
     def ordered_concepts(symbol: str) -> list[str]:
         """按「主题优先、风格靠后」排好序的概念名（最多 3 个）。"""
-        cons = concept_map.get(symbol) or []
-        themes = [c for c in cons if concept_index.classify_board(c.get("name") or "") == "theme"]
-        others = [c for c in cons if concept_index.classify_board(c.get("name") or "") != "theme"]
-        return [(c.get("name") or "") for c in themes + others if c.get("name")][:3]
+        return [c["name"] for c in concept_index.theme_first(concept_map.get(symbol) or [])[:3]]
 
     def concept_of(item: dict) -> str:
         names = ordered_concepts(item["symbol"])
@@ -1188,6 +1185,25 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
     for item in pool:
         days = int(item.get("limit_up_days") or 0)
         buckets.setdefault(days, []).append(item)
+
+    # 连板概率打分（游资 9 因子），只对今日涨停的池内股票
+    try:
+        from src.modules.screener import limitup_score
+
+        _score_map = limitup_score.score_pool(trade_date, pool)
+        stats["scored"] = len(_score_map)
+    except Exception:  # noqa: BLE001
+        _score_map = {}
+        stats["scored"] = 0
+
+    # 当日竞价快照（9:25 后才有）
+    try:
+        from src.modules.screener import auction
+
+        _auction_map = auction.snapshot_map(trade_date)
+        stats["auction_count"] = len(_auction_map)
+    except Exception:  # noqa: BLE001
+        _auction_map = {}
 
     # 断板：昨日涨停、今日未涨停 → 记在「昨日板数+1」并标记 failed
     today_symbols = {str(item.get("symbol")) for item in pool if item.get("symbol")}
@@ -1254,6 +1270,9 @@ def get_ladder(date_str: str | None = None, concept: str | None = None) -> dict:
                     "broken_from": int(x.get("broken_from") or 0),
                     "broken_reason": x.get("broken_reason") or "",
                     "broken_room": x.get("broken_room"),
+                    "score": (lambda entry: limitup_score.normalize_score(entry) if entry else None)(_score_map.get(str(x["symbol"]))),
+                    "score_factors": (_score_map.get(str(x["symbol"])) or {}).get("factors") or [],
+                    "auction_pct": _auction_map.get(str(x["symbol"]), {}).get("pct") if _auction_map else None,
                     "abnormal_threshold": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_threshold"),
                     "abnormal_deviation": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_deviation"),
                     "abnormal_room": (abnormal.get(str(x["symbol"])) or {}).get("abnormal_room"),

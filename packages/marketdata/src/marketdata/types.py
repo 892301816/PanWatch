@@ -62,6 +62,7 @@ class IntradayPoint:
     price: float
     volume: float = 0.0   # 累计成交量(手)
     amount: float = 0.0   # 累计成交额(元)
+    trade_date: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,8 @@ class ZtPoolItem:
     stat_days: int = 0                       # 涨停统计:统计窗口天数
     stat_count: int = 0                      # 涨停统计:窗口内涨停次数
     float_market_cap: float | None = None    # 流通市值(元)
+    last_seal_time: str = ""
+    breaks_reported: bool = True
 
 
 @dataclass

@@ -74,6 +74,8 @@ def _norm_east(item) -> dict:
         "conflict": False,
         "local_days": None,
         "raw": {
+            "break_count_available": getattr(item, "breaks_reported", True) and getattr(item, "break_count", None) is not None,
+            "last_seal_time": getattr(item, "last_seal_time", "") or None,
             "stat_days": int(getattr(item, "stat_days", 0) or 0),
             "stat_count": int(getattr(item, "stat_count", 0) or 0),
         },
@@ -238,6 +240,7 @@ def _row_to_dict(row: LimitUpPool) -> dict:
         "confirmed_local": bool(row.confirmed_local),
         "conflict": bool(row.conflict),
         "local_days": row.local_days,
+        "raw": row.raw or {},
     }
 
 
