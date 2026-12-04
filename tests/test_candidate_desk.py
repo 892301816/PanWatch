@@ -115,6 +115,50 @@ def test_comparison_uses_same_session_and_settled_amounts(monkeypatch):
     assert "first_seal" not in result
 
 
+def test_candidate_changes_keep_intraday_time_and_prefer_actual_closes(monkeypatch):
+    from datetime import datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from src.platform.persistence.models import DailyBar
+
+    engine = create_engine("sqlite://")
+    for model in (DailyBar, desk.DeskArchive):
+        model.__table__.create(engine)
+    sessions = sessionmaker(engine)
+    monkeypatch.setattr(desk, "SessionLocal", sessions)
+    monkeypatch.setattr(desk_rounds, "SessionLocal", sessions)
+    day, observation = "2026-12-03", "2026-12-04"
+    pool = {"trade_date": day, "observation_date": observation,
+            "groups": [{"candidates": ["600001", "600002", "600003", "600004"]}]}
+    with sessions.begin() as db:
+        db.add_all([
+            DailyBar(symbol="600001", trade_date=day, close=10, volume=1000),
+            DailyBar(symbol="600001", trade_date=observation, close=9.5, volume=1000),
+            DailyBar(symbol="600002", trade_date=day, close=10, volume=1000),
+            DailyBar(symbol="600002", trade_date=observation, close=10, volume=0),
+        ])
+    desk.save(day, "round", "g", "09:40", {"date": observation, "quotes": {
+        "600001": {"pct": 3}, "600002": {"pct": 0}, "600006": {"pct": 8},
+    }})
+    desk.save(day, "round", "g", "13:10", {"date": observation, "quotes": {"600001": {"pct": 4}}})
+    desk.save(day, "round", "g", "15:00", {"date": observation, "quotes": {"600003": {"pct": -4}}})
+    desk.save(day, "eod", "g", "15:00", {"date": observation, "quotes": {"600004": {"pct": -2}}})
+
+    assert desk_rounds.candidate_changes(pool, datetime(2026, 12, 3, 20)) == {}
+    assert desk_rounds.candidate_changes(pool, datetime(2026, 12, 4, 10)) == {
+        "600001": {"pct": 3, "time": "09:40", "source": "intraday"},
+        "600002": {"pct": 0, "time": "09:40", "source": "intraday"},
+    }
+    assert desk_rounds.candidate_changes(pool, datetime(2026, 12, 4, 16)) == {
+        "600001": {"pct": -5, "time": "15:00", "source": "close"},
+        "600002": {"pct": 0, "time": "09:40", "source": "intraday"},
+        "600003": {"pct": -4, "time": "15:00", "source": "close"},
+        "600004": {"pct": -2, "time": "15:00", "source": "close"},
+    }
+
+
 def test_tracking_archive_and_restore_apply_to_one_candidate_day(monkeypatch):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -136,3 +180,33 @@ def test_tracking_archive_and_restore_apply_to_one_candidate_day(monkeypatch):
     restored = watchtrack.add("2026-12-02", "600001", "甲", group_key=old["group_key"])
     assert restored["id"] == old["id"] and not restored["archived"]
     assert restored["group_key"] == "t1/yijiner/1"
+
+
+def test_intraday_monitor_lookup_respects_observation_day_and_replay_time(monkeypatch):
+    from datetime import date, datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from src.modules.automation import suggestion_pool
+    from src.platform.persistence.models import StockSuggestion
+
+    engine = create_engine("sqlite://")
+    StockSuggestion.__table__.create(engine)
+    sessions = sessionmaker(engine)
+    monkeypatch.setattr(suggestion_pool, "SessionLocal", sessions)
+    with sessions.begin() as db:
+        for label, timestamp, agent in [
+            ("上个观察日", datetime(2026, 12, 3, 15, 59), "intraday_monitor"),
+            ("当日上午", datetime(2026, 12, 4, 1, 38), "intraday_monitor"),
+            ("当日下午", datetime(2026, 12, 4, 5, 30), "intraday_monitor"),
+            ("其他分析", datetime(2026, 12, 4, 1, 39), "premarket_outlook"),
+        ]:
+            db.add(StockSuggestion(stock_symbol="600001", action="watch", action_label=label,
+                                   agent_name=agent, created_at=timestamp))
+
+    notes = suggestion_pool.get_suggestions_for_stock(
+        "600001", "CN", include_expired=True, limit=3, agent_name="intraday_monitor",
+        observation_date=date(2026, 12, 4), before=datetime.fromisoformat("2026-12-04T09:40:59+08:00"),
+    )
+    assert [note["action_label"] for note in notes] == ["当日上午"]

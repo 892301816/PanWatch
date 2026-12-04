@@ -41,6 +41,7 @@ import DiagnosticsShareCard from '@/components/DiagnosticsShareCard'
 import DigestShareCard from '@/components/DigestShareCard'
 import MarketSentimentCard from '@/components/MarketSentimentCard'
 import MarketSentimentDialog from '@/components/MarketSentimentDialog'
+import HomeScreenerOverview from '@/components/HomeScreenerOverview'
 
 function pct(v?: number | null, digits = 2): string {
   if (v == null || !isFinite(v)) return '--'
@@ -183,10 +184,6 @@ export default function DashboardPage() {
     } finally {
       setSentimentBusy(false)
     }
-  }, [loadSentiment])
-
-  useEffect(() => {
-    void loadSentiment()
   }, [loadSentiment])
 
   // 慢车道:基准/归因(拉全持仓 K 线,分钟级);独立可重试,失败/为空各有明确状态
@@ -487,9 +484,10 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* 今日决策:个股策略 + 市场情绪 */}
-      <div className="mb-3 grid gap-3 lg:grid-cols-12">
-        <div className="card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3 text-[11px] lg:col-span-7">
+      <HomeScreenerOverview />
+
+      <div className="mb-3 grid items-start gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3 text-[11px]">
         <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
         <span className="text-[12px] font-medium text-foreground">交易策略</span>
         {globalStrategy ? (
@@ -523,22 +521,27 @@ export default function DashboardPage() {
           </button>
         </div>
         </div>
-        <MarketSentimentCard
-          data={sentiment}
-          loading={sentimentLoading}
-          error={sentimentError}
-          busy={sentimentBusy}
-          onOpen={() => {
-            setSentimentHelp(false)
-            setSentimentOpen(true)
-          }}
-          onOpenHelp={() => {
-            setSentimentHelp(true)
-            setSentimentOpen(true)
-          }}
-          onRefresh={() => void refreshSentiment()}
-          className="lg:col-span-5"
-        />
+        <details className="card min-w-0 px-3 lg:max-w-[35rem]" onToggle={event => {
+          if (event.currentTarget.open && !sentiment) loadSentiment()
+        }}>
+          <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground">收盘市场周期分析</summary>
+          <MarketSentimentCard
+            data={sentiment}
+            loading={sentimentLoading}
+            error={sentimentError}
+            busy={sentimentBusy}
+            onOpen={() => {
+              setSentimentHelp(false)
+              setSentimentOpen(true)
+            }}
+            onOpenHelp={() => {
+              setSentimentHelp(true)
+              setSentimentOpen(true)
+            }}
+            onRefresh={() => void refreshSentiment()}
+            className="mb-3"
+          />
+        </details>
       </div>
 
       {/* 组合速览条:今日盈亏 hero + 累计浮盈 + 60日超额 + 仓位% + mini 净值走势 */}

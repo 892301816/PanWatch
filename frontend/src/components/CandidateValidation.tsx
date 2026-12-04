@@ -41,7 +41,10 @@ export default function CandidateValidation({ onCalibrate }: { onCalibrate: () =
   }, [open, holdout, retry])
 
   return <section className="candidate-desk" aria-label="策略验证">
-    <h2>策略验证</h2>
+    <div className="cd-heading">
+      <h2>策略验证</h2>
+      <a className="cd-backtest-link" target="_blank" rel="noopener" href="/opportunities?view=backtest&list=1">策略中心回测 ↗</a>
+    </div>
     <div className="cd-validation-card">
       <div className="cd-heading">
         <div><h3>回测校准</h3><p>按连板分和板位比较历史样本的次日晋级率。</p></div>

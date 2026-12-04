@@ -16,6 +16,7 @@ import {
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import { CandleSpark, type SparkBar } from '@/components/CandleSpark'
 import SentimentTrend from '@/components/SentimentTrend'
+import { useScreenerSentiment } from '@/hooks/use-screener-sentiment'
 import {
   fetchAPI,
   screenerApi,
@@ -27,8 +28,6 @@ import {
   type ScreenerField,
   type ScreenerItem,
   type ScreenerMetaResponse,
-  type SentimentResponse,
-  type SentimentHistoryResponse,
   type CandidatesResponse,
   type ScoreSample,
   type ScoreBacktestResponse,
@@ -146,7 +145,11 @@ export default function ScreenerPage() {
   const [candleVersion, setCandleVersion] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
   const [meta, setMeta] = useState<ScreenerMetaResponse | null>(null)
-  const [view, setView] = useState<View>(new URLSearchParams(window.location.search).get('view') === 'candidates' ? 'candidates' : 'screen')
+  const [entry] = useState(() => new URLSearchParams(window.location.search))
+  const [view, setView] = useState<View>(() => {
+    const initial = entry.get('view')
+    return initial === 'candidates' || initial === 'ladder' || initial === 'boards' ? initial : 'screen'
+  })
 
   const [conditions, setConditions] = useState<ScreenerCondition[]>([])
   const [logic, setLogic] = useState<'all' | 'any'>('all')
@@ -162,6 +165,8 @@ export default function ScreenerPage() {
   const [adding, setAdding] = useState(false)
   const [addMsg, setAddMsg] = useState('')
   const [tradeDate, setTradeDate] = useState('')
+  const { sentiment, history: sentimentHistory, status: sentimentStatus, refresh: refreshSentiment } = useScreenerSentiment(tradeDate || undefined, 20)
+  const lastSentimentPoint = sentimentHistory?.points[sentimentHistory.points.length - 1]
   const [universe, setUniverse] = useState(0)
   const [total, setTotal] = useState(0)
   const [dataWarnings, setDataWarnings] = useState<string[]>([])
@@ -190,19 +195,23 @@ export default function ScreenerPage() {
   const [groupMsg, setGroupMsg] = useState('')
 
   const [ladder, setLadder] = useState<LadderResponse | null>(null)
-  const [sentiment, setSentiment] = useState<SentimentResponse | null>(null)
-  const [sentimentHistory, setSentimentHistory] = useState<SentimentHistoryResponse | null>(null)
   const [ladderLoading, setLadderLoading] = useState(false)
   const [boards, setBoards] = useState<BoardItem[]>([])
   const [boardsLoading, setBoardsLoading] = useState(false)
   const [showStyleBoards, setShowStyleBoards] = useState(false)
   const [boardSort, setBoardSort] = useState<'score' | 'limit_up'>('score')
   const [boardQuery, setBoardQuery] = useState('')
-  const [candidateDay,setCandidateDay]=useState<string>()
+  const [candidateDay, setCandidateDay] = useState<string | undefined>(() => {
+    const value = entry.get('date')
+    return entry.get('view') === 'candidates' && value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : undefined
+  })
   const [candidatesData, setCandidatesData] = useState<CandidatesResponse | null>(null)
   const [watchItems, setWatchItems] = useState<WatchTrackItem[]>([])
   const [candidateTab, setCandidateTab] = useState<'pool' | 'tracking' | 'validation'>('pool')
-  const [candidateTarget, setCandidateTarget] = useState<CandidateTarget>()
+  const [candidateTarget, setCandidateTarget] = useState<CandidateTarget | undefined>(() => {
+    const symbol = entry.get('symbol')
+    return candidateDay && symbol && /^\d{6}$/.test(symbol) ? { day: candidateDay, symbol } : undefined
+  })
   const [trackingFailed, setTrackingFailed] = useState(false)
   const [trackingLoading, setTrackingLoading] = useState(true)
   const [watchBusy, setWatchBusy] = useState<string | null>(null)
@@ -364,26 +373,6 @@ export default function ScreenerPage() {
       clearInterval(timer)
     }
   }, [view, candidateDay])
-
-  useEffect(() => {
-    let alive = true
-    let pending = false
-    const day = tradeDate || undefined
-    async function load() {
-      if (pending) return
-      pending = true
-      const [current, history] = await Promise.allSettled([
-        screenerApi.sentiment(day), screenerApi.sentimentHistory(20, day),
-      ])
-      pending = false
-      if (!alive) return
-      if (current.status === 'fulfilled') setSentiment(current.value)
-      if (history.status === 'fulfilled') setSentimentHistory(history.value)
-    }
-    void load()
-    const timer = window.setInterval(() => { if (!document.hidden) void load() }, 60000)
-    return () => { alive = false; window.clearInterval(timer) }
-  }, [tradeDate])
 
   const watchByStock = useMemo(() => new Map(watchItems
     .filter(item => item.trade_date === candidatesData?.trade_date && !item.archived)
@@ -668,6 +657,7 @@ export default function ScreenerPage() {
     setError('')
     try {
       await screenerApi.refresh()
+      refreshSentiment()
       setLadder(null)
       setBoards([])
       setLadderConcept(null)
@@ -790,7 +780,7 @@ export default function ScreenerPage() {
   return (
     <div className="mx-auto max-w-[1400px] space-y-3 p-3">
       {sentiment?.available ? (
-            <section className="card p-3" aria-label="市场情绪温度">
+            <section id="market-sentiment" className="card scroll-mt-20 p-3" aria-label="市场情绪温度">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex items-baseline gap-2">
                   <span className="text-[11px] text-muted-foreground">情绪温度</span>
@@ -801,6 +791,7 @@ export default function ScreenerPage() {
                 </div>
                 <div className="text-xs font-medium">{sentiment.verdict}</div>
                 <small className="text-xs text-muted-foreground">{sentiment.trade_date}</small>
+                {(sentimentStatus === 'empty' || sentimentStatus === 'error') && <small className="text-xs text-muted-foreground">最近可用记录</small>}
               </div>
               <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-muted-foreground sm:grid-cols-3 lg:grid-cols-6">
                 <span>涨停 <b className="text-foreground">{sentiment.zt_count}</b> / 跌停 <b className="text-foreground">{sentiment.dt_count}</b></span>
@@ -810,9 +801,7 @@ export default function ScreenerPage() {
                 <span>晋级 1→2 <b className="text-foreground">{sentiment.promotion?.['1->2'] ?? '--'}%</b> · 2→3 <b className="text-foreground">{sentiment.promotion?.['2->3'] ?? '--'}%</b></span>
                 <span>断板 <b className="text-foreground">{sentiment.broken?.count ?? 0}</b> 只（均 {sentiment.broken?.avg_pct ?? '--'}%）</span>
               </div>
-              {!!sentimentHistory?.points?.length && (
-                <SentimentTrend points={sentimentHistory.points} />
-              )}
+              <SentimentTrend history={sentimentHistory?.points} current={sentiment} />
             {!!sentiment.reasons?.length && (
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
                   {sentiment.reasons.map((reason) => (<span key={reason}>· {reason}</span>))}
@@ -843,7 +832,18 @@ export default function ScreenerPage() {
                 </div>
               </details>
             </section>
-          ) : <section className="card p-3 text-sm" aria-label="市场情绪温度">情绪温度 <span className="ml-2 text-muted-foreground">暂无可用数据</span></section>}
+          ) : (
+            <section id="market-sentiment" className="card scroll-mt-20 p-3 text-sm" aria-label="市场情绪温度">
+              <div className="flex flex-wrap items-center gap-2">
+                <span>情绪温度</span>
+                <span role="status" className="text-xs text-muted-foreground">
+                  {lastSentimentPoint ? '最近可用记录' : sentimentStatus === 'loading' ? '正在读取情绪温度…' : sentimentStatus === 'error' ? '暂时读取失败' : '暂无可用数据'}
+                </span>
+                {sentimentStatus === 'error' && <button className="rounded px-2 py-1 text-xs text-primary" onClick={refreshSentiment}>重试</button>}
+              </div>
+              {lastSentimentPoint && <SentimentTrend history={sentimentHistory?.points} current={{ trade_date: lastSentimentPoint.trade_date, available: false }} />}
+            </section>
+          )}
       {/* 顶部 */}
       <div className="card p-3">
         <div className="flex flex-wrap items-center gap-2">

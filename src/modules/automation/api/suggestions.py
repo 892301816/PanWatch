@@ -1,5 +1,6 @@
 """建议池 API"""
 import logging
+from datetime import date, datetime
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,9 @@ def get_stock_suggestions(
     market: str = Query("", description="市场代码: CN/HK/US"),
     include_expired: bool = Query(False, description="是否包含已过期建议"),
     limit: int = Query(10, description="返回数量限制"),
+    agent_name: str | None = Query(None, description="筛选 Agent"),
+    observation_date: date | None = Query(None, description="观察日，以北京时间为准"),
+    before: datetime | None = Query(None, description="截至该时刻已生成的建议"),
     db: Session = Depends(get_db),
 ):
     """
@@ -32,6 +36,9 @@ def get_stock_suggestions(
         stock_market=(market or "").strip().upper() or None,
         include_expired=include_expired,
         limit=limit,
+        agent_name=agent_name,
+        observation_date=observation_date,
+        before=before,
     )
     return suggestions
 

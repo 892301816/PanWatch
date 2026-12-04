@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import type { SentimentHistoryPoint } from '@panwatch/api'
+import { useEffect, useRef, useState } from 'react'
+import type { SentimentHistoryPoint, SentimentResponse } from '@panwatch/api'
 
 const STAGE_COLORS: Record<string, string> = {
   高潮: '#dc2626',
@@ -14,83 +14,96 @@ const STAGE_COLORS: Record<string, string> = {
 }
 
 const colorOf = (stage: string) => STAGE_COLORS[stage] || '#64748b'
+const EMPTY_POINTS: SentimentHistoryPoint[] = []
 
-export default function SentimentTrend({ points }: { points: SentimentHistoryPoint[] }) {
-  const [active, setActive] = useState<number | null>(null)
-  if (!points.length) return null
+export default function SentimentTrend({ history = EMPTY_POINTS, current }: { history?: SentimentHistoryPoint[]; current: SentimentResponse }) {
+  const bounds = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(560)
+  const [selectedDate, selectDate] = useState<string | null>(null)
+  const points = current.score != null && current.stage
+    ? [...history.filter(point => point.trade_date < current.trade_date), {
+        trade_date: current.trade_date, score: current.score, stage: current.stage,
+        zt_count: current.zt_count, dt_count: current.dt_count, max_height: current.max_height,
+        zhaban_rate: current.zhaban_rate, premium: current.prev_zt_premium,
+      }].slice(-20)
+    : history
+  const hasPoints = points.length > 0
+  useEffect(() => {
+    const element = bounds.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(entries => {
+      const nextWidth = Math.floor(entries[0].contentRect.width)
+      if (nextWidth > 0) setWidth(nextWidth)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [hasPoints])
+  if (!hasPoints) return null
 
-  const width = 560
-  const height = 96
-  const padTop = 10
-  const padBottom = 18
-  const step = width / Math.max(1, points.length - 1)
-  const usable = height - padTop - padBottom
-  const y = (score: number) => padTop + (1 - Math.max(0, Math.min(100, score)) / 100) * usable
-  const x = (index: number) => index * step
-  const line = points
-    .map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(point.score).toFixed(1)}`)
-    .join(' ')
-  const hovered = active !== null ? points[active] : null
+  const height = 102
+  const pad = 8
+  const step = (width - pad * 2) / Math.max(1, points.length - 1)
+  const y = (score: number) => pad + (1 - Math.max(0, Math.min(100, score)) / 100) * (height - pad * 2)
+  const x = (index: number) => points.length === 1 ? width / 2 : pad + index * step
+  const line = points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(point.score).toFixed(1)}`).join(' ')
+  const last = points.length - 1
+  const chosen = points.findIndex(point => point.trade_date === selectedDate)
+  const activeIndex = chosen < 0 ? last : chosen
+  const active = points[activeIndex]
+  const selectIndex = (index: number) => selectDate(points[Math.max(0, Math.min(last, index))].trade_date)
 
   return (
-    <div className="mt-2">
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full max-w-2xl" role="img" aria-label="近 20 日情绪温度趋势">
-        <line x1="0" x2={width} y1={y(50)} y2={y(50)} stroke="currentColor" opacity="0.15" strokeDasharray="3 3" />
-        <line x1="0" x2={width} y1={y(80)} y2={y(80)} stroke="currentColor" opacity="0.08" strokeDasharray="2 4" />
-        <path d={line} fill="none" stroke="currentColor" strokeWidth="1.4" opacity="0.45" />
-        {hovered && active !== null && (
-          <line x1={x(active)} x2={x(active)} y1={padTop - 6} y2={height - padBottom} stroke="currentColor" opacity="0.4" />
-        )}
-        {points.map((point, index) => (
-          <g key={point.trade_date}>
-            <circle
-              cx={x(index)}
-              cy={y(point.score)}
-              r={active === index ? 4.5 : 2.6}
-              fill={colorOf(point.stage)}
-              stroke="white"
-              strokeWidth={active === index ? 1.2 : 0.6}
-            />
-            <rect
-              x={x(index) - step / 2}
-              y={0}
-              width={step}
-              height={height}
-              fill="transparent"
-              onMouseEnter={() => setActive(index)}
-              onMouseLeave={() => setActive(null)}
-              style={{ cursor: 'pointer' }}
-            />
-          </g>
-        ))}
-        <text x={0} y={height - 4} fontSize="9" fill="currentColor" opacity="0.6">{points[0].trade_date.slice(5)}</text>
-        <text x={width} y={height - 4} fontSize="9" fill="currentColor" opacity="0.6" textAnchor="end">
-          {points[points.length - 1].trade_date.slice(5)}
-        </text>
+    <div className="mt-2 min-w-0" ref={bounds}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`} className="block h-[102px] w-full touch-pan-y rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        role="slider" tabIndex={0} aria-label="近 20 日情绪温度趋势，使用左右方向键查看"
+        aria-valuemin={0} aria-valuemax={last} aria-valuenow={activeIndex}
+        aria-valuetext={`${active.trade_date} · ${active.stage} · ${active.score} 分`}
+        onPointerDown={event => selectIndex(Math.round((event.clientX - event.currentTarget.getBoundingClientRect().left - pad) / step))}
+        onPointerMove={event => {
+          if (event.pointerType !== 'mouse' && event.buttons === 0) return
+          selectIndex(Math.round((event.clientX - event.currentTarget.getBoundingClientRect().left - pad) / step))
+        }}
+        onPointerLeave={event => { if (event.pointerType === 'mouse') selectDate(null) }}
+        onKeyDown={event => {
+          const next = { ArrowLeft: activeIndex - 1, ArrowDown: activeIndex - 1, ArrowRight: activeIndex + 1, ArrowUp: activeIndex + 1, Home: 0, End: last, Escape: last }[event.key]
+          if (next == null) return
+          event.preventDefault()
+          selectIndex(next)
+        }}
+      >
+        <g aria-hidden="true">
+          {[80, 50, 20].map(tick => <line key={tick} x1={pad} x2={width - pad} y1={y(tick)} y2={y(tick)} stroke="currentColor" opacity={tick === 50 ? 0.18 : 0.1} strokeDasharray="3 4" />)}
+          <path d={line} fill="none" stroke="currentColor" strokeWidth="1.4" opacity="0.45" />
+          <line x1={x(activeIndex)} x2={x(activeIndex)} y1={pad} y2={height - pad} stroke="currentColor" opacity="0.3" />
+          {points.map((point, index) => (
+            <circle key={point.trade_date} data-date={point.trade_date} data-stage={point.stage}
+              cx={x(index)} cy={y(point.score)} r={activeIndex === index ? 5 : 3}
+              fill={colorOf(point.stage)} stroke="hsl(var(--foreground) / .75)" strokeWidth={activeIndex === index ? 1.2 : 0.6} />
+          ))}
+        </g>
       </svg>
-      <div className="flex min-h-4 flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-        {hovered ? (
-          <span className="tabular-nums text-foreground">
-            {hovered.trade_date} · {hovered.stage} · {hovered.score} 分 · 涨停 {hovered.zt_count} · 跌停 {hovered.dt_count} ·
-            炸板 {hovered.zhaban_rate}% · 溢价 {hovered.premium == null ? '--' : `${hovered.premium > 0 ? '+' : ''}${hovered.premium}%`} ·
-            最高 {hovered.max_height} 板
-          </span>
-        ) : (
-          <>
-            <span>悬停查看某一天</span>
-            <span>近 {points.length} 日 {points[0].score} → {points[points.length - 1].score} 分</span>
-          </>
-        )}
+      <div className={`flex px-2 text-[10px] tabular-nums text-muted-foreground ${last ? 'justify-between' : 'justify-center'}`}>
+        <time dateTime={points[0].trade_date}>{points[0].trade_date.slice(5)}</time>
+        {last > 0 && <time dateTime={points[last].trade_date}>{points[last].trade_date.slice(5)}</time>}
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: colorOf(active.stage) }} />
+          {active.trade_date} · {active.stage} · {active.score} 分
+        </span>
+        <span>涨停 {active.zt_count ?? '—'} · 跌停 {active.dt_count ?? '—'}</span>
+        <span>炸板 {active.zhaban_rate == null ? '—' : `${active.zhaban_rate}%`}</span>
+        <span>溢价 {active.premium == null ? '—' : `${active.premium > 0 ? '+' : ''}${active.premium}%`}</span>
+        <span>最高 {active.max_height ?? '—'} 板</span>
       </div>
       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-        {Object.entries(STAGE_COLORS)
-          .filter(([stage]) => ['高潮', '发酵', '分歧', '修复', '退潮', '冰点'].includes(stage))
-          .map(([stage, color]) => (
-            <span key={stage} className="inline-flex items-center gap-1">
-              <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
-              {stage}
-            </span>
-          ))}
+        {['高潮', '发酵', '分歧', '修复', '退潮', '冰点'].map(stage => (
+          <span key={stage} className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: colorOf(stage) }} />
+            {stage}
+          </span>
+        ))}
       </div>
     </div>
   )

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchAPI, type CandidateItem, type CandidatesResponse } from '@panwatch/api'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@panwatch/base-ui/components/ui/dialog'
+import CandidateAnalysis from './CandidateAnalysis'
 import './candidate-desk.css'
 
 type Mode = 'yijiner' | 'erjinsan' | 'weak_to_strong'
@@ -203,7 +204,12 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         {Object.keys(group.auctions || {}).length > 0 && <option value="auction">集合竞价</option>}
         {rounds.map(r => <option key={r.observed} value={r.observed}>{r.observed}{r.data.reconstructed ? ' · 收盘日 K 补算' : ''}</option>)}
       </select></label>
-      <button onClick={() => openChart(sym!, round || auctionVisible ? data.observation_date : data.trade_date)}>看当日 K 线 ↗</button>
+      <div className="cd-actions">
+        <button onClick={() => openChart(item.r.symbol, round || auctionVisible ? data.observation_date : data.trade_date)}>看当日 K 线 ↗</button>
+        <a className="cd-backtest-link" target="_blank" rel="noopener" href={'/opportunities?' + new URLSearchParams({
+          view: 'backtest', list: '1', symbol: item.r.symbol, candidate_date: data.trade_date,
+        })}>策略回测 ↗</a>
+      </div>
     </div>
     <div className="cd-tabs">{(['evidence','ai'] as const).map(v => <button key={v} aria-pressed={detailTab === v} onClick={() => setDetailTab(v)}>{v === 'ai' ? 'AI 研判' : '竞争证据'}</button>)}</div>
     {err && <p role="alert">{err} <button onClick={() => setRetry(n=>n+1)}>重试</button></p>}
@@ -247,8 +253,19 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         {members.length > 8 && <button className="cd-expand" onClick={() => setShowAll(!showAll)}>{showAll ? '收起其余对手' : `查看全部 ${members.length} 只对手`}</button>}
       </section>
     </>:<>
-      <div className="cd-controls"><span>行情每 10 分钟更新</span><label>本组 AI<select aria-label="本组AI频率" disabled={!history||saving} value={history?.minutes??30} onChange={e=>void cadence(+e.target.value)}><option value={30}>每 30 分钟</option><option value={10}>每 10 分钟</option><option value={0}>关闭</option></select></label></div>
-      {visibleReviews.length?[...visibleReviews].reverse().map(a=><article key={a.visible}><small>{a.observed} 行情 · {a.visible.slice(11,19)} 生成</small><p>{a.data.text}</p></article>):<p>此时点尚无研判。交易时段采到有效行情后，按本组周期生成。</p>}
+      <div className="cd-controls"><span>同组研判频率</span><label>本组 AI<select aria-label="本组AI频率" disabled={!history||saving} value={history?.minutes??30} onChange={e=>void cadence(+e.target.value)}><option value={30}>每 30 分钟</option><option value={10}>每 10 分钟</option><option value={0}>关闭</option></select></label></div>
+      <CandidateAnalysis
+        stock={item.r}
+        members={group.members}
+        reviews={visibleReviews}
+        observationDate={data.observation_date}
+        evidenceTime={round ? round.observed : auctionVisible ? '09:25' : undefined}
+        asOf={slot === 'auction' ? `${data.observation_date}T09:29:59+08:00`
+          : slot !== 'latest' && round ? `${data.observation_date}T${round.observed}:59+08:00` : undefined}
+        waiting={beforeObservation}
+        atIntake={slot === 'base'}
+        openStock={openStock}
+      />
     </>}
   </div>:<p className="cd-empty">当前筛选下没有候选。</p>
   return <section className="candidate-desk">
@@ -260,7 +277,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     <div className="cd-layout">
       <section className="cd-list" aria-label="题材与候选">
         <header className="cd-list-head">
-          <h3>候选股票 <small>{rows.length} 只</small></h3>
+          <div className="cd-heading"><h3>候选股票 <small>{rows.length} 只</small></h3><small>观察日涨跌</small></div>
           <input className="cd-search" type="search" aria-label="搜索候选股票" placeholder="搜名称或代码" value={query} onChange={e => setQuery(e.target.value)} />
           <div className="cd-filters">
             <label>题材<select aria-label="题材筛选" value={activeTheme} onChange={e => {setTheme(e.target.value);setShowAll(false)}}>
@@ -271,15 +288,29 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
           </div>
         </header>
         <div className="cd-stock-list">
-          {rows.map(({r,m}) => <button className="cd-row" key={r.symbol} aria-pressed={sym === r.symbol} onClick={() => pick(r.symbol)}>
-            <strong>{r.name}</strong><span>{r.score != null ? r.score + ' 分' : '断板观察'}</span>
-            <small>{r.symbol} · {labels[m]}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
-          </button>)}
+          {rows.map(({r,m}) => {
+            const change = data.observation_changes?.[r.symbol]
+            const membership = groupsByStock.get(r.symbol)
+            const blockName = membership?.theme_code ? membership.theme : (r.concept || '板块待确认')
+            const changeTime = change?.source === 'close' ? '收盘' : change?.time || (beforeObservation ? '待观察' : '暂无行情')
+            return <button className="cd-row" key={r.symbol} aria-pressed={sym === r.symbol} onClick={() => pick(r.symbol)}>
+              <span className="cd-row-stock">
+                <strong>{r.name}</strong>
+                <small>{r.symbol} · {labels[m]}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
+                <span className="cd-row-theme" title={blockName}>{blockName}</span>
+              </span>
+              <span className="cd-row-kpis">
+                <strong className={change && change.pct > 0 ? 'text-rose-500' : change && change.pct < 0 ? 'text-emerald-500' : 'text-muted-foreground'}>{pct(change?.pct)}</strong>
+                <small>{changeTime}</small>
+                <small>{r.score != null ? `${r.score} 分` : '断板观察'}</small>
+              </span>
+            </button>
+          })}
           {!rows.length && <p className="cd-empty">没有符合条件的候选。</p>}
         </div>
       </section>
-      <section className="cd-aside" ref={panelRef} aria-label="同组对照">{detail}</section>
+      <section className="cd-aside" ref={panelRef} aria-label="同组对照">{!mobile && detail}</section>
     </div>
-    <Dialog open={mobile} onOpenChange={setMobile}><DialogContent className="candidate-desk cd-mobile"><DialogTitle>候选详情</DialogTitle><DialogDescription>{data.observation_date} · 当时可见证据</DialogDescription>{detail}</DialogContent></Dialog>
+    <Dialog open={mobile} onOpenChange={open => {setMobile(open);if (!open) setDetailTab('evidence')}}><DialogContent className="candidate-desk cd-mobile"><DialogTitle>候选详情</DialogTitle><DialogDescription>{data.observation_date} · 当时可见证据</DialogDescription>{detail}</DialogContent></Dialog>
   </section>
 }

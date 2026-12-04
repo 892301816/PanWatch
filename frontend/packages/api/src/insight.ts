@@ -2,6 +2,12 @@ import { fetchAPI } from './client'
 
 type QueryValue = string | number | boolean | null | undefined
 
+export interface StockThemesResponse {
+  symbol: string
+  source_date: string | null
+  items: Array<{ code: string; name: string; change_pct: number | null }>
+}
+
 function withQuery(path: string, params: Record<string, QueryValue>): string {
   const q = new URLSearchParams()
   Object.entries(params || {}).forEach(([k, v]) => {
@@ -15,6 +21,9 @@ function withQuery(path: string, params: Record<string, QueryValue>): string {
 }
 
 export const insightApi = {
+  themes: (symbol: string) =>
+    fetchAPI<StockThemesResponse>(`/screener/concepts/${encodeURIComponent(symbol)}`),
+
   quote: <T>(symbol: string, market: string) =>
     fetchAPI<T>(`/quotes/${encodeURIComponent(symbol)}?market=${encodeURIComponent(market)}`),
 
@@ -48,13 +57,16 @@ export const insightApi = {
 
   suggestions: <T>(
     symbol: string,
-    params: { market?: string; limit?: number; include_expired?: boolean }
+    params: { market?: string; limit?: number; include_expired?: boolean; agent_name?: string; observation_date?: string; before?: string }
   ) =>
     fetchAPI<T>(
       withQuery(`/suggestions/${encodeURIComponent(symbol)}`, {
         market: params.market,
         limit: params.limit,
         include_expired: params.include_expired,
+        agent_name: params.agent_name,
+        observation_date: params.observation_date,
+        before: params.before,
       })
     ),
 

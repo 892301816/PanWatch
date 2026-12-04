@@ -22,7 +22,7 @@
 }
 .cd-actions { justify-content: flex-start; gap: 6px; }
 .candidate-desk label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.candidate-desk button, .candidate-desk select, .candidate-desk input {
+.candidate-desk button, .candidate-desk select, .candidate-desk input, .cd-backtest-link {
   padding: 7px 10px;
   border: 1px solid var(--cd-line);
   border-radius: 7px;
@@ -30,11 +30,12 @@
   background: hsl(var(--card));
   font-size: .82rem;
 }
-.candidate-desk button:focus-visible, .candidate-desk select:focus-visible, .candidate-desk summary:focus-visible {
+.cd-backtest-link { display: inline-flex; align-items: center; white-space: nowrap; }
+.candidate-desk button:focus-visible, .candidate-desk select:focus-visible, .candidate-desk summary:focus-visible, .cd-backtest-link:focus-visible {
   outline: 2px solid hsl(var(--ring));
   outline-offset: 2px;
 }
-.candidate-desk button:hover, .candidate-desk button[aria-pressed=true] {
+.candidate-desk button:hover, .candidate-desk button[aria-pressed=true], .cd-backtest-link:hover {
   background: hsl(var(--accent));
   color: hsl(var(--accent-foreground));
 }
@@ -56,11 +57,19 @@
 .cd-list > h3 { padding: 12px 12px 0; }
 .cd-list .cd-controls, .cd-empty, .cd-list > p, .candidate-desk > details { padding: 12px; }
 .candidate-desk .cd-row {
-  width: 100%; display: grid; grid-template-columns: 1fr auto; text-align: left; gap: 4px;
+  width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; text-align: left; gap: 10px;
   border: 0; border-top: 1px solid var(--cd-line); border-left: 3px solid transparent; border-radius: 0; padding: 10px 12px;
 }
 .candidate-desk .cd-row[aria-pressed=true] { border-left-color: hsl(var(--primary)); }
-.cd-row small { grid-column: 1 / -1; }
+.cd-row-stock, .cd-row-kpis { display: grid; align-content: start; gap: 3px; }
+.cd-row-stock { min-width: 0; }
+.cd-row-kpis { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cd-row-kpis strong { font-size: .85rem; }
+.cd-row-kpis small { font-size: .72rem; }
+.cd-row-theme {
+  width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border-radius: 4px; font-size: .72rem; color: var(--cd-ink); background: hsl(var(--accent));
+}
 .cd-detail { display: grid; gap: 14px; padding: 16px; min-width: 0; }
 .cd-basis {
   padding: 10px 12px;
@@ -92,6 +101,19 @@
 .cd-summary h3 span { display: inline-block; margin-left: 4px; }
 .cd-summary .cd-source-note { grid-column: 1/-1; padding: 0 3px; }
 .cd-detail article p { white-space: pre-wrap; color: var(--cd-ink); }
+.cd-analysis { display: grid; gap: 12px; }
+.cd-analysis > section { display: grid; gap: 7px; border: 1px solid var(--cd-line); border-radius: 9px; padding: 12px; }
+.cd-analysis-name { color: var(--cd-muted); font-size: .83rem; font-weight: 500; margin-left: 4px; }
+.cd-analysis-time { font-variant-numeric: tabular-nums; }
+.cd-analysis details article { margin-top: 8px; }
+.cd-review-sections { display: grid; gap: 7px; margin-top: 5px; }
+.cd-review-sections h4 { font-size: .83rem; font-weight: 650; margin: 0 0 2px; }
+.candidate-desk button.cd-inline-stock {
+  padding: 1px 3px; min-height: 0; border: 0; border-radius: 3px; background: transparent;
+  display: inline; color: hsl(var(--primary)); font: inherit; font-weight: 650;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.cd-review-sections p { line-height: 1.65; }
 .cd-timeline, .cd-comparison { border-top: 1px solid var(--cd-line); padding-top: 10px; }
 .cd-timeline > ol { margin: 6px 0 4px; list-style: none; padding: 0; }
 .cd-timeline > ol > li {
@@ -126,7 +148,7 @@
   .cd-layout { display: block; }
   .cd-aside { display: none; }
   .cd-list { max-height: none; }
-  .candidate-desk button, .candidate-desk select, .candidate-desk input { min-height: 44px; }
+  .candidate-desk button, .candidate-desk select, .candidate-desk input, .cd-backtest-link { min-height: 44px; }
   .cd-mobile {
     width: 100% !important; max-width: 100% !important; bottom: 0 !important; top: auto !important;
     left: 0 !important; transform: none !important; border-radius: 16px 16px 0 0 !important;

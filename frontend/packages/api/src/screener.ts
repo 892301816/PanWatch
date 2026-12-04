@@ -181,12 +181,16 @@ const json = (body: unknown): RequestInit => ({
 })
 
 export const screenerApi = {
-  sentimentHistory: (days = 20, date?: string) =>
+  homeSummary: (signal?: AbortSignal) =>
+    fetchAPI<ScreenerHomeSummary>('/screener/home-summary', { signal }),
+
+  sentimentHistory: (days = 20, date?: string, signal?: AbortSignal) =>
     fetchAPI<SentimentHistoryResponse>(
-      `/screener/sentiment/history?days=${days}${date ? `&date=${encodeURIComponent(date)}` : ''}`
+      `/screener/sentiment/history?days=${days}${date ? `&date=${encodeURIComponent(date)}` : ''}`,
+      { signal },
     ),
-  sentiment: (date?: string) =>
-    fetchAPI<SentimentResponse>(`/screener/sentiment${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  sentiment: (date?: string, signal?: AbortSignal) =>
+    fetchAPI<SentimentResponse>(`/screener/sentiment${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal }),
   meta: () => fetchAPI<ScreenerMetaResponse>('/screener/meta'),
 
   run: (payload: {
@@ -362,6 +366,21 @@ export interface SentimentHistoryResponse {
   points: SentimentHistoryPoint[]
 }
 
+export interface ScreenerHomeSummary {
+  candidates: {
+    trade_date: string
+    observation_date: string
+    count: number
+    items: Array<{ symbol: string; name: string; mode: 'yijiner' | 'erjinsan' | 'weak_to_strong'; score: number | null }>
+  } | null
+  ladder: {
+    trade_date: string
+    limit_up: number
+    max_days: number
+    levels: Array<{ days: number; count: number; names: string[] }>
+  } | null
+}
+
 export interface CandidateItem {
   symbol: string
   name: string
@@ -381,6 +400,7 @@ export interface CandidateItem {
 
 export interface CandidatesResponse {
   observation_date: string
+  observation_changes?: Record<string, { pct: number; time: string; source: 'intraday' | 'close' }>
   market_stage: string
   reconstructed: boolean
   concept_date: string|null

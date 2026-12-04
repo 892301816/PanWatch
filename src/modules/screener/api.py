@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, topics
@@ -17,7 +18,7 @@ from src.modules.screener.constants import (
     PRESETS,
 )
 from src.platform.persistence.database import get_db
-from src.platform.persistence.models import ScreenerRule
+from src.platform.persistence.models import LimitUpPoolRun, ScreenerRule
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -158,6 +159,49 @@ def get_ladder(
         raise HTTPException(500, f"天梯加载失败: {exc}")
 
 
+@router.get("/home-summary")
+def get_home_summary(db: Session = Depends(get_db)):
+    """Homepage preview from the saved ladder and the frozen candidate pool."""
+    from src.modules.screener import limit_up_service
+
+    day = snapshot.latest_trade_date().isoformat()
+    ladder_day = db.scalar(select(LimitUpPoolRun.trade_date).where(
+        LimitUpPoolRun.trade_date <= day).order_by(LimitUpPoolRun.trade_date.desc()).limit(1))
+    ladder = None
+    if ladder_day:
+        _, items = limit_up_service._read_run(db, ladder_day)
+        levels = {}
+        for item in sorted(items, key=lambda item: item["first_seal_time"] or "99:99"):
+            level = item["limit_up_days"]
+            if level > 0:
+                levels.setdefault(level, []).append(item["name"] or item["symbol"])
+        ladder = {
+            "trade_date": ladder_day, "limit_up": len(items), "max_days": max(levels, default=0),
+            "levels": [{"days": level, "count": len(levels[level]), "names": levels[level][:2]}
+                       for level in sorted(levels, reverse=True)[:3]],
+        }
+
+    latest_pool = db.scalar(select(desk.DeskArchive).where(
+        desk.DeskArchive.version == desk.VERSION, desk.DeskArchive.kind == "pool",
+        desk.DeskArchive.day <= desk.latest_completed(),
+    ).order_by(desk.DeskArchive.day.desc()).limit(1))
+    candidates = None
+    if latest_pool:
+        pool = latest_pool.data
+        rows = {}
+        for mode in desk.GROUPS:
+            for item in pool.get(mode, []):
+                rows.setdefault(item["symbol"], {
+                    "symbol": item["symbol"], "name": item["name"], "mode": mode, "score": item.get("score"),
+                })
+        previews = sorted(rows.values(), key=lambda item: -(item["score"] if item["score"] is not None else -1))
+        candidates = {
+            "trade_date": pool["trade_date"], "observation_date": pool["observation_date"],
+            "count": len(rows), "items": previews[:3],
+        }
+    return {"candidates": candidates, "ladder": ladder}
+
+
 @router.get("/boards")
 def get_boards(
     date: str | None = Query(default=None, description="YYYY-MM-DD"),
@@ -196,6 +240,19 @@ def list_concepts():
         "source": concepts.board_source(),
     }
 
+
+@router.get("/concepts/{symbol}")
+def stock_concepts(symbol: str):
+    """Read the same dated concept index and ordering used by the limit-up ladder."""
+    trade_date = snapshot.latest_trade_date().isoformat()
+    memberships = concepts.get_concept_map(trade_date).get(symbol, [])
+    ordered = concepts.theme_first(memberships)
+    themes = {}
+    for item in ordered:
+        name = item["name"]
+        if name not in themes and concepts.classify_board(name) == "theme":
+            themes[name] = {key: item.get(key) for key in ("code", "name", "change_pct")}
+    return {"symbol": symbol, "source_date": concepts.latest_index_date(trade_date), "items": list(themes.values())}
 
 @router.post("/parse")
 async def parse_text(payload: ParseIn, db: Session = Depends(get_db)):
@@ -435,6 +492,7 @@ def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-D
     """盘后候选池：一进二 / 二进三 / 弱转强观察（附竞价数据）。"""
     from datetime import date as Date
     from src.modules.screener import candidates
+    from src.modules.screener.desk_rounds import candidate_changes
     day = date or desk.latest_completed()
     try:
         Date.fromisoformat(day)
@@ -453,6 +511,7 @@ def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-D
     result["groups"] = [{**g, "auctions": {m["symbol"]: snaps[m["symbol"]] for m in g["members"] if m["symbol"] in snaps}}
                         for g in pool["groups"]]
     result["auction_count"] = len(snaps)
+    result["observation_changes"] = candidate_changes(pool, now)
     result["dates"] = sorted(set(candidates.available_days(40)) | {day}, reverse=True)
     return result
 

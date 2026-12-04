@@ -10,6 +10,7 @@ import {
   type DeepAnalysisResult,
   type HistoryComparisonResponse,
   type OperationPlan,
+  type StockThemesResponse,
 } from '@panwatch/api'
 import { getMarketBadge } from '@panwatch/biz-ui'
 import { useLocalStorage } from '@/lib/utils'
@@ -28,25 +29,8 @@ import { TechnicalBadge } from '@panwatch/biz-ui/components/technical-badge'
 import AddPositionCalculator from '@panwatch/biz-ui/components/add-position-calculator'
 import OperationPlanModal from '@panwatch/biz-ui/components/operation-plan-modal'
 
-interface BusinessItem {
-  name: string
-  income_yi: number | null
-  ratio: number | null
-  gross_margin: number | null
-}
-
-interface BusinessGroup {
-  type: string
-  label: string
-  items: BusinessItem[]
-}
-
-interface BusinessResponse {
-  symbol: string
-  report_date: string
-  groups: BusinessGroup[]
-  error?: string
-}
+import StockBusinessBreakdown, { type BusinessResponse } from './stock-business-breakdown'
+import StockIntradayChart, { type IntradayResponse } from './stock-intraday-chart'
 
 interface QuoteResponse {
   symbol: string
@@ -105,74 +89,6 @@ interface MiniKlineResponse {
     high: number
     low: number
     volume: number
-  }>
-}
-
-/** 迷你分时图:价线 + 均价线 + 昨收基准线 + 每分钟量柱。 */
-function MiniIntradayChart({ data, onOpen }: { data: IntradayResponse; onOpen: () => void }) {
-  const pts = data.points || []
-  const prev = data.prev_close
-  if (!pts.length) return null
-
-  const W = 320
-  const H = 120
-  const VOL_H = 22
-  const PRICE_H = H - VOL_H
-
-  const all = [...pts.map(p => p.price), ...pts.map(p => p.avg_price).filter((v): v is number => v != null)]
-  if (prev != null) all.push(prev)
-  const hi = Math.max(...all)
-  const lo = Math.min(...all)
-  const span = hi - lo || 1
-
-  const x = (i: number) => (W * i) / Math.max(1, pts.length - 1)
-  // 上下各留 3px,避免线贴边
-  const y = (v: number) => PRICE_H - ((v - lo) / span) * (PRICE_H - 6) - 3
-  const path = (vals: Array<number | null>) =>
-    vals
-      .map((v, i) => (v == null ? '' : `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`))
-      .join(' ')
-
-  const maxVol = Math.max(...pts.map(p => p.volume), 1)
-  const last = pts[pts.length - 1].price
-  const up = prev != null ? last >= prev : true
-  const color = up ? '#ef4444' : '#10b981'
-
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-32 cursor-pointer" onClick={onOpen}>
-      <title>点击进入交互式K线</title>
-      {prev != null && (
-        <line x1="0" y1={y(prev)} x2={W} y2={y(prev)} stroke="#94a3b8" strokeWidth="1" strokeDasharray="3 3" />
-      )}
-      {pts.map((p, i) => (
-        <rect
-          key={i}
-          x={x(i) - 0.6}
-          y={H - (p.volume / maxVol) * VOL_H}
-          width={1.2}
-          height={(p.volume / maxVol) * VOL_H}
-          fill={prev != null && p.price < prev ? '#10b981' : '#ef4444'}
-          opacity="0.45"
-        />
-      ))}
-      <path d={path(pts.map(p => p.price))} fill="none" stroke={color} strokeWidth="1.4" />
-      <path d={path(pts.map(p => p.avg_price))} fill="none" stroke="#f59e0b" strokeWidth="1" />
-    </svg>
-  )
-}
-
-/** 分时曲线。volume/amount 是**每分钟增量**(服务端已由累计值差分)。 */
-interface IntradayResponse {
-  symbol: string
-  market: string
-  prev_close: number | null
-  count: number
-  points: Array<{
-    time: string
-    price: number
-    avg_price: number | null
-    volume: number
-    amount: number
   }>
 }
 
@@ -475,6 +391,7 @@ export default function StockInsightModal(props: {
   )
   const [quote, setQuote] = useState<QuoteResponse | null>(null)
   const [business, setBusiness] = useState<BusinessResponse | null>(null)
+  const [themes, setThemes] = useState<StockThemesResponse | null>(null)
   const [fundamentals, setFundamentals] = useState<FundamentalsResponse | null>(null)
   const [klineSummary, setKlineSummary] = useState<KlineSummary | null>(null)
   const [miniKlines, setMiniKlines] = useState<MiniKlineResponse['klines']>([])
@@ -886,6 +803,15 @@ export default function StockInsightModal(props: {
     setDeepHistory(null)
     loadCore()
   }, [props.open, symbol, market, loadCore])
+
+  useEffect(() => {
+    if (!props.open || !symbol || market !== 'CN') return
+    let active = true
+    void insightApi.themes(symbol)
+      .then(result => { if (active) setThemes(result) })
+      .catch(() => { if (active) setThemes(null) })
+    return () => { active = false }
+  }, [props.open, symbol, market])
 
   // 主营构成(按产品/行业/地区),仅 A 股,按股票缓存 6h
   useEffect(() => {
@@ -1615,6 +1541,39 @@ export default function StockInsightModal(props: {
           <div className="max-h-[68vh] overflow-y-auto overflow-x-hidden pr-1 scrollbar">
             {tab === 'overview' && (
               <div className="space-y-3">
+                {market === 'CN' && themes?.symbol === symbol && (
+                  <section className="card p-3 sm:p-4" aria-label="所属题材">
+                    <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <h3 className="text-sm font-semibold">所属题材</h3>
+                      {themes.source_date && <span className="text-xs tabular-nums text-muted-foreground">板块数据 <time dateTime={themes.source_date}>{themes.source_date}</time></span>}
+                    </header>
+                    {themes.items.length > 0 ? (
+                      <div className="space-y-2">
+                        <ul className="flex flex-wrap items-center gap-2 text-xs">
+                          {themes.items.slice(0, 4).map((theme, index) => (
+                            <li key={theme.name} className={`inline-flex max-w-full flex-wrap items-baseline gap-x-1.5 rounded-md px-2 py-1.5 ${index === 0 ? 'bg-primary/15 font-medium' : 'bg-accent/60'}`}>
+                              {index === 0 && <span className="text-[10px] text-muted-foreground">主归属</span>}
+                              <span>{theme.name}</span>
+                              {theme.change_pct != null && (
+                                <span aria-label={`板块涨跌 ${fmtPctSigned(theme.change_pct)}`} className={`whitespace-nowrap tabular-nums ${theme.change_pct > 0 ? 'text-rose-500' : theme.change_pct < 0 ? 'text-emerald-500' : 'text-muted-foreground'}`}>
+                                  {fmtPctSigned(theme.change_pct)}
+                                </span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                        {themes.items.length > 4 && (
+                          <details>
+                            <summary className="w-fit cursor-pointer rounded px-1 py-2 text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">其余 {themes.items.length - 4} 个题材</summary>
+                            <ul className="mt-1 flex flex-wrap gap-2 text-xs">
+                              {themes.items.slice(4).map(theme => <li key={theme.name} className="rounded-md bg-accent/60 px-2 py-1.5">{theme.name}</li>)}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    ) : <p className="text-xs text-muted-foreground">当前索引暂无该股题材归属</p>}
+                  </section>
+                )}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-stretch">
                   <div className="card p-4 h-full">
                     <div className="mt-1 flex items-end justify-between gap-3">
@@ -1684,11 +1643,9 @@ export default function StockInsightModal(props: {
                     </div>
                   </div>
 
-                  <div className="card p-4 h-full">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="text-[12px] text-muted-foreground">
-                        {miniMode === 'intraday' ? '分时' : '迷你K线'}
-                      </div>
+                  <section className="card flex h-full min-w-0 flex-col p-3 sm:p-4" aria-label="个股走势图">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold">{miniMode === 'intraday' ? '分时走势' : '日 K 走势'}</h3>
                       <div className="flex items-center gap-1">
                         {([
                           { key: 'kline', label: 'K线' },
@@ -1697,7 +1654,8 @@ export default function StockInsightModal(props: {
                           <button
                             key={m.key}
                             onClick={() => setMiniMode(m.key)}
-                            className={`text-[11px] px-2 py-0.5 rounded ${
+                            aria-pressed={miniMode === m.key}
+                            className={`min-h-11 rounded-md px-3 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 ${
                               miniMode === m.key
                                 ? 'bg-primary text-primary-foreground'
                                 : 'bg-accent/60 text-muted-foreground hover:bg-accent'
@@ -1709,12 +1667,12 @@ export default function StockInsightModal(props: {
                       </div>
                     </div>
                     {miniMode === 'intraday' ? (
-                      intradayLoading && !intraday ? (
-                        <div className="h-32 rounded bg-accent/30 animate-pulse" />
-                      ) : intraday && intraday.points.length > 0 ? (
-                        <MiniIntradayChart data={intraday} onOpen={() => setTab('kline')} />
+                      intradayLoading && intraday?.symbol !== symbol ? (
+                        <div role="status" className="min-h-[218px] flex-1 animate-pulse rounded bg-accent/30"><span className="sr-only">加载分时走势</span></div>
+                      ) : intraday?.symbol === symbol && intraday.market === market && intraday.points.length > 0 ? (
+                        <StockIntradayChart key={`${market}:${symbol}`} data={intraday} formatAmount={formatCompactNumber} />
                       ) : (
-                        <div className="h-32 text-[11px] text-muted-foreground flex items-center justify-center">
+                        <div className="flex min-h-[218px] flex-1 items-center justify-center text-center text-xs text-muted-foreground">
                           暂无分时数据（非交易日或数据源不可用）
                         </div>
                       )
@@ -1779,50 +1737,11 @@ export default function StockInsightModal(props: {
                         </div>
                       </>
                     )}
-                  </div>
+                    {miniMode === 'intraday' && <div className="mt-2 flex justify-end"><Button size="sm" variant="ghost" className="min-h-11 sm:min-h-8" onClick={() => setTab('kline')}>查看完整 K 线 <ExternalLink className="ml-1 h-3 w-3" aria-hidden="true" /></Button></div>}
+                  </section>
                 </div>
 
-                {business && business.groups.length > 0 && (
-                  <div className="card p-4">
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="text-[12px] text-muted-foreground">业务与收入结构</div>
-                      <div className="text-[10px] text-muted-foreground">
-                        报告期 {business.report_date}
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {business.groups.map((group) => (
-                        <div key={group.type}>
-                          <div className="text-[11px] text-muted-foreground mb-1.5">{group.label}</div>
-                          <div className="space-y-1.5">
-                            {group.items.slice(0, 6).map((item) => (
-                              <div key={item.name}>
-                                <div className="flex items-center justify-between gap-2 text-[11px]">
-                                  <span className="truncate text-foreground/90">{item.name}</span>
-                                  <span className="shrink-0 font-mono text-muted-foreground">
-                                    {item.income_yi != null ? `${item.income_yi.toFixed(2)} 亿` : '--'}
-                                    {item.ratio != null ? ` · ${item.ratio.toFixed(1)}%` : ''}
-                                  </span>
-                                </div>
-                                <div className="mt-0.5 h-1 rounded bg-accent/30 overflow-hidden">
-                                  <div
-                                    className="h-1 rounded bg-primary/60"
-                                    style={{ width: `${Math.min(100, item.ratio || 0)}%` }}
-                                  />
-                                </div>
-                                {item.gross_margin != null && (
-                                  <div className="mt-0.5 text-[10px] text-muted-foreground">
-                                    毛利率 {item.gross_margin.toFixed(1)}%
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                {business?.symbol === symbol && <StockBusinessBreakdown key={symbol} data={business} />}
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-stretch">
                   <div className="card p-4 h-full">

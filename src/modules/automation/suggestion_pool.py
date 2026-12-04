@@ -1,9 +1,10 @@
 """建议池管理 - 汇总各 Agent 建议"""
 
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 from datetime import timezone
+from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, or_
 
 from src.platform.persistence.database import SessionLocal
@@ -198,6 +199,10 @@ def get_suggestions_for_stock(
     stock_market: str | None = None,
     include_expired: bool = False,
     limit: int = 10,
+    *,
+    agent_name: str | None = None,
+    observation_date: date | None = None,
+    before: datetime | None = None,
 ) -> list[dict]:
     """
     获取某只股票的建议列表
@@ -219,6 +224,20 @@ def get_suggestions_for_stock(
             query = query.filter(
                 StockSuggestion.stock_market == (stock_market or "CN").strip().upper()
             )
+        if agent_name:
+            query = query.filter(StockSuggestion.agent_name == agent_name)
+        if observation_date:
+            zone = ZoneInfo("Asia/Shanghai")
+            start = datetime.combine(observation_date, time.min, tzinfo=zone)
+            end = start + timedelta(days=1)
+            query = query.filter(
+                StockSuggestion.created_at >= start.astimezone(timezone.utc).replace(tzinfo=None),
+                StockSuggestion.created_at < end.astimezone(timezone.utc).replace(tzinfo=None),
+            )
+        if before:
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+            query = query.filter(StockSuggestion.created_at <= before.astimezone(timezone.utc).replace(tzinfo=None))
 
         now = utc_now()
         if not include_expired:
@@ -228,7 +247,7 @@ def get_suggestions_for_stock(
             )
 
         suggestions = (
-            query.order_by(StockSuggestion.created_at.desc()).limit(limit).all()
+            query.order_by(StockSuggestion.created_at.desc(), StockSuggestion.id.desc()).limit(limit).all()
         )
 
         return [_to_dict(s, now) for s in suggestions]

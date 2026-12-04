@@ -4,11 +4,11 @@ import MessagesPage from '@/pages/Messages'
 import ScreenerPage from '@/pages/Screener'
 import AgentsPage from '@/pages/Agents'
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn(), meta: vi.fn(), run: vi.fn() }))
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), meta: vi.fn(), run: vi.fn(), sentiment: vi.fn(), sentimentHistory: vi.fn() }))
 vi.mock('@panwatch/api', () => ({
   fetchAPI: mocks.fetch,
   stocksApi: { list: async () => [], groups: async () => [] },
-  screenerApi: { meta: mocks.meta, run: mocks.run },
+  screenerApi: { meta: mocks.meta, run: mocks.run, sentiment: mocks.sentiment, sentimentHistory: mocks.sentimentHistory },
 }))
 vi.mock('@panwatch/biz-ui/components/stock-insight-modal', () => ({ default: () => null }))
 
@@ -74,11 +74,14 @@ describe('本地数据优先展示', () => {
   })
 
   it('loads screener candles from local data without requesting per-stock remote klines', async () => {
+    mocks.sentiment.mockResolvedValue({ available: true, trade_date: '2026-11-19', score: 20, stage: '退潮' })
+    mocks.sentimentHistory.mockImplementation(() => new Promise(() => {}))
     mocks.meta.mockResolvedValue({ fields: [], ops: {}, presets: [], rules: [], status: {}, disclaimer: '' })
     mocks.run.mockResolvedValue({ trade_date: '2026-11-19', total: 1, count: 1, universe: 1, refreshing: true,
       items: [{ symbol: '600900', name: '长江电力', market: 'CN', price: 11, change_pct: 1, concepts: [], tags: [], spark: [] }] })
     mocks.fetch.mockResolvedValue({ data: { '600900': [{ o: 10, h: 11, l: 9, c: 10, v: 100 }, { o: 10, h: 12, l: 10, c: 11, v: 120 }] } })
     render(<ScreenerPage />)
+    expect((await screen.findByRole('slider', { name: /情绪温度趋势/ })).getAttribute('aria-valuetext')).toBe('2026-11-19 · 退潮 · 20 分')
     expect(await screen.findByText('长江电力')).toBeTruthy()
     await waitFor(() => expect(mocks.fetch.mock.calls.some(([url]) => url.includes('fallback=false&include_live=true'))).toBe(true))
     expect(mocks.fetch.mock.calls.some(([url]) => url.startsWith('/klines/'))).toBe(false)

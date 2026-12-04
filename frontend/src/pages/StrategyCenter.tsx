@@ -97,6 +97,8 @@ export default function StrategyCenter() {
   const routeContext = useRef(query.toString())
   routeContext.current = query.toString()
   const selected = items.find(item => item.id === selectedId)
+  const candidateDate = view === 'backtest' ? query.get('candidate_date') : null
+  const backtestItems = candidateDate ? items.filter(item => item.market === 'CN' && item.timing !== 'intraday_preview' && (item.scope === 'global' || item.symbol === symbol)) : items
   const pool = stocks.filter(stock => stock.market === selected?.market && (selected.scope !== 'stock' || stock.symbol === selected.symbol))
   const stale = !!results && (!selected || results.draft_id !== selected.id || results.rules_hash !== selected.rules_hash)
 
@@ -118,6 +120,7 @@ export default function StrategyCenter() {
     const updated = new URLSearchParams(query)
     setStudioReport(null)
     updated.delete('report'); updated.set('view', next); updated.delete('step'); if(next==='backtest')updated.set('list','1');else updated.delete('list')
+    if (next !== 'backtest') updated.delete('candidate_date')
     if (id) updated.set('strategy', String(id)); else updated.delete('strategy')
     if (ticker) updated.set('symbol', ticker); else updated.delete('symbol')
     setQuery(updated)
@@ -179,6 +182,17 @@ export default function StrategyCenter() {
   }
   const openWork = (item: StrategyLibraryItem, target: View, contextSymbol = symbol, script = false) => {
     const ticker = item.scope === 'stock' ? item.symbol : contextSymbol
+    if (target === 'backtest' && candidateDate && backtestItems.includes(item)) {
+      const updated = new URLSearchParams(query)
+      updated.delete('list')
+      updated.set('strategy', String(item.id))
+      updated.set('step', 'backtest')
+      updated.set('symbol', ticker)
+      setEditing(true)
+      setSourceMode('')
+      setQuery(updated)
+      return
+    }
     setSymbol(ticker); setInputSymbol(ticker); setSourceMode(''); const updated = (() => { const params = new URLSearchParams({ view: target === 'studio' && script ? 'studio' : 'my', strategy:String(item.id),step:target==='backtest'?'backtest':'rules' }); if (script) { params.set('script', '1'); params.set('mode', 'script'); params.set('edit', '1'); params.delete('step'); setLibraryOpen(false); sessionStorage.setItem('pw:returnToLibrary', '1') } else { params.set('mode', 'conditions') }; return params })(); if(ticker)updated.set('symbol',ticker); setQuery(updated); setEditing(script ? false : true)
   }
   const scan = async (targets: Stock[]) => {
@@ -223,8 +237,8 @@ export default function StrategyCenter() {
   }
   const deleteEnabled = deleteTarget?.bindings.filter(row => row.enabled) || []
   const work = selected && editing && <section ref={workspaceRef} tabIndex={-1} aria-label="策略编辑与验证">
-    <Button className="mb-4 -ml-3" variant="ghost" onClick={() => go('my',0,'')}><ArrowLeft size={16} />返回我的策略</Button>
-    <StrategyBacktest key={selected.id} symbol={symbol} watchlist={[...holdings, ...stocks].filter((row, i, all) => all.findIndex(other => other.symbol === row.symbol) === i)} market={selected.market} expanded libraryDraft={selected} libraryBindings={selected.bindings} guided initialStage={query.get('step') === 'apply' ? 'apply' : query.get('step') === 'backtest' || view==='backtest' ? 'backtest' : 'rules'} initialSource={sourceMode} onStageChange={step => { const updated = new URLSearchParams(query); updated.set('step', step); setQuery(updated, { replace: true }) }} onSymbolChange={ticker => { setSymbol(ticker); setInputSymbol(ticker); const updated = new URLSearchParams(query); ticker ? updated.set('symbol', ticker) : updated.delete('symbol'); setQuery(updated, { replace: true }) }} onDraftSaved={draftSaved} />
+    <Button className="mb-4 -ml-3" variant="ghost" onClick={() => candidateDate ? go('backtest') : go('my',0,'')}><ArrowLeft size={16} />{candidateDate ? '返回策略选择' : '返回我的策略'}</Button>
+    <StrategyBacktest key={selected.id} symbol={symbol} fromCandidate={!!candidateDate} watchlist={[...holdings, ...stocks].filter((row, i, all) => all.findIndex(other => other.symbol === row.symbol) === i)} market={selected.market} expanded libraryDraft={selected} libraryBindings={selected.bindings} guided initialStage={query.get('step') === 'apply' ? 'apply' : query.get('step') === 'backtest' || view==='backtest' ? 'backtest' : 'rules'} initialSource={sourceMode} onStageChange={step => { const updated = new URLSearchParams(query); updated.set('step', step); setQuery(updated, { replace: true }) }} onSymbolChange={ticker => { setSymbol(ticker); setInputSymbol(ticker); const updated = new URLSearchParams(query); ticker ? updated.set('symbol', ticker) : updated.delete('symbol'); setQuery(updated, { replace: true }) }} onDraftSaved={draftSaved} />
   </section>
 
   const myView = (
@@ -304,7 +318,8 @@ export default function StrategyCenter() {
       )}
       {view === 'my' && editing && !libraryOpen && work}
       {view === 'my' && !editing && myView}
-      {view !== 'my' && view !== 'studio' && !editing && <div className="mb-4 flex flex-wrap items-center gap-3"><label className="text-sm">我的策略<select aria-label="选择我的策略" className={`${selectClass} ml-2`} value={selectedId || ''} onChange={event => { go(view, Number(event.target.value)); setBatch(0); setResults(null) }}><option value="">{view === 'opportunities' ? '先选择一份策略' : '全部策略记录'}</option>{items.map(item => <option key={item.id} value={item.id}>{item.name} · {marketName(item.market)}</option>)}</select></label>{selected && <Button variant="ghost" onClick={() => openWork(selected, view === 'backtest' ? 'backtest' : 'my')}>查看规则与应用范围</Button>}</div>}
+      {candidateDate && <p className="mb-4 text-sm text-muted-foreground">接力候选池 · 入池日 {candidateDate}{symbol && ` · 回测标的 ${symbol}`}</p>}
+      {view !== 'my' && view !== 'studio' && !editing && <div className="mb-4 flex flex-wrap items-center gap-3"><label className="text-sm">我的策略<select aria-label="选择我的策略" className={`${selectClass} ml-2`} value={selectedId || ''} onChange={event => { go(view, Number(event.target.value)); setBatch(0); setResults(null) }}><option value="">{view === 'opportunities' || candidateDate ? '先选择一份策略' : '全部策略记录'}</option>{backtestItems.map(item => <option key={item.id} value={item.id}>{item.name} · {marketName(item.market)}</option>)}</select></label>{selected && !candidateDate && <Button variant="ghost" onClick={() => openWork(selected, view === 'backtest' ? 'backtest' : 'my')}>查看规则与应用范围</Button>}</div>}
       {view === 'opportunities' && <>
         <section className="rounded-xl border border-border bg-card p-4 md:p-5" aria-label="按我的策略找机会"><h2 className="text-lg font-semibold">按我的策略检查候选</h2><p className="my-3 text-sm leading-6 text-muted-foreground">候选检查只判断入场条件；操作前检查使用实际启用版本，并核对账户与价量。每批最多30只，按关注列表顺序检查，不代表全市场扫描。</p>
           <div className="flex flex-wrap items-center gap-3"><select aria-label="候选范围" className={selectClass} value={universe} onChange={event => { setUniverse(event.target.value); setResults(null) }}><option value="watchlist">我的关注</option><option value="single">单票检查</option></select>{universe === 'watchlist' && pool.length > 30 && <select aria-label="检查批次" className={selectClass} value={batch} onChange={event => { setBatch(Number(event.target.value)); setResults(null) }}>{Array.from({ length: Math.ceil(pool.length / 30) }, (_, i) => <option key={i} value={i}>{i * 30 + 1}—{Math.min(pool.length, (i + 1) * 30)} / {pool.length}只</option>)}</select>}{universe === 'single' && <input aria-label="候选证券代码" placeholder={intentMarket==='CN'?'6位A股代码':'证券代码'} className={selectClass} value={inputSymbol} onChange={event => { seq.current++; setScanBusy(false); setResults(null); setInputSymbol(event.target.value) }} />}<label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={allowNetwork} onChange={event => setAllowNetwork(event.target.checked)} />缺行情时尝试补数（较慢）</label><Button disabled={!selected || scanBusy} onClick={() => { if (universe === 'single' && !/^\d{6}$/.test(inputSymbol.trim())) { setError('单票检查请填写6位A股代码。'); return } void scan(universe === 'single' ? [{ symbol: inputSymbol.trim(), market: selected?.market || 'CN', name: inputSymbol.trim() }] : pool.slice(batch * 30, batch * 30 + 30)) }}>{scanBusy ? '正在检查候选…' : '检查候选'}</Button></div>
@@ -314,7 +329,7 @@ export default function StrategyCenter() {
         <details open={systemOpen} onToggle={event => setSystemOpen(event.currentTarget.open)} className="mt-5 rounded-xl border border-border p-4"><summary className="cursor-pointer font-medium">原机会发现 · 系统候选与发现标签</summary><p className="my-3 text-sm text-muted-foreground">系统评分用于发现和排序，未验证你的交易纪律。选好“我的策略”后，可逐只检查；不自动改动实际启用规则。</p>{systemOpen && <OpportunityDiscovery onChoose={inspectSystem} />}</details>
       </>}
       {view === 'backtest' && <>
-        {selected && !editing && <Button onClick={() => openWork(selected, 'backtest')}>选择标的，运行此策略回测</Button>}
+        {selected && !editing && backtestItems.includes(selected) && <Button onClick={() => openWork(selected, 'backtest')}>{candidateDate ? '设置回测参数' : '选择标的，运行此策略回测'}</Button>}
         {work}
         {!editing && <section className="mt-5 rounded-xl border border-border bg-card p-4"><h2 className="mb-3 text-lg font-semibold">历史回测报告</h2><p className="mb-3 text-sm text-muted-foreground">报告保存当时规则与参数；信号后验表现单独保留在系统候选中。</p>{recordLoading ? <p role="status">读取回测记录中…</p> : !reports.length ? <p>暂无报告，选择策略和标的后可运行回测。</p> : reports.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 border-t border-border py-3 text-sm"><div>#{row.id} · {row.symbol} · {row.start}—{row.end}<p className="mt-1 text-muted-foreground">{row.status === 'succeeded' ? `策略收益 ${pct(row.total_return)} · 最大回撤 ${pct(row.max_drawdown)}` : row.status === 'running' ? '运行中' : `失败：${row.error}`}{selected && row.rules_hash !== selected.rules_hash ? ' · 规则已变化' : ''}</p></div><Button variant="ghost" onClick={() => void readReport(row.id)}>查看报告快照</Button></div>)}</section>}
 

@@ -13,9 +13,10 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 
 from src.modules.screener.engine import _board_limit_pct, _is_limit_up, _limit_price
 from src.platform.persistence.database import SessionLocal
@@ -73,7 +74,7 @@ def _load_window(trade_date: str, days: int = WINDOW_DAYS + 2, *, include_previo
     return sorted(dates), series
 
 
-def _day_states(trade_date: str, dates: list[str], series: dict[str, list[tuple[str, float, float, float]]]) -> dict:
+def _day_states(trade_date: str | None, dates: list[str], series: dict[str, list[tuple[str, float, float, float]]]) -> dict:
     """统计某日的涨停/炸板/跌停，以及每只股票的连板数。"""
     index = {day: pos for pos, day in enumerate(dates)}
     if trade_date not in index:
@@ -183,7 +184,6 @@ def _concept_zt_counts(trade_date: str, symbols: set[str]) -> dict[str, int]:
     from src.modules.screener import concepts as concept_index
 
     try:
-        concept_index.ensure_concept_index(trade_date)
         concept_map = concept_index.get_concept_map(trade_date) or {}
     except Exception:  # noqa: BLE001
         return {}
@@ -224,34 +224,38 @@ def _leader_of(today_state: dict, series, trade_date: str) -> dict | None:
     return {"symbol": best, "height": top}
 
 
-def _abnormal_room(prev_state: dict) -> dict[str, float]:
+def _abnormal_room(prev_day: str, symbol: str) -> float | None:
     """昨日「距监管异动」剩余空间，用于判断断板是否由监管引发。"""
     try:
         from src.modules.screener.engine import abnormal_metrics
 
-        return {
-            symbol: info.get("abnormal_room") or 0.0
-            for symbol, info in (abnormal_metrics(prev_date_holder["date"], list(prev_state["zt"])) or {}).items()
-        }
+        return abnormal_metrics(prev_day, [symbol]).get(symbol, {}).get("abnormal_room")
     except Exception:  # noqa: BLE001
-        return {}
+        return None
 
 
-prev_date_holder: dict[str, str] = {}
+def _leader_transition(today: dict, previous: dict, prev_day: str | None) -> tuple[list[str], str | None, float | None]:
+    streak = previous.get("streak") or {}
+    top = max(streak.values(), default=0)
+    front = [symbol for symbol, level in streak.items() if level == top]
+    if not front or any(symbol in today["zt"] for symbol in front):
+        return sorted(front), None, None
+    symbol = front[0]
+    return sorted(front), symbol, _abnormal_room(prev_day, symbol) if prev_day else None
 
 
 def _snapshot_rows(trade_date: str) -> dict[str, dict]:
-    """当日快照（盘中实时），返回 symbol → 行。"""
+    """读指定交易日的快照，避免把其他日期的分时行情混入。"""
     try:
         from src.modules.screener import snapshot as snapshot_mod
 
-        rows = snapshot_mod.get_snapshot() or []
+        rows = snapshot_mod._load_from_db(trade_date)
     except Exception:  # noqa: BLE001
         return {}
     out: dict[str, dict] = {}
     for row in rows:
         symbol = str(row.get("symbol") or "")
-        if symbol:
+        if symbol and row.get("market", "CN") == "CN":
             out[symbol] = row
     return out
 
@@ -284,7 +288,7 @@ def _intraday_state(trade_date: str, prev_day: str, series: dict, prev_state: di
         if symbol in zt:
             continue
         change = row.get("change_pct")
-        high = row.get("high")
+        high = row.get("high_price")
         previous = None
         for day, close, _high, _v in series.get(symbol, []):
             if day == prev_day:
@@ -303,20 +307,23 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
     if trade_date:
         key = trade_date
     else:
-        db = SessionLocal()
-        try:
-            row = db.execute(text("SELECT MAX(trade_date) FROM daily_bars")).fetchone()
-            key = str(row[0]) if row and row[0] else str(date.today())
-        finally:
-            db.close()
-    import time as _time
+        from src.modules.screener import snapshot
 
+        cutoff = snapshot.latest_trade_date().isoformat()
+        with SessionLocal() as db:
+            latest = db.scalar(text("""
+                SELECT MAX(day) FROM (
+                    SELECT MAX(trade_date) AS day FROM daily_bars WHERE trade_date <= :cutoff
+                    UNION ALL SELECT MAX(trade_date) FROM screener_snapshots WHERE trade_date <= :cutoff AND market = 'CN'
+                    UNION ALL SELECT MAX(trade_date) FROM limit_up_pool WHERE trade_date <= :cutoff
+                )
+            """), {"cutoff": cutoff})
+        if not latest:
+            return {"trade_date": cutoff, "available": False}
+        key = str(latest)
     cached = _cache.get(key)
-    if cached:
-        # 盘中数据会变，缓存 60 秒；收盘后长期缓存
-        if not cached.get("_intraday") or _time.time() - float(cached.get("_ts") or 0) < 60:
-            return cached
-    # 最新交易日：无论盘中盘后都以 60 秒 TTL 刷新，避免数据更新后界面卡在旧结论
+    if cached and time.time() - cached["_ts"] < 60:
+        return {k: v for k, v in cached.items() if not k.startswith("_")}
 
     dates, series = _load_window(key, include_previous=True)
     if not dates:
@@ -365,30 +372,15 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
 
     leader = _leader_of(today, series, key)
     leader_info: dict = {"symbol": None, "name": "", "height": 0, "status": "unknown", "reason": ""}
-    prev_limit_symbols = set(prev["zt"])
-    prev_streak = prev.get("streak") or {}
-    old_height = max(prev_streak.values(), default=0)
-    old_front = sorted(code for code, height in prev_streak.items() if height == old_height)
-    if leader and (not old_front or any(code in today["zt"] for code in old_front)):
+    old_front, broken_leader, room = _leader_transition(today, prev, prev_day)
+    if broken_leader:
+        leader_info.update({
+            "symbol": broken_leader, "height": prev["streak"][broken_leader], "status": "broken",
+            "reason": "abnormal" if room is not None and room <= ABNORMAL_ROOM else "emotion",
+            "abnormal_room": room,
+        })
+    elif leader:
         leader_info.update({"symbol": leader["symbol"], "height": leader["height"], "status": "limit_up"})
-    else:
-        # 龙一断板：取昨日最高板
-        prev_streak = prev["streak"] or {}
-        if prev_streak:
-            top = max(prev_streak.values())
-            symbol = next((s for s, level in prev_streak.items() if level == top), None)
-            if symbol:
-                prev_date_holder["date"] = prev_day or key
-                rooms = _abnormal_room(prev)
-                room = rooms.get(symbol)
-                reason = "abnormal" if room is not None and room <= ABNORMAL_ROOM else "emotion"
-                leader_info.update({
-                    "symbol": symbol,
-                    "height": top,
-                    "status": "broken",
-                    "reason": reason,
-                    "abnormal_room": room,
-                })
     name = ""
     try:
         db = SessionLocal()
@@ -409,8 +401,6 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         try:
             from src.modules.screener import concepts as concept_index
 
-            if key == date.today().isoformat():
-                concept_index.ensure_concept_index(key)
             concept_map = concept_index.get_concept_map(key) or {}
             names = [item.get("name") for item in (concept_map.get(leader_info["symbol"]) or []) if isinstance(item, dict)]
             concept = next((item for item in names if item), "")
@@ -426,8 +416,6 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         except Exception:  # noqa: BLE001
             pass
 
-    relay_strong = _relay_strong(premium, promotion, zhaban_rate)
-    fade = _fade_signal(premium, zhaban_rate, broken_avg)
     score_value, stage, verdict = _score_and_stage(
         zt_count=zt_n,
         max_height=(leader or {}).get("height", 0),
@@ -436,8 +424,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         promotion=promotion,
         leader_status=leader_info["status"],
         leader_reason=leader_info.get("reason") or "",
-        relay_strong=relay_strong,
-        fade=bool(fade),
+        broken_avg=broken_avg,
     )
 
     reasons: list[str] = []
@@ -455,18 +442,6 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         reasons.append(f"{relay['concept']} 涨停 {relay['today_zt']} 家（昨日 {relay['prev_zt']}，{delta:+d}）")
     if leader_info.get("reason") == "abnormal":
         reasons.append(f"龙一昨日距异动 {leader_info.get('abnormal_room'):.1f}%")
-
-    score = 50.0
-    if premium is not None:
-        score += max(-20, min(20, premium * 4))
-    if promotion.get("2->3") is not None:
-        score += (promotion["2->3"] - 45) * 0.4
-    if promotion.get("1->2") is not None:
-        score += (promotion["1->2"] - 35) * 0.25
-    score -= max(0, zhaban_rate - 25) * 0.6
-    score += min(10, zt_n / 10)
-    score += min(8, (leader or {}).get("height", 0) * 1.2)
-    score = max(0, min(100, round(score)))
 
     result = {
         "trade_date": key,
@@ -500,7 +475,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         "reasons": reasons,
     }
     result["_intraday"] = intraday
-    result["_ts"] = _time.time()
+    result["_ts"] = time.time()
     _cache[key] = result
     return {k: v for k, v in result.items() if not k.startswith("_")}
 
@@ -523,8 +498,9 @@ def _fade_signal(premium, zhaban_rate, broken_avg) -> bool:
 
 def _score_and_stage(
     *, zt_count, max_height, zhaban_rate, premium, promotion,
-    leader_status, leader_reason, relay_strong, fade,
+    leader_status, leader_reason, broken_avg,
 ) -> tuple[int, str, str]:
+    relay_strong = _relay_strong(premium, promotion, zhaban_rate)
     stage = "震荡"
     verdict = ""
     if leader_status == "limit_up":
@@ -556,7 +532,7 @@ def _score_and_stage(
             stage, verdict = "高低切换", "龙一情绪断板，资金转向低位"
         else:
             stage, verdict = "退潮", "龙一断板且接力转弱，降低仓位"
-    if fade:
+    if _fade_signal(premium, zhaban_rate, broken_avg):
         stage = "退潮"
         verdict = "退潮确认：溢价为负、炸板率高、断板股杀跌"
 
@@ -602,8 +578,7 @@ def _score_breakdown(*, zt_count, max_height, zhaban_rate, premium, promotion) -
     return parts
 
 
-def _metrics_for(trade_date: str, dates: list, series: dict, prev_state: dict) -> dict:
-    today = _day_states(trade_date, dates, series)
+def _metrics_for(trade_date: str, dates: list, series: dict, prev_state: dict, today: dict) -> dict:
     zt_n, zb_n, dt_n = len(today["zt"]), len(today["zb"]), len(today["dt"])
     zhaban_rate = round(zb_n / (zt_n + zb_n) * 100, 1) if (zt_n + zb_n) else 0.0
     premium, _ = _avg_change(sorted(prev_state["zt"]), trade_date, dates, series)
@@ -619,11 +594,11 @@ def _metrics_for(trade_date: str, dates: list, series: dict, prev_state: dict) -
         "dt_count": dt_n,
         "max_height": max_height,
         "zhaban_rate": zhaban_rate,
-        "prev_zt_premium": None if premium is None else round(premium, 2),
+        "prev_zt_premium": premium,
         "promotion": promotion,
         "broken": {
             "count": len(broken),
-            "avg_pct": None if broken_avg is None else round(broken_avg, 2),
+            "avg_pct": broken_avg,
         },
     }
 
@@ -642,28 +617,30 @@ def history(days: int = 20, end_date: str | None = None) -> dict:
         db.close()
     end = (end_date or bar_end).strip() or bar_end
     cache_key = f"history:{end}:{days}"
-    if cache_key in _cache:
-        return _cache[cache_key]
+    cached = _cache.get(cache_key)
+    if cached and time.time() - cached["_ts"] < 60:
+        return {k: v for k, v in cached.items() if not k.startswith("_")}
 
-    dates, series = _load_window(end, days + 3)
+    dates, series = _load_window(end, days + WINDOW_DAYS + 1, include_previous=True)
     if not dates:
-        return {"trade_date": end, "points": []}
-    pos = dates.index(end)
-    span = dates[max(0, pos - days - 1): pos + 1]
+        return {"trade_date": end, "days": days, "points": []}
+    span = dates[-days:]
+    prev_day = dates[-days - 1] if len(dates) > days else None
+    prev_state = _day_states(prev_day, dates, series)
     points = []
-    prev_state = {"zt": set(), "zb": set(), "dt": set(), "streak": {}}
     for day in span:
-        metrics = _metrics_for(day, dates, series, prev_state)
+        today = _day_states(day, dates, series)
+        metrics = _metrics_for(day, dates, series, prev_state, today)
+        _, broken_leader, room = _leader_transition(today, prev_state, prev_day)
         score, stage, _verdict = _score_and_stage(
             zt_count=metrics["zt_count"],
             max_height=metrics["max_height"],
             zhaban_rate=metrics["zhaban_rate"],
             premium=metrics["prev_zt_premium"],
             promotion=metrics["promotion"],
-            leader_status="limit_up" if metrics["max_height"] else "unknown",
-            leader_reason="",
-            relay_strong=False,
-            fade=False,
+            leader_status="broken" if broken_leader else "limit_up" if metrics["max_height"] else "unknown",
+            leader_reason="abnormal" if room is not None and room <= ABNORMAL_ROOM else "",
+            broken_avg=metrics["broken"]["avg_pct"],
         )
         points.append({
             "trade_date": day,
@@ -673,14 +650,15 @@ def history(days: int = 20, end_date: str | None = None) -> dict:
             "dt_count": metrics["dt_count"],
             "max_height": metrics["max_height"],
             "zhaban_rate": metrics["zhaban_rate"],
-            "premium": metrics["prev_zt_premium"],
+            "premium": None if metrics["prev_zt_premium"] is None else round(metrics["prev_zt_premium"], 2),
             "broken_count": metrics["broken"]["count"],
             "promotion_1_2": metrics["promotion"].get("1->2"),
             "promotion_2_3": metrics["promotion"].get("2->3"),
         })
-        prev_state = _day_states(day, dates, series)
-    points = points[-days:]
-    if end > bar_end:
+        prev_day, prev_state = day, today
+    from src.modules.screener import snapshot
+
+    if end > bar_end and end == snapshot.latest_trade_date().isoformat():
         try:
             live = compute_sentiment(end)
         except Exception:  # noqa: BLE001
@@ -702,5 +680,5 @@ def history(days: int = 20, end_date: str | None = None) -> dict:
                 }
             ]
     result = {"trade_date": end, "days": days, "points": points}
-    _cache[cache_key] = result
+    _cache[cache_key] = {**result, "_ts": time.time()}
     return result

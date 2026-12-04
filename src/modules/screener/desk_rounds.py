@@ -7,7 +7,7 @@ from datetime import date, timedelta, timezone
 import json
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from src.modules.screener import desk
 from src.modules.screener.engine import _is_limit_up
@@ -180,6 +180,58 @@ def comparison_metrics(day, members):
     return result
 
 
+def daily_close_quotes(trade_date, observation_date, symbols):
+    if not symbols:
+        return {}
+    query = text("""
+        SELECT a.symbol, a.close, b.close AS previous_close
+        FROM daily_bars a JOIN daily_bars b ON a.symbol = b.symbol
+        WHERE a.symbol IN :symbols AND a.trade_date = :observation
+          AND b.trade_date = :entry AND a.volume > 0 AND a.close > 0 AND b.close > 0
+    """).bindparams(bindparam("symbols", expanding=True))
+    with SessionLocal() as db:
+        return {
+            symbol: {"symbol": symbol, "price": close, "pct": round((close / prev - 1) * 100, 2),
+                     "at_limit": _is_limit_up(symbol, close, prev), "events": []}
+            for symbol, close, prev in db.execute(query, {
+                "symbols": sorted(symbols), "observation": observation_date, "entry": trade_date,
+            })
+        }
+
+
+def candidate_changes(pool, now):
+    """Latest observed change per candidate; use settled closes where available."""
+    day = pool["observation_date"]
+    today = now.date().isoformat()
+    if day > today:
+        return {}
+    entry = pool["trade_date"]
+    symbols = {symbol for group in pool["groups"] for symbol in group["candidates"]}
+    if not symbols:
+        return {}
+    after_close = day < today or now.hour >= 15
+    changes = {}
+    for record in desk.records(entry, "round"):
+        slot = record["observed"]
+        if record["data"].get("date") != day or day == today and slot > now.strftime("%H:%M"):
+            continue
+        for symbol, quote in (record["data"].get("quotes") or {}).items():
+            if symbol in symbols and quote.get("pct") is not None:
+                changes[symbol] = {"pct": quote["pct"], "time": slot, "source": "close" if slot == "15:00" else "intraday"}
+    if after_close:
+        unsettled = symbols - {symbol for symbol, change in changes.items() if change["source"] == "close"}
+        for record in desk.records(entry, "eod"):
+            if record["data"].get("date") != day:
+                continue
+            for symbol, quote in (record["data"].get("quotes") or {}).items():
+                if symbol in unsettled and quote.get("pct") is not None:
+                    changes[symbol] = {"pct": quote["pct"], "time": "15:00", "source": "close"}
+                    unsettled.remove(symbol)
+        for symbol, quote in daily_close_quotes(entry, day, unsettled).items():
+            changes[symbol] = {"pct": quote["pct"], "time": "15:00", "source": "close"}
+    return changes
+
+
 def reconstruct(pool, group):
     """Daily bars support closing outcomes only. Do not synthesize intraday events."""
     day = pool["observation_date"]
@@ -188,16 +240,7 @@ def reconstruct(pool, group):
     prior = desk.records(pool["trade_date"], "eod", group["key"])
     if prior:
         return prior[-1]
-    quotes = {}
-    with SessionLocal() as db:
-        for member in group["members"]:
-            symbol = member["symbol"]
-            row = db.execute(text("""SELECT a.close,b.close FROM daily_bars a JOIN daily_bars b ON a.symbol=b.symbol
-                WHERE a.symbol=:s AND a.trade_date=:d AND b.trade_date=:base AND a.volume>0"""),
-                {"s":symbol,"d":day,"base":pool["trade_date"]}).first()
-            if row and row[0] and row[1]:
-                quotes[symbol] = {"symbol":symbol,"price":row[0],"pct":round((row[0]/row[1]-1)*100,2),
-                                  "at_limit":_is_limit_up(symbol,row[0],row[1]), "events":[]}
+    quotes = daily_close_quotes(pool["trade_date"], day, {member["symbol"] for member in group["members"]})
     if not quotes:
         return None
     data = {"date":day,"time":"15:00","theme":group["theme"],"members":group["members"],"quotes":quotes,
@@ -220,8 +263,11 @@ async def review(semaphore, pool_day, group_key, slot, evidence, previous):
             with SessionLocal() as db:
                 client = get_configured_failover_client(db)
                 answer = await asyncio.wait_for(client.chat(
-                    "你是盘中候选池研究助手。只依据截至所给时点的证据，用中文给出较上一轮变化、同组强弱、反证及下一观察条件。"
-                    "分钟触板不代表委托封死或成交。证据不足时说明原因。每项一句，总共不超过220字。",
+                    "你是盘中候选池研究助手，只依据截至所给时点的证据。"
+                    "请按「较上一轮：」「同组强弱：」「风险：」「下一观察：」四行输出，每行一句。"
+                    "所有股票使用 members 提供的股票简称加括号代码，如「股票简称（代码）」，"
+                    "证据不足时说明原因。用日常语言解释触板和回落，避免20cm、炸板等行话。"
+                    "分钟触及涨停价不代表封单稳定或可以成交。总共不超过220字。",
                     json.dumps(payload, ensure_ascii=False), temperature=0.15), 55)
             if answer and answer.strip():
                 desk.save(pool_day, "ai", group_key, slot, {"text": answer.strip(), "slot": slot})
