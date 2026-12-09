@@ -1885,6 +1885,14 @@ class StrategyPlaybook(Base):
     timing = Column(String, nullable=False, default="completed_daily")
     active_revision_id = Column(Integer, nullable=True)
     policy_config = Column(JSON, default=dict)
+    # ── 机会中心：这条策略每天怎么自动选股 ───────────────────────────────
+    scan_source = Column(String, nullable=False, default="screener_pool")  # screener_pool/market_scan/watchlist_agent
+    scan_limit = Column(Integer, nullable=False, default=120)  # 每次最多检查多少只
+    watch_quota = Column(Integer, nullable=False, default=2)  # 每天进观察单几只
+    push_enabled = Column(Boolean, nullable=False, default=True)
+    trigger_mode = Column(String, nullable=False, default="close")  # close/auction/intraday
+    expire_days = Column(Integer, nullable=False, default=2)  # 观察单有效期（自然日）
+    emotion_gate = Column(String, nullable=False, default="record")  # record/push/off
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -1957,6 +1965,148 @@ class StrategyDecision(Base):
     exception_reason = Column(Text, default="")
     exception_at = Column(DateTime, nullable=True)
     linked_trade_id = Column(Integer, ForeignKey("trade_records.id", ondelete="SET NULL"), nullable=True, unique=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class OpportunityWatch(Base):
+    """机会中心观察单：一只票 + 一条策略 + 一次入池。
+
+    唯一键用 (market, symbol, strategy_id, revision_id, enter_date)，其中
+    ``strategy_id`` / ``revision_id`` 用 0 表示「无策略来源」，避免 SQLite 的
+    NULL 不参与唯一约束导致重复建单。``push_state`` 落库，服务重启也不重推。
+    """
+
+    __tablename__ = "opportunity_watches"
+    __table_args__ = (
+        UniqueConstraint(
+            "market",
+            "symbol",
+            "strategy_id",
+            "revision_id",
+            "enter_date",
+            name="uq_opportunity_watch_identity",
+        ),
+        Index("ix_opportunity_watch_status", "status", "expire_date"),
+        Index("ix_opportunity_watch_day", "enter_date", "status"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    market = Column(String, nullable=False, default="CN")
+    symbol = Column(String, nullable=False)
+    name = Column(String, default="")
+    strategy_id = Column(Integer, nullable=False, default=0)
+    revision_id = Column(Integer, nullable=False, default=0)
+    rules_hash = Column(String, default="")
+    strategy_name = Column(String, default="")
+    enter_date = Column(String, nullable=False)  # YYYY-MM-DD
+    enter_source = Column(String, nullable=False, default="screener_pool")
+    enter_reason = Column(String, default="")
+    candidate_score = Column(Float, nullable=True)
+    candidate_evidence = Column(JSON, default=dict)  # 候选池打分因子，用于回答「为什么是它」
+    rank_in_strategy = Column(Integer, nullable=True)
+    trigger_desc = Column(String, default="")
+    trigger_price = Column(Float, nullable=True)
+    invalid_price = Column(Float, nullable=True)
+    expire_date = Column(String, nullable=True)
+    data_as_of = Column(String, default="")
+    emotion_stage = Column(String, default="")  # 建单时的情绪阶段（退潮/冰点等），用于门控与复盘
+    status = Column(String, nullable=False, default="pending")  # pending/triggered/invalidated/expired/closed
+    triggered_at = Column(DateTime, nullable=True)
+    trigger_actual = Column(Float, nullable=True)
+    trigger_evidence = Column(JSON, default=dict)
+    closed_reason = Column(String, default="")
+    push_state = Column(String, nullable=False, default="none")  # none/sent/skipped
+    push_key = Column(String, default="")
+    push_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class OpportunityWatchEvent(Base):
+    """观察单的判定流水：只追加，保留当时的证据与行情时点。"""
+
+    __tablename__ = "opportunity_watch_events"
+    __table_args__ = (Index("ix_opportunity_watch_event", "watch_id", "at"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    watch_id = Column(Integer, nullable=False)
+    at = Column(DateTime, nullable=False)
+    kind = Column(String, nullable=False)  # check/trigger/invalidate/expire/close
+    price = Column(Float, nullable=True)
+    payload = Column(JSON, default=dict)
+    data_lag_seconds = Column(Integer, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class OpportunityRun(Base):
+    """每次运行的账：回答「跑完没有、覆盖多少、缺多少」。
+
+    区分「运行成功·零命中」(status=ok) 与「行情不足·未跑完」(status=partial)，
+    失败时写 error 原文，不做静默。
+    """
+
+    __tablename__ = "opportunity_runs"
+    __table_args__ = (Index("ix_opportunity_run_day", "trade_date", "kind"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    kind = Column(String, nullable=False)  # close/auction/intraday/settle
+    trade_date = Column(String, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    universe_size = Column(Integer, default=0)
+    checked = Column(Integer, default=0)
+    missing_data = Column(Integer, default=0)
+    hit_count = Column(Integer, default=0)
+    watch_created = Column(Integer, default=0)
+    triggered = Column(Integer, default=0)
+    pushed = Column(Integer, default=0)
+    quota = Column(Integer, default=0)  # 本次每条策略的名额
+    emotion_stage = Column(String, default="")
+    status = Column(String, nullable=False, default="running")  # running/ok/partial/failed
+    error = Column(Text, default="")
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class BoardSentimentSnapshot(Base):
+    """打板情绪温度快照（涨停/炸板/晋级/龙头 → 分数与阶段）。
+
+    每天收盘后由定时任务算一次落库，页面直接读库，避免每次打开都现算。
+    """
+
+    __tablename__ = "board_sentiment_snapshots"
+    __table_args__ = (Index("ix_board_sentiment_date", "trade_date"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String, nullable=False, unique=True)
+    score = Column(Float, nullable=True)
+    stage = Column(String, default="")
+    verdict = Column(String, default="")
+    payload = Column(JSON, default=dict)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class OpportunityRejection(Base):
+    """落选记录：回答「为什么没选它」。
+
+    只记结论与第一条未满足的条件，不复制整段行情；同一 run 内一票一条。
+    """
+
+    __tablename__ = "opportunity_rejections"
+    __table_args__ = (Index("ix_opportunity_rejection_day", "trade_date", "kind"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, nullable=True)
+    trade_date = Column(String, nullable=False)
+    market = Column(String, default="CN")
+    symbol = Column(String, nullable=False)
+    name = Column(String, default="")
+    source = Column(String, default="")
+    strategy_name = Column(String, default="")
+    kind = Column(String, nullable=False)  # not_matched/below_quota/no_data/emotion_gate
+    reason = Column(String, default="")
+    missing = Column(JSON, default=list)
+    candidate_score = Column(Float, nullable=True)
+    rank_in_strategy = Column(Integer, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
 

@@ -446,16 +446,6 @@ def check_symbol(
         if own:
             db.close()
 
-    # 迁移：条件优先；遗留脚本降级为留档字段，不再参与信号与画线
-    if isinstance(config, dict):
-        if config.get('chart_script') and (buy or sell or avoid):
-            config = {**config, 'legacy_script': config.get('chart_script')}
-            config.pop('chart_script', None)
-            config.setdefault('mode', 'conditions')
-        elif config.get('chart_script'):
-            config.setdefault('mode', 'script')
-        config.setdefault('mode', 'conditions' if (buy or sell or avoid) else 'script')
-
     has_playbook = bool(scope)
     config = playbook.policy_config or {} if playbook else {}
     if rules_override is not None:
@@ -466,6 +456,18 @@ def check_symbol(
         timing, fingerprint, revision_id = policy["timing"], rules_hash(policy), None
         has_playbook = True
         config = policy.get('config',{})
+
+    # 迁移：条件优先；遗留脚本降级为留档字段，不再参与信号与画线
+    # 必须在 config 解析完之后再做，否则引用未赋值的局部变量（曾导致 check_symbol 全部抛错）
+    if isinstance(config, dict):
+        if config.get('chart_script') and (buy or sell or avoid):
+            config = {**config, 'legacy_script': config.get('chart_script')}
+            config.pop('chart_script', None)
+            config.setdefault('mode', 'conditions')
+        elif config.get('chart_script'):
+            config.setdefault('mode', 'script')
+        config.setdefault('mode', 'conditions' if (buy or sell or avoid) else 'script')
+
     bars = _current_bars(symbol, allow_network=allow_network, market=market)
     if timing == "completed_daily":
         # Today's OHLC/volume is provisional, even if a provider already stored it.

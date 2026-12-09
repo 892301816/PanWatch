@@ -37,6 +37,7 @@ from src.modules.market.api import (
     stocks,
     themes,
 )
+from src.modules.opportunity import api as opportunity_api
 from src.modules.paper_trading.api import paper_trading
 from src.modules.portfolio.api import accounts, dashboard, history, ingest, wealth
 from src.modules.screener import api as screener_api
@@ -228,6 +229,12 @@ app.include_router(
     screener_api.router,
     prefix="/api/screener",
     tags=["screener"],
+    dependencies=protected,
+)
+app.include_router(
+    opportunity_api.router,
+    prefix="/api/opportunity",
+    tags=["opportunity"],
     dependencies=protected,
 )
 app.include_router(

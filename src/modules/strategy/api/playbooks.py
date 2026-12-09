@@ -865,3 +865,73 @@ def decision_link(decision_id: int, payload: LinkIn, db: Session = Depends(get_d
         return workflow.link_trade(db, decision_id, payload.trade_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+# ── 内置策略模板：可查看、可 fork 成草稿 ────────────────────────────────
+
+
+@router.get("/templates")
+def template_catalog() -> dict:
+    """列出内置模板的真实条件、参数与加分项，供前端展示与 fork。"""
+    from src.modules.strategy.factor_engine import CATALOG
+
+    items = [
+        {
+            "id": spec["id"],
+            "name": spec.get("name") or spec["id"],
+            "description": spec.get("description") or "",
+            "tags": spec.get("tags") or [],
+            "module": spec.get("module") or "",
+            "params": spec.get("params") or [],
+            "scoring": spec.get("scoring") or {},
+            "stop_loss": spec.get("stop_loss"),
+            "max_hold_days": spec.get("max_hold_days"),
+        }
+        for spec in CATALOG.get("strategies") or []
+    ]
+    return {"items": items, "total": len(items), "factor_version": CATALOG.get("version")}
+
+
+class TemplateForkRequest(BaseModel):
+    scope: Literal["global", "stock"] = "global"
+    symbol: str = ""
+    name: str | None = None
+    market: str = "CN"
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/templates/{template_id}/fork")
+def template_fork(
+    template_id: str,
+    payload: TemplateForkRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """把内置模板 fork 成可编辑草稿；内置定义本身永不修改。"""
+    from src.modules.strategy.factor_engine import CATALOG
+
+    specs = {spec["id"]: spec for spec in CATALOG.get("strategies") or []}
+    spec = specs.get(template_id)
+    if spec is None:
+        raise HTTPException(404, "模板不存在")
+    defaults = {param["id"]: param.get("default") for param in spec.get("params") or []}
+    params = {**defaults, **(payload.params or {})}
+    config: dict[str, Any] = {"template_id": template_id, "params": params}
+    if spec.get("scoring"):
+        config["scoring"] = dict(spec["scoring"])
+    body = {
+        "scope": payload.scope,
+        "symbol": payload.symbol,
+        "market": payload.market,
+        "name": payload.name or f"{spec.get('name') or template_id}（副本）",
+        "note": f"由内置模板「{spec.get('name') or template_id}」fork：{spec.get('description') or ''}"[:2000],
+        "enabled": True,
+        "buy": [],
+        "sell": [],
+        "avoid": [],
+        "config": config,
+    }
+    try:
+        draft = workflow.save_draft(db, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "template_id": template_id, "draft": draft}

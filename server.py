@@ -1738,6 +1738,16 @@ async def lifespan(app):
         auction.register_watch_jobs(dataset_scheduler._scheduler)
         from src.modules.screener.desk_rounds import register as register_desk
         register_desk(dataset_scheduler._scheduler)
+        # 机会中心:16:45 收盘选股(等日线落库与候选池刷新) / 15:05 到期结算
+        from src.modules.opportunity import jobs as opportunity_jobs
+        opportunity_jobs.register_opportunity_jobs(dataset_scheduler._scheduler)
+        # 指数收盘留存:异动偏离值要扣对应分类指数
+        from src.platform.marketdata import index_store
+        index_store.register_index_jobs(dataset_scheduler._scheduler)
+        index_store.refresh_in_background()
+        # 情绪温度:收盘后预计算落库,页面读库
+        from src.modules.screener import sentiment as sentiment_service
+        sentiment_service.register_sentiment_jobs(dataset_scheduler._scheduler)
         logger.info("集合竞价抓取任务已注册")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"集合竞价调度器启动失败: {e}")

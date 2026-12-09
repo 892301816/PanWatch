@@ -936,19 +936,54 @@ def get_ladder_down(date_str: str | None = None) -> dict:
 
 
 # ── 断板 / 异动提醒 ──────────────────────────────────────────────────
-_ABNORMAL_THRESHOLD = {"main": 20.0, "growth": 30.0}
+# 监管口径：主板 20%、创业板/科创板 30%、ST 12%、北交所 40%
+_ABNORMAL_THRESHOLD = {"main": 20.0, "growth": 30.0, "st": 12.0, "bj": 40.0}
+
+# 对应分类指数（偏离值必须扣这一条，不能用上证综指/深证成指/创业板指代替）
+_ABNORMAL_INDEX = {
+    "sh_main": "000002",   # 上证A股指数
+    "sz_main": "399107",   # 深证A股指数
+    "growth": "399102",    # 创业板综合指数
+    "star": "000688",      # 科创50
+}
+# 抓不到分类指数时退到可用的近似序列，并在结果里标记 index_fallback
+_ABNORMAL_INDEX_FALLBACK = {
+    "000002": ("000001",),
+    "399107": ("399001",),
+    "399102": ("399006",),
+    "000688": ("000001", "399001"),
+}
 
 
-def _threshold_of(symbol: str) -> float:
+def _bare_code(symbol: str) -> str:
     code = str(symbol)
     for prefix in ("sz", "sh", "bj"):
         if code.startswith(prefix):
             code = code[2:]
             break
-    code = code.split(".")[0]
+    return code.split(".")[0]
+
+
+def _threshold_of(symbol: str, name: str | None = None) -> float:
+    code = _bare_code(symbol)
+    if name and "ST" in str(name).upper():
+        return _ABNORMAL_THRESHOLD["st"]
+    if str(symbol).startswith("bj") or code.startswith(("8", "4", "920")):
+        return _ABNORMAL_THRESHOLD["bj"]
     if code.startswith(("300", "301", "688", "689")):
         return _ABNORMAL_THRESHOLD["growth"]
     return _ABNORMAL_THRESHOLD["main"]
+
+
+def _index_code_of(symbol: str) -> str:
+    code = _bare_code(symbol)
+    if code.startswith(("300", "301")):
+        return _ABNORMAL_INDEX["growth"]
+    if code.startswith(("688", "689")):
+        return _ABNORMAL_INDEX["star"]
+    if str(symbol).startswith("sh") or code.startswith(("6", "9")):
+        return _ABNORMAL_INDEX["sh_main"]
+    return _ABNORMAL_INDEX["sz_main"]
 
 
 def _index_series_path():
@@ -1017,39 +1052,60 @@ def abnormal_metrics(trade_date: str, symbols: list[str]) -> dict[str, dict]:
             ).bindparams(bindparam("symbols", expanding=True)),
             {"a": first, "b": last, "symbols": symbols},
         ).fetchall()
+        name_rows = db.execute(
+            text("SELECT symbol, name FROM stocks WHERE symbol IN :symbols").bindparams(
+                bindparam("symbols", expanding=True)
+            ),
+            {"symbols": symbols},
+        ).fetchall()
     finally:
         db.close()
+    names = {str(symbol): str(name or "") for symbol, name in name_rows}
     closes: dict[str, dict[str, float]] = {}
     for symbol, day, close in rows:
         if close is None:
             continue
         closes.setdefault(str(symbol), {})[str(day)] = float(close)
 
-    cache: dict[str, dict[str, float]] = {}
+    cache: dict[str, tuple[dict[str, float], str, bool]] = {}
+
+    def _index_for(code: str) -> tuple[dict[str, float], str, bool]:
+        """返回 (序列, 实际使用的指数代码, 是否用了近似代理)。"""
+        if code in cache:
+            return cache[code]
+        series = _load_index_map(code)
+        if series.get(last) and series.get(first):
+            cache[code] = (series, code, False)
+            return cache[code]
+        for fallback in _ABNORMAL_INDEX_FALLBACK.get(code, ()):
+            alt = _load_index_map(fallback)
+            if alt.get(last) and alt.get(first):
+                cache[code] = (alt, fallback, True)
+                return cache[code]
+        cache[code] = ({}, "", False)
+        return cache[code]
+
     result: dict[str, dict] = {}
     for symbol in symbols:
         prices = closes.get(symbol) or {}
         start, end = prices.get(last), prices.get(first)
         if not start or not end:
             continue
-        code = "399006" if str(symbol).startswith(("300", "301")) else (
-            "399001" if str(symbol).startswith(("0", "2")) else "000001"
-        )
-        index_map = cache.get(code)
-        if index_map is None:
-            index_map = _load_index_map(code)
-            cache[code] = index_map
+        index_map, index_code, fallback = _index_for(_index_code_of(symbol))
         index_start, index_end = index_map.get(last), index_map.get(first)
         stock_pct = (end / start - 1) * 100
         index_pct = ((index_end / index_start - 1) * 100) if index_start and index_end else 0.0
         deviation = stock_pct - index_pct
-        threshold = _threshold_of(symbol)
+        threshold = _threshold_of(symbol, names.get(symbol))
         room = threshold - deviation
         result[symbol] = {
             "abnormal_threshold": round(threshold, 1),
             "abnormal_deviation": round(deviation, 2),
             "abnormal_room": round(max(0.0, room), 2),
             "abnormal_hit": deviation >= threshold,
+            "index_code": index_code,
+            "index_fallback": fallback,
+            "index_available": bool(index_start and index_end),
         }
     return result
 
@@ -1405,7 +1461,15 @@ def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool
     trade_date = date_str or snapshot_mod.latest_trade_date().isoformat()
     concept_index.ensure_concept_index(trade_date)
     boards = concept_index.fetch_concept_boards()
-    if boards and not include_style:
+    show_all_kinds = bool(include_style)
+    if boards and not show_all_kinds:
+        try:
+            from src.modules.screener import board_prefs
+
+            show_all_kinds = board_prefs.get_prefs().get("mode") == "all"
+        except Exception:  # noqa: BLE001
+            show_all_kinds = False
+    if boards and not show_all_kinds:
         # 默认只留主题类:新高/破净/红利/昨日连板这些是选股条件,不是板块
         boards = [
             b for b in boards
@@ -1494,6 +1558,16 @@ def get_boards(date_str: str | None = None, limit: int = 30, include_style: bool
         items.sort(key=lambda x: (x.get("limit_up_count") or 0, x.get("score") or 0), reverse=True)
     else:
         items.sort(key=lambda x: (x.get("score") or 0, x.get("limit_up_count") or 0), reverse=True)
+    # 天梯板块显示配置：隐藏指定板块、置顶关注板块（不改分值，只改展示顺序）
+    try:
+        from src.modules.screener import board_prefs
+
+        prefs = board_prefs.get_prefs()
+        if not include_style and prefs.get("mode") == "all":
+            pass  # 已在上面按 mode 放行
+        items = board_prefs.apply_prefs(items, prefs)
+    except Exception:  # noqa: BLE001
+        pass
     return {
         "trade_date": trade_date,
         "sort": sort or "score",

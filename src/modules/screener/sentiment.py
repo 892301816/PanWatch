@@ -477,7 +477,143 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
     result["_intraday"] = intraday
     result["_ts"] = time.time()
     _cache[key] = result
-    return {k: v for k, v in result.items() if not k.startswith("_")}
+    payload = {k: v for k, v in result.items() if not k.startswith("_")}
+    if payload.get("available"):
+        _store_snapshot(payload)
+    return payload
+
+
+def _store_snapshot(payload: dict) -> None:
+    """把当日情绪快照落库；页面之后直接读库，不再每次现算。"""
+    try:
+        from src.platform.persistence.database import SessionLocal
+        from src.platform.persistence.models import BoardSentimentSnapshot
+
+        day = str(payload.get("trade_date") or "")
+        if not day:
+            return
+        with SessionLocal() as db:
+            row = (
+                db.query(BoardSentimentSnapshot)
+                .filter(BoardSentimentSnapshot.trade_date == day)
+                .one_or_none()
+            )
+            if row is None:
+                row = BoardSentimentSnapshot(trade_date=day)
+                db.add(row)
+            row.score = payload.get("score")
+            row.stage = str(payload.get("stage") or "")
+            row.verdict = str(payload.get("verdict") or "")
+            row.payload = {k: v for k, v in payload.items() if not k.startswith("_")}
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception("[情绪] 快照落库失败")
+
+
+def _store_points(points: list[dict]) -> None:
+    """历史点只补缺，不覆盖已有（避免用精简字段冲掉完整快照）。"""
+    try:
+        from src.platform.persistence.database import SessionLocal
+        from src.platform.persistence.models import BoardSentimentSnapshot
+
+        if not points:
+            return
+        with SessionLocal() as db:
+            days = {str(row[0]) for row in db.query(BoardSentimentSnapshot.trade_date).all()}
+            added = 0
+            for point in points:
+                day = str(point.get("trade_date") or "")
+                if not day or day in days:
+                    continue
+                db.add(
+                    BoardSentimentSnapshot(
+                        trade_date=day,
+                        score=point.get("score"),
+                        stage=str(point.get("stage") or ""),
+                        verdict="",
+                        payload=point,
+                    )
+                )
+                added += 1
+            if added:
+                db.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception("[情绪] 历史点落库失败")
+
+
+def stored_snapshot(day: str | None = None) -> dict | None:
+    """读最近一条落库快照（不传 day 取最新）。"""
+    try:
+        from src.platform.persistence.database import SessionLocal
+        from src.platform.persistence.models import BoardSentimentSnapshot
+
+        with SessionLocal() as db:
+            query = db.query(BoardSentimentSnapshot)
+            if day:
+                query = query.filter(BoardSentimentSnapshot.trade_date == str(day))
+            row = query.order_by(BoardSentimentSnapshot.trade_date.desc()).first()
+            if row is None:
+                return None
+            payload = dict(row.payload or {})
+            payload.setdefault("trade_date", row.trade_date)
+            payload.setdefault("score", row.score)
+            payload.setdefault("stage", row.stage)
+            payload.setdefault("verdict", row.verdict)
+            payload["available"] = True
+            return payload
+    except Exception:  # noqa: BLE001
+        logger.exception("[情绪] 快照读取失败")
+        return None
+
+
+def stored_points(days: int, end: str | None = None) -> list[dict]:
+    """按天读已落库的历史点，升序返回。"""
+    try:
+        from src.platform.persistence.database import SessionLocal
+        from src.platform.persistence.models import BoardSentimentSnapshot
+
+        with SessionLocal() as db:
+            query = db.query(BoardSentimentSnapshot)
+            if end:
+                query = query.filter(BoardSentimentSnapshot.trade_date <= str(end))
+            rows = query.order_by(BoardSentimentSnapshot.trade_date.desc()).limit(max(1, int(days))).all()
+        out = []
+        for row in reversed(rows):
+            payload = dict(row.payload or {})
+            payload.setdefault("trade_date", row.trade_date)
+            payload.setdefault("score", row.score)
+            payload.setdefault("stage", row.stage)
+            out.append(payload)
+        return out
+    except Exception:  # noqa: BLE001
+        logger.exception("[情绪] 历史快照读取失败")
+        return []
+
+
+SENTIMENT_JOB_ID = "board_sentiment_precompute"
+
+
+def register_sentiment_jobs(scheduler) -> None:
+    """收盘后把当日情绪与近 20 日历史算好落库，页面打开直接读库。"""
+    from apscheduler.triggers.cron import CronTrigger
+
+    def _job() -> None:
+        try:
+            compute_sentiment(None)
+            history(20, None)
+        except Exception:  # noqa: BLE001
+            logger.exception("[情绪] 定时预计算失败")
+
+    if scheduler.get_job(SENTIMENT_JOB_ID):
+        scheduler.remove_job(SENTIMENT_JOB_ID)
+    scheduler.add_job(
+        _job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=40, timezone="Asia/Shanghai"),
+        id=SENTIMENT_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    logger.info("[情绪] 收盘预计算任务已注册 15:40")
 
 
 def _relay_strong(premium, promotion, zhaban_rate) -> bool:
@@ -681,4 +817,5 @@ def history(days: int = 20, end_date: str | None = None) -> dict:
             ]
     result = {"trade_date": end, "days": days, "points": points}
     _cache[cache_key] = {**result, "_ts": time.time()}
+    _store_points(points)
     return result

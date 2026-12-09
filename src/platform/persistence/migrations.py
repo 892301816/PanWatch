@@ -2516,6 +2516,208 @@ def _m141_drop_screener_history(conn: Connection) -> None:
     conn.execute(text("DROP TABLE IF EXISTS screener_runs"))
 
 
+def _m142_opportunity_watch(conn: Connection) -> None:
+    """机会中心：观察单 / 事件流水 / 运行账，并给策略卡补自动选股配置。
+
+    只新增表与列、不回改既有结构：代码回滚后旧版仍可启动，新表成为死表。
+    """
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS opportunity_watches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  market VARCHAR(8) NOT NULL DEFAULT 'CN',
+  symbol VARCHAR(12) NOT NULL,
+  name VARCHAR(64) DEFAULT '',
+  strategy_id INTEGER NOT NULL DEFAULT 0,
+  revision_id INTEGER NOT NULL DEFAULT 0,
+  rules_hash VARCHAR(64) DEFAULT '',
+  strategy_name VARCHAR(128) DEFAULT '',
+  enter_date VARCHAR(10) NOT NULL,
+  enter_source VARCHAR(32) NOT NULL DEFAULT 'screener_pool',
+  enter_reason TEXT DEFAULT '',
+  candidate_score FLOAT,
+  rank_in_strategy INTEGER,
+  trigger_desc TEXT DEFAULT '',
+  trigger_price FLOAT,
+  invalid_price FLOAT,
+  expire_date VARCHAR(10),
+  data_as_of VARCHAR(32) DEFAULT '',
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  triggered_at DATETIME,
+  trigger_actual FLOAT,
+  trigger_evidence JSON,
+  closed_reason TEXT DEFAULT '',
+  push_state VARCHAR(8) NOT NULL DEFAULT 'none',
+  push_key VARCHAR(64) DEFAULT '',
+  push_at DATETIME,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_opportunity_watch_identity
+    UNIQUE (market, symbol, strategy_id, revision_id, enter_date)
+)
+"""
+        )
+    )
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS opportunity_watch_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  watch_id INTEGER NOT NULL,
+  at DATETIME NOT NULL,
+  kind VARCHAR(16) NOT NULL,
+  price FLOAT,
+  payload JSON,
+  data_lag_seconds INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS opportunity_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind VARCHAR(16) NOT NULL,
+  trade_date VARCHAR(10) NOT NULL,
+  started_at DATETIME,
+  finished_at DATETIME,
+  universe_size INTEGER DEFAULT 0,
+  checked INTEGER DEFAULT 0,
+  missing_data INTEGER DEFAULT 0,
+  hit_count INTEGER DEFAULT 0,
+  watch_created INTEGER DEFAULT 0,
+  triggered INTEGER DEFAULT 0,
+  pushed INTEGER DEFAULT 0,
+  status VARCHAR(12) NOT NULL DEFAULT 'running',
+  error TEXT DEFAULT '',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_opportunity_watch_status",
+        "CREATE INDEX IF NOT EXISTS ix_opportunity_watch_status ON opportunity_watches(status, expire_date)",
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_opportunity_watch_day",
+        "CREATE INDEX IF NOT EXISTS ix_opportunity_watch_day ON opportunity_watches(enter_date, status)",
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_opportunity_watch_event",
+        "CREATE INDEX IF NOT EXISTS ix_opportunity_watch_event ON opportunity_watch_events(watch_id, at)",
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_opportunity_run_day",
+        "CREATE INDEX IF NOT EXISTS ix_opportunity_run_day ON opportunity_runs(trade_date, kind)",
+    )
+    for column, sql in (
+        ("scan_source", "VARCHAR(24) NOT NULL DEFAULT 'screener_pool'"),
+        ("scan_limit", "INTEGER NOT NULL DEFAULT 120"),
+        ("watch_quota", "INTEGER NOT NULL DEFAULT 2"),
+        ("push_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("trigger_mode", "VARCHAR(16) NOT NULL DEFAULT 'close'"),
+        ("expire_days", "INTEGER NOT NULL DEFAULT 2"),
+        ("emotion_gate", "VARCHAR(16) NOT NULL DEFAULT 'record'"),
+    ):
+        _add_column_if_missing(
+            conn,
+            "strategy_playbooks",
+            column,
+            f"ALTER TABLE strategy_playbooks ADD COLUMN {column} {sql}",
+        )
+
+
+def _m143_opportunity_insight(conn: Connection) -> None:
+    """机会中心 P2/P3：落选记录表；观察单与运行账补情绪阶段与名额。"""
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS opportunity_rejections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER,
+  trade_date VARCHAR(10) NOT NULL,
+  market VARCHAR(8) NOT NULL DEFAULT 'CN',
+  symbol VARCHAR(12) NOT NULL,
+  name VARCHAR(64) DEFAULT '',
+  source VARCHAR(32) DEFAULT '',
+  strategy_name VARCHAR(128) DEFAULT '',
+  kind VARCHAR(16) NOT NULL,
+  reason TEXT DEFAULT '',
+  missing JSON,
+  candidate_score FLOAT,
+  rank_in_strategy INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_opportunity_rejection_day",
+        "CREATE INDEX IF NOT EXISTS ix_opportunity_rejection_day ON opportunity_rejections(trade_date, kind)",
+    )
+    _add_column_if_missing(
+        conn,
+        "opportunity_watches",
+        "emotion_stage",
+        "ALTER TABLE opportunity_watches ADD COLUMN emotion_stage VARCHAR(16) DEFAULT ''",
+    )
+    _add_column_if_missing(
+        conn,
+        "opportunity_runs",
+        "quota",
+        "ALTER TABLE opportunity_runs ADD COLUMN quota INTEGER DEFAULT 0",
+    )
+    _add_column_if_missing(
+        conn,
+        "opportunity_runs",
+        "emotion_stage",
+        "ALTER TABLE opportunity_runs ADD COLUMN emotion_stage VARCHAR(16) DEFAULT ''",
+    )
+
+
+def _m144_board_sentiment_store(conn: Connection) -> None:
+    """打板情绪温度快照表：页面读库，不再每次现算。"""
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS board_sentiment_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trade_date VARCHAR(10) NOT NULL UNIQUE,
+  score FLOAT,
+  stage VARCHAR(16) DEFAULT '',
+  verdict TEXT DEFAULT '',
+  payload JSON,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_board_sentiment_date",
+        "CREATE INDEX IF NOT EXISTS ix_board_sentiment_date ON board_sentiment_snapshots(trade_date)",
+    )
+
+
+def _m145_watch_candidate_evidence(conn: Connection) -> None:
+    """观察单带上候选池打分因子：回答「为什么是它」。"""
+    _add_column_if_missing(
+        conn,
+        "opportunity_watches",
+        "candidate_evidence",
+        "ALTER TABLE opportunity_watches ADD COLUMN candidate_evidence JSON",
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2558,6 +2760,10 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(139, "market_sentiment", _m139_market_sentiment),
     Migration(140, "limit_up_pool", _m140_limit_up_pool),
     Migration(141, "drop_screener_history", _m141_drop_screener_history),
+    Migration(142, "opportunity_watch", _m142_opportunity_watch),
+    Migration(143, "opportunity_insight", _m143_opportunity_insight),
+    Migration(144, "board_sentiment_store", _m144_board_sentiment_store),
+    Migration(145, "watch_candidate_evidence", _m145_watch_candidate_evidence),
 )
 
 

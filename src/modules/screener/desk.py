@@ -15,6 +15,156 @@ from src.platform.scheduling.trading_calendar import next_trading_day
 
 VERSION = "relay-v2.1"
 GROUPS = ("yijiner", "erjinsan", "weak_to_strong")
+
+_CHANGES_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _day_changes(day: str) -> dict[str, float]:
+    """当日涨跌幅（相对上一交易日收盘），用于「同题材较强」对照。"""
+    import time as _time
+
+    cached = _CHANGES_CACHE.get(day)
+    if cached and _time.time() - cached[0] < 600:
+        return cached[1]
+    sql = text(
+        """
+SELECT a.symbol, (a.close / b.close - 1) * 100
+FROM daily_bars a
+JOIN daily_bars b ON a.symbol = b.symbol
+WHERE a.trade_date = :day AND b.trade_date = (
+  SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day
+) AND b.close > 0 AND a.close > 0
+"""
+    )
+    try:
+        with SessionLocal() as db:
+            data = {str(symbol): float(pct) for symbol, pct in db.execute(sql, {"day": day}).fetchall()}
+    except Exception:  # noqa: BLE001
+        data = {}
+    _CHANGES_CACHE[day] = (_time.time(), data)
+    return data
+
+
+def _names_of(symbols: list[str]) -> dict[str, str]:
+    """股票名优先查本地清单缓存，再退回 stocks 表。"""
+    if not symbols:
+        return {}
+    wanted = set(symbols)
+    names: dict[str, str] = {}
+    try:
+        from src.platform.marketdata.stock_list import get_stock_list
+
+        for row in get_stock_list() or []:
+            symbol = str(row.get("symbol") or "")
+            if symbol in wanted and row.get("name"):
+                names[symbol] = str(row["name"])
+    except Exception:  # noqa: BLE001
+        pass
+    missing = [symbol for symbol in symbols if symbol not in names]
+    if not missing:
+        return names
+    from sqlalchemy import bindparam
+
+    sql = text("SELECT symbol, name FROM stocks WHERE symbol IN :symbols").bindparams(
+        bindparam("symbols", expanding=True)
+    )
+    try:
+        with SessionLocal() as db:
+            for symbol, name in db.execute(sql, {"symbols": missing}):
+                if name:
+                    names[str(symbol)] = str(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return names
+
+
+def _peer_quotes(day: str, observe: str | None, symbols: list[str]) -> dict[str, dict]:
+    """同题材对照需要的两日行情：入池日与观察日的涨跌与成交额。"""
+    if not symbols:
+        return {}
+    from sqlalchemy import bindparam
+
+    days = [str(day)]
+    if observe:
+        days.append(str(observe))
+    sql = text(
+        "SELECT symbol, trade_date, close, amount FROM daily_bars "
+        "WHERE trade_date IN :days AND symbol IN :symbols"
+    ).bindparams(bindparam("days", expanding=True), bindparam("symbols", expanding=True))
+    out: dict[str, dict] = {}
+    try:
+        with SessionLocal() as db:
+            for symbol, trade_date, close, amount in db.execute(
+                sql, {"days": days, "symbols": symbols}
+            ):
+                out.setdefault(str(symbol), {})[str(trade_date)] = {
+                    "close": float(close) if close else None,
+                    "amount": float(amount) if amount else None,
+                }
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+def strong_peers(
+    day: str,
+    theme_code: str,
+    exclude: list[str] | None = None,
+    *,
+    limit: int = 8,
+    observe: str | None = None,
+) -> list[dict]:
+    """同题材里「比较强、但不是今天涨停」的票，用来给同身位对照做参照。"""
+    if not day or not theme_code:
+        return []
+    from src.modules.screener import concepts
+
+    mapping = concepts.get_concept_map(day)
+    members = [
+        symbol
+        for symbol, themes in (mapping or {}).items()
+        if any(str((item or {}).get("code") or "") == str(theme_code) for item in (themes or []))
+    ]
+    if not members:
+        return []
+    excluded = set(exclude or [])
+    # 今天涨停的票属于「涨停板同身位」，不再混进「非涨停较强」对照
+    try:
+        from src.modules.screener.engine import get_zt_pool
+
+        excluded |= {str(item.get("symbol")) for item in get_zt_pool(day)}
+    except Exception:  # noqa: BLE001
+        pass
+    changes = _day_changes(day)
+    picked = [
+        (symbol, changes[symbol])
+        for symbol in members
+        if symbol not in excluded and changes.get(symbol) is not None and changes[symbol] > 0
+    ]
+    picked.sort(key=lambda pair: -pair[1])
+    picked = picked[: max(1, int(limit))]
+    symbols = [symbol for symbol, _ in picked]
+    names = _names_of(symbols)
+    quotes = _peer_quotes(day, observe, symbols)
+    out = []
+    for symbol, pct in picked:
+        rows = quotes.get(symbol) or {}
+        entry = rows.get(str(day)) or {}
+        observed = (rows.get(str(observe)) or {}) if observe else {}
+        obs_pct = None
+        if observe and entry.get("close") and observed.get("close"):
+            obs_pct = round((observed["close"] / entry["close"] - 1) * 100, 2)
+        out.append(
+            {
+                "symbol": symbol,
+                "name": names.get(symbol) or symbol,
+                "change_pct": round(pct, 2),
+                "amount": entry.get("amount"),
+                "observe_pct": obs_pct,
+                "observe_amount": observed.get("amount") if observed else None,
+            }
+        )
+    return out
 freeze_lock = Lock()
 
 

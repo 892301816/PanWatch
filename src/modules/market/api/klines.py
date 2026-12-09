@@ -111,15 +111,31 @@ def _local_daily_klines(symbol: str, days: int) -> list[dict]:
         return []
 
 
-def _load_klines(symbol: str, market_code: MarketCode, days: int, interval: str) -> tuple[list[dict], str]:
-    """先走网络(含多源转移),为空再读本地库。返回 (序列化K线, 来源)。"""
+def _load_klines(
+    symbol: str,
+    market_code: MarketCode,
+    days: int,
+    interval: str,
+    *,
+    prefer_local: bool = False,
+) -> tuple[list[dict], str]:
+    """先走网络(含多源转移),为空再读本地库。返回 (序列化K线, 来源)。
+
+    ``prefer_local=True`` 时先读本地日线（工作台口径：本地留存约 3 年），
+    本地没有才回退网络，避免弹窗里只看到小半年的行情。
+    """
+    daily = (interval or "1d").lower() in ("1d", "day", "d")
+    if prefer_local and daily:
+        local = _local_daily_klines(symbol, days)
+        if local:
+            return local, "local"
     try:
         klines = KlineCollector(market_code).get_klines(symbol, days=days)
     except Exception:  # noqa: BLE001
         klines = []
     if klines:
         return _serialize_klines(_aggregate_klines(klines, interval)), "live"
-    if (interval or "1d").lower() in ("1d", "day", "d"):
+    if daily:
         local = _local_daily_klines(symbol, days)
         if local:
             return local, "local"
@@ -127,10 +143,21 @@ def _load_klines(symbol: str, market_code: MarketCode, days: int, interval: str)
 
 
 @router.get("/{symbol}")
-def get_klines(symbol: str, market: str = "CN", days: int = 60, interval: str = "1d"):
-    """获取单只股票K线数据(网络失败自动回退本地 daily_bars)"""
+def get_klines(
+    symbol: str,
+    market: str = "CN",
+    days: int = 60,
+    interval: str = "1d",
+    source: str | None = None,
+):
+    """获取单只股票K线数据(网络失败自动回退本地 daily_bars)
+
+    ``source=local`` 时优先本地日线，适合需要长历史（工作台同款 3 年）的场景。
+    """
     market_code = _parse_market(market)
-    rows, source = _load_klines(symbol, market_code, days, interval)
+    rows, resolved = _load_klines(
+        symbol, market_code, days, interval, prefer_local=(source or "").lower() == "local"
+    )
     return {
         "symbol": symbol,
         "market": market_code.value,

@@ -38,7 +38,7 @@ def normalize_config(config):
             if clean_inputs:
                 out['inputs'] = clean_inputs
         return out
-    if set(config)-{'template_id','template_ref','mode','legacy_script','params','execution','scoring','directions','factor_version'}:raise ValueError('策略配置包含不支持的字段')
+    if set(config)-{'template_id','template_ref','mode','legacy_script','params','execution','scoring','directions','factor_version','anchors'}:raise ValueError('策略配置包含不支持的字段')
     if config.get('factor_version') not in (None,CATALOG['version']):raise ValueError('公式版本不受支持，请保留旧报告并重新核对策略')
     if config.get('factor_version'):out['factor_version']=config['factor_version']
     template=config.get('template_id') or config.get('template_ref')
@@ -75,6 +75,58 @@ def normalize_config(config):
             if key=='max_hold_days' and int(value)!=value:raise ValueError('持有期限必须是整数')
             clean[key]=value
     if clean:out['execution']=clean
+    anchors = config.get('anchors')
+    if anchors is not None:
+        out['anchors'] = normalize_anchors(anchors)
+    return out
+
+
+_ANCHOR_MODES = {
+    'trigger': {'prev_high', 'entry_high', 'pct', 'price'},
+    'invalid': {'low5', 'pct', 'price'},
+}
+
+
+def normalize_anchors(raw):
+    """策略自带的价格锚点：决定机会发现里的「等什么 / 何时失效」。
+
+    形态：``{"trigger": {"mode": "prev_high"|"entry_high"|"pct"|"price", "value": 1.5},
+    "invalid": {"mode": "low5"|"pct"|"price", "value": 5}, "expire_days": 2}``
+    """
+    if not isinstance(raw, dict):
+        raise ValueError('锚点配置格式错误')
+    if set(raw) - {'trigger', 'invalid', 'expire_days'}:
+        raise ValueError('锚点配置包含不支持的字段')
+    out = {}
+    for side, allowed in _ANCHOR_MODES.items():
+        spec = raw.get(side)
+        if spec is None:
+            continue
+        if not isinstance(spec, dict) or set(spec) - {'mode', 'value'}:
+            raise ValueError(f'{side} 锚点格式错误')
+        mode = str(spec.get('mode') or '')
+        if mode not in allowed:
+            raise ValueError(f'{side} 锚点方式不支持：{mode}')
+        value = spec.get('value')
+        if mode in ('pct', 'price'):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f'{side} 锚点数值无效')
+            value = float(value)
+            if mode == 'pct' and not (-99 < value < 1000):
+                raise ValueError('锚点百分比超出范围')
+            if mode == 'price' and value <= 0:
+                raise ValueError('锚点价格必须为正')
+        else:
+            value = None
+        item = {'mode': mode}
+        if value is not None:
+            item['value'] = value
+        out[side] = item
+    days = raw.get('expire_days')
+    if days is not None:
+        if isinstance(days, bool) or not isinstance(days, (int, float)) or int(days) != days:
+            raise ValueError('锚点有效期必须为整数天')
+        out['expire_days'] = max(1, min(10, int(days)))
     return out
 
 _GATE_PREFIX = ('use_', 'enable_', 'require_', 'is_')

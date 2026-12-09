@@ -122,18 +122,43 @@ def get_sentiment_history(
     days: int = Query(default=20, ge=5, le=60),
     date: str | None = Query(default=None, description="截止日期，盘中传当日"),
 ):
-    """最近 N 个交易日的情绪序列，用于判断退潮趋势。"""
+    """最近 N 个交易日的情绪序列，用于判断退潮趋势。优先读已落库快照。"""
     from src.modules.screener import sentiment
 
+    points = sentiment.stored_points(days, date)
+    if len(points) >= 5:
+        return {
+            "trade_date": date or (points[-1].get("trade_date") if points else ""),
+            "days": days,
+            "points": points,
+            "source": "store",
+        }
     return sentiment.history(days, date)
 
 
 @router.get("/sentiment")
 def get_sentiment(date: str | None = Query(default=None, description="YYYY-MM-DD")):
-    """打板情绪温度：涨停/炸板/溢价/晋级率 + 龙一状态与接力强度。"""
+    """打板情绪温度：涨停/炸板/溢价/晋级率 + 龙一状态与接力强度。优先读库。"""
     from src.modules.screener import sentiment
 
+    stored = sentiment.stored_snapshot(date)
+    if stored:
+        return {**stored, "source": "store"}
     return sentiment.compute_sentiment(date)
+
+
+@router.post("/sentiment/precompute")
+def precompute_sentiment(days: int = Query(default=20, ge=1, le=60)):
+    """手动补算并落库（定时任务在收盘后也会跑一次）。"""
+    from src.modules.screener import sentiment
+
+    payload = sentiment.compute_sentiment(None)
+    history = sentiment.history(min(max(days, 5), 60), None)
+    return {
+        "stored": bool(payload.get("available")),
+        "trade_date": payload.get("trade_date"),
+        "history_points": len(history.get("points") or []),
+    }
 
 
 @router.get("/ladder/down")
@@ -200,6 +225,80 @@ def get_home_summary(db: Session = Depends(get_db)):
             "count": len(rows), "items": previews[:3],
         }
     return {"candidates": candidates, "ladder": ladder}
+
+
+@router.get("/board-prefs")
+def get_board_prefs():
+    """天梯板块显示配置：模式（theme/all）、隐藏名、置顶名。"""
+    from src.modules.screener import board_prefs
+
+    return board_prefs.get_prefs()
+
+
+@router.put("/board-prefs")
+def update_board_prefs(payload: dict):
+    from src.modules.screener import board_prefs
+
+    try:
+        return board_prefs.save_prefs(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/desk/strong-peers")
+def get_desk_strong_peers(
+    date: str = Query(description="YYYY-MM-DD"),
+    theme: str = Query(description="题材板块代码"),
+    exclude: str = Query(default="", description="逗号分隔的排除股票代码（同身位成员）"),
+    observe: str | None = Query(default=None, description="观察日 YYYY-MM-DD"),
+    limit: int = Query(default=8, ge=1, le=20),
+):
+    """同题材较强（非涨停）对照：给候选池的同身位对比做参照。"""
+    from src.modules.screener import desk
+
+    excluded = [item.strip() for item in str(exclude or "").split(",") if item.strip()]
+    return {
+        "trade_date": date,
+        "theme_code": theme,
+        "items": desk.strong_peers(date, theme, excluded, limit=limit, observe=observe),
+    }
+
+
+@router.get("/stock-search")
+def search_stocks(
+    q: str = Query(min_length=1, max_length=20, description="代码前缀或名称片段"),
+    limit: int = Query(default=12, ge=1, le=30),
+):
+    """按代码前缀或名称片段搜个股（名称支持部分匹配）。"""
+    from src.platform.marketdata.stock_list import get_stock_list
+
+    keyword = str(q or "").strip()
+    if not keyword:
+        return {"items": []}
+    lowered = keyword.lower()
+    exact: list[dict] = []
+    starts: list[dict] = []
+    contains: list[dict] = []
+    try:
+        rows = get_stock_list() or []
+    except Exception:  # noqa: BLE001
+        rows = []
+    for row in rows:
+        symbol = str(row.get("symbol") or "")
+        name = str(row.get("name") or "")
+        if not symbol:
+            continue
+        item = {"symbol": symbol, "name": name or symbol}
+        if symbol == keyword:
+            exact.append(item)
+        elif symbol.startswith(keyword):
+            starts.append(item)
+        elif lowered in name.lower():
+            contains.append(item)
+        if len(exact) + len(starts) + len(contains) >= 200:
+            break
+    items = (exact + starts + contains)[: max(1, int(limit))]
+    return {"items": items, "total": len(items)}
 
 
 @router.get("/boards")
