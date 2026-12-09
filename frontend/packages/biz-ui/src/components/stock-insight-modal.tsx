@@ -1393,6 +1393,15 @@ export default function StockInsightModal(props: {
     return { low, high }
   }, [miniKlines])
 
+  const miniHovered = miniHoverIdx != null ? miniKlines[miniHoverIdx] : null
+  const miniHoverPct = (() => {
+    if (!miniHovered || miniHoverIdx == null || miniHoverIdx <= 0) return null
+    const prev = Number(miniKlines[miniHoverIdx - 1]?.close || 0)
+    const close = Number(miniHovered.close || 0)
+    if (!prev || !close) return null
+    return ((close / prev - 1) * 100).toFixed(2)
+  })()
+
   return (
     <>
       <Dialog open={props.open} onOpenChange={props.onOpenChange}>
@@ -1683,43 +1692,90 @@ export default function StockInsightModal(props: {
                         {miniKlineLoading ? (
                           <div className="h-32 rounded bg-accent/30 animate-pulse" />
                         ) : miniKlines.length > 0 && miniKlineExtrema ? (
-                          <svg
-                            viewBox="0 0 320 120"
-                            className="w-full h-32 cursor-pointer"
-                            onClick={() => setTab('kline')}
-                            onMouseLeave={() => setMiniHoverIdx(null)}
-                            onMouseMove={(e) => {
-                              const rect = e.currentTarget.getBoundingClientRect()
-                              const x = e.clientX - rect.left
-                              const ratio = rect.width > 0 ? x / rect.width : 0
-                              const idx = Math.floor(ratio * miniKlines.length)
-                              setMiniHoverIdx(Math.max(0, Math.min(miniKlines.length - 1, idx)))
-                            }}
-                          >
-                            <title>点击进入交互式K线</title>
-                            {miniKlines.map((k, idx) => {
-                              const xStep = 320 / miniKlines.length
-                              const x = xStep * idx + xStep / 2
-                              const bodyW = Math.max(2, xStep * 0.5)
-                              const toY = (v: number) => 114 - ((v - miniKlineExtrema.low) / (miniKlineExtrema.high - miniKlineExtrema.low)) * 100
-                              const yOpen = toY(Number(k.open))
-                              const yClose = toY(Number(k.close))
-                              const yHigh = toY(Number(k.high))
-                              const yLow = toY(Number(k.low))
-                              const up = Number(k.close) >= Number(k.open)
-                              const color = up ? '#ef4444' : '#10b981'
-                              const bodyTop = Math.min(yOpen, yClose)
-                              const bodyH = Math.max(1.4, Math.abs(yOpen - yClose))
-                              const active = miniHoverIdx === idx
-                              return (
-                                <g key={`${k.date}-${idx}`}>
-                                  {active && <rect x={x - xStep / 2} y={6} width={xStep} height={108} fill="rgba(59,130,246,0.10)" />}
-                                  <line x1={x} y1={yHigh} x2={x} y2={yLow} stroke={color} strokeWidth="1" />
-                                  <rect x={x - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH} fill={color} rx="0.6" />
-                                </g>
-                              )
-                            })}
-                          </svg>
+                          <div className="relative">
+                            <svg
+                              viewBox="0 0 320 120"
+                              className="w-full h-32 cursor-crosshair"
+                              onClick={() => setTab('kline')}
+                              onMouseLeave={() => setMiniHoverIdx(null)}
+                              onMouseMove={(e) => {
+                                const rect = e.currentTarget.getBoundingClientRect()
+                                const x = e.clientX - rect.left
+                                const ratio = rect.width > 0 ? x / rect.width : 0
+                                const idx = Math.floor(ratio * miniKlines.length)
+                                setMiniHoverIdx(Math.max(0, Math.min(miniKlines.length - 1, idx)))
+                              }}
+                            >
+                              <title>悬停看涨跌，点击进入交互式K线</title>
+                              {miniKlines.map((k, idx) => {
+                                const xStep = 320 / miniKlines.length
+                                const x = xStep * idx + xStep / 2
+                                const bodyW = Math.max(2, xStep * 0.5)
+                                const toY = (v: number) => 114 - ((v - miniKlineExtrema.low) / (miniKlineExtrema.high - miniKlineExtrema.low)) * 100
+                                const yOpen = toY(Number(k.open))
+                                const yClose = toY(Number(k.close))
+                                const yHigh = toY(Number(k.high))
+                                const yLow = toY(Number(k.low))
+                                const up = Number(k.close) >= Number(k.open)
+                                const color = up ? '#ef4444' : '#10b981'
+                                const bodyTop = Math.min(yOpen, yClose)
+                                const bodyH = Math.max(1.4, Math.abs(yOpen - yClose))
+                                const active = miniHoverIdx === idx
+                                return (
+                                  <g key={`${k.date}-${idx}`}>
+                                    {active && <rect x={x - xStep / 2} y={6} width={xStep} height={108} fill="rgba(59,130,246,0.10)" />}
+                                    <line x1={x} y1={yHigh} x2={x} y2={yLow} stroke={color} strokeWidth="1" />
+                                    <rect x={x - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH} fill={color} rx="0.6" />
+                                  </g>
+                                )
+                              })}
+                              {miniHoverIdx != null && (
+                                <line
+                                  x1={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
+                                  y1={4}
+                                  x2={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
+                                  y2={116}
+                                  stroke="rgba(148,163,184,0.65)"
+                                  strokeWidth="0.8"
+                                  strokeDasharray="2 2"
+                                />
+                              )}
+                            </svg>
+                            {miniHovered && (
+                              <div
+                                className="pointer-events-none absolute top-0 z-10 min-w-[132px] rounded-md border border-border bg-card/95 px-2 py-1 text-[10.5px] leading-4 shadow-lg backdrop-blur"
+                                style={{
+                                  left: `${Math.min(72, Math.max(0, ((miniHoverIdx! + 0.5) / miniKlines.length) * 100))}%`,
+                                }}
+                              >
+                                <div className="mb-0.5 font-mono text-muted-foreground">{miniHovered.date}</div>
+                                <div className="flex justify-between gap-2">
+                                  <span className="text-muted-foreground">收</span>
+                                  <span className="font-mono">
+                                    {Number(miniHovered.close).toFixed(2)}
+                                    {miniHoverPct !== null && (
+                                      <span className={Number(miniHoverPct) >= 0 ? 'ml-1 text-red-500' : 'ml-1 text-emerald-500'}>
+                                        {Number(miniHoverPct) > 0 ? '+' : ''}
+                                        {miniHoverPct}%
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between gap-2">
+                                  <span className="text-muted-foreground">开/高</span>
+                                  <span className="font-mono">
+                                    {Number(miniHovered.open).toFixed(2)} / {Number(miniHovered.high).toFixed(2)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between gap-2">
+                                  <span className="text-muted-foreground">低/量</span>
+                                  <span className="font-mono">
+                                    {Number(miniHovered.low).toFixed(2)} / {formatCompactNumber(Number(miniHovered.volume) || 0)}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <div className="h-32 text-[11px] text-muted-foreground flex items-center justify-center">暂无迷你K线</div>
                         )}
@@ -1961,10 +2017,19 @@ export default function StockInsightModal(props: {
 
             {tab === 'kline' && (
               <div className="card p-4">
+                <div className="mb-2 flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-semibold">K线与指标</span>
+                  <span className="text-[11.5px] text-muted-foreground">
+                    与策略工作台同一套图：蜡烛、均线、成交量、MACD、RSI
+                  </span>
+                </div>
                 <InteractiveKline
                   symbol={symbol}
                   market={market}
                   initialInterval={klineInterval}
+                  initialDays={750}
+                  preferLocal
+                  height={460}
                 />
               </div>
             )}

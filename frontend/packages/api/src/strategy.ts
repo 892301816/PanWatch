@@ -24,6 +24,19 @@ export interface StrategyConfig {
   scoring?: Record<string, number>
   directions?: Record<string, 'high' | 'low'>
   factor_version?: string
+  /** 机会发现里的「等什么」：策略自带的价格锚点 */
+  anchors?: StrategyAnchors
+}
+
+export interface StrategyAnchorSide {
+  mode: 'entry_high' | 'prev_high' | 'pct' | 'price' | 'low5'
+  value?: number
+}
+
+export interface StrategyAnchors {
+  trigger?: StrategyAnchorSide
+  invalid?: StrategyAnchorSide
+  expire_days?: number
 }
 
 export interface StrategyField {
@@ -527,6 +540,7 @@ export const strategyApi = {
     enabled?: boolean
     market?: string
     timing?: StrategyTiming
+    config?: StrategyConfig
   }) => fetchAPI<StrategyPlaybook>('/strategy/playbooks', { method: 'POST', body: JSON.stringify(payload) }),
 
   remove: (id: number) =>

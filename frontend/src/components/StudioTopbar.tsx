@@ -21,6 +21,8 @@ type Props = {
   name: string
   starred: boolean
   onStar: () => void
+  /** 打开个股详情（个股页面）：工作台里点一下就能看个股 */
+  onOpenStock?: () => void
   chartType: StudioChartType
   onChartType: (type: StudioChartType) => void
   interval: string
@@ -68,6 +70,7 @@ export default function StudioTopbar({
   name,
   starred,
   onStar,
+  onOpenStock,
   chartType,
   onChartType,
   interval,
@@ -136,6 +139,17 @@ export default function StudioTopbar({
         >
           <Star size={14} fill={starred ? 'currentColor' : 'none'} />
         </button>
+        {onOpenStock && (
+          <button
+            type="button"
+            className="ml-1 rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            aria-label="打开个股详情"
+            title="打开个股详情"
+            onClick={onOpenStock}
+          >
+            个股详情
+          </button>
+        )}
       </div>
 
       <span className="st-topbar-sep" aria-hidden="true" />

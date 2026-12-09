@@ -29,6 +29,8 @@ type HoverTipRow = {
   high: number
   low: number
   close: number
+  changePct: number | null
+  amplitude: number | null
   ma5: number | null
   ma10: number | null
   ma20: number | null
@@ -89,8 +91,25 @@ function ema(values: number[], period: number): Array<number | null> {
   return out
 }
 
-function computeMacd(closes: number[]) {
-  const e12 = ema(closes, 12)
+/** 布林带：中轨=MA20，上下轨=中轨±2σ。 */
+function computeBoll(closes: number[], period = 20, mult = 2) {
+  const mid = sma(closes, period)
+  const up: Array<number | null> = new Array(closes.length).fill(null)
+  const dn: Array<number | null> = new Array(closes.length).fill(null)
+  for (let i = 0; i < closes.length; i++) {
+    const m = mid[i]
+    if (m == null) continue
+    const win = closes.slice(i - period + 1, i + 1)
+    const mean = win.reduce((a, b) => a + b, 0) / win.length
+    const variance = win.reduce((a, b) => a + (b - mean) ** 2, 0) / win.length
+    const sd = Math.sqrt(variance)
+    up[i] = m + mult * sd
+    dn[i] = m - mult * sd
+  }
+  return { mid, up, dn }
+}
+
+function computeMacd(closes: number[]) {  const e12 = ema(closes, 12)
   const e26 = ema(closes, 26)
   const macd: Array<number | null> = closes.map((_, i) => {
     const a = e12[i]
@@ -153,22 +172,34 @@ export default function InteractiveKline(props: {
   symbol: string
   market: string
   initialInterval?: '1d' | '1w' | '1m'
-  initialDays?: '60' | '120' | '250'
+  /** 取多少根日线；传 750 约等于工作台的本地 3 年 */
+  initialDays?: number | '60' | '120' | '250'
+  /** 优先读本地日线（工作台口径），避免只看到小半年行情 */
+  preferLocal?: boolean
+  /** 主图高度，默认 380；个股详情里用更高一点 */
+  height?: number
 }) {
   const [interval, setIntervalValue] = useState<'1d' | '1w' | '1m'>(props.initialInterval || '1d')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>('')
   const [data, setData] = useState<KlineItem[]>([])
-  const [showRsi, setShowRsi] = useState(true)
+  // 可选指标：均线 / 布林 / 成交量 / MACD / RSI
+  const [ind, setInd] = useState<Record<'ma' | 'boll' | 'vol' | 'macd' | 'rsi', boolean>>({
+    ma: true,
+    boll: false,
+    vol: true,
+    macd: true,
+    rsi: true,
+  })
   const [hoverTip, setHoverTip] = useState<HoverTip>({ visible: false, x: 0, y: 0, row: null })
 
   const fixedDays = useMemo(() => {
+    if (interval === '1m') return 360
+    if (interval === '1w') return 180
     const customDays = Number(props.initialDays)
     if (Number.isFinite(customDays) && customDays > 0) {
       return Math.floor(customDays)
     }
-    if (interval === '1m') return 360
-    if (interval === '1w') return 180
     return 120
   }, [props.initialDays, interval])
 
@@ -181,8 +212,15 @@ export default function InteractiveKline(props: {
     setError('')
     setHoverTip(prev => (prev.visible ? { visible: false, x: 0, y: 0, row: null } : prev))
     try {
-      const query = (days: number) =>
-        `/klines/${encodeURIComponent(props.symbol)}?market=${encodeURIComponent(props.market)}&days=${encodeURIComponent(String(days))}&interval=${encodeURIComponent(interval)}`
+      const query = (days: number) => {
+        const params = new URLSearchParams({
+          market: props.market,
+          days: String(days),
+          interval,
+        })
+        if (props.preferLocal) params.set('source', 'local')
+        return `/klines/${encodeURIComponent(props.symbol)}?${params.toString()}`
+      }
       const attempts = Array.from(new Set([fixedDays, Math.max(90, Math.floor(fixedDays * 0.75))]))
       let best: KlineItem[] = []
       let lastError: unknown = null
@@ -238,7 +276,8 @@ export default function InteractiveKline(props: {
     const volMa10 = sma(volRaw, 10)
     const macd = computeMacd(closes)
     const rsi6 = computeRsi(closes, 6)
-    return { klines, candles, volumes, ma5, ma10, ma20, volMa5, volMa10, macd, rsi6 }
+    const boll = computeBoll(closes, 20, 2)
+    return { klines, candles, volumes, ma5, ma10, ma20, volMa5, volMa10, macd, rsi6, boll }
   }, [data])
 
   const latestMetrics = useMemo(() => {
@@ -315,19 +354,6 @@ export default function InteractiveKline(props: {
     })
     candleSeries.setData(series.candles)
 
-    const volSeries = addHistogram(chart, LW, {
-      priceScaleId: 'vol',
-      priceFormat: { type: 'volume' },
-    })
-    volSeries.setData(series.volumes)
-    chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } })
-    const volMa5Series = addLine(chart, LW, { priceScaleId: 'vol', color: 'rgba(245, 158, 11, 0.9)', lineWidth: 1 })
-    const volMa10Series = addLine(chart, LW, { priceScaleId: 'vol', color: 'rgba(14, 165, 233, 0.9)', lineWidth: 1 })
-
-    const ma5Series = addLine(chart, LW, { color: 'rgba(99, 102, 241, 0.85)', lineWidth: 2 })
-    const ma10Series = addLine(chart, LW, { color: 'rgba(245, 158, 11, 0.85)', lineWidth: 2 })
-    const ma20Series = addLine(chart, LW, { color: 'rgba(14, 165, 233, 0.85)', lineWidth: 2 })
-
     const mapLine = (arr: Array<number | null>) =>
       series.klines
         .map((k, i) => {
@@ -336,16 +362,41 @@ export default function InteractiveKline(props: {
         })
         .filter(Boolean)
 
-    ma5Series.setData(mapLine(series.ma5) as any)
-    ma10Series.setData(mapLine(series.ma10) as any)
-    ma20Series.setData(mapLine(series.ma20) as any)
-    volMa5Series.setData(mapLine(series.volMa5) as any)
-    volMa10Series.setData(mapLine(series.volMa10) as any)
+    if (ind.vol) {
+      const volSeries = addHistogram(chart, LW, {
+        priceScaleId: 'vol',
+        priceFormat: { type: 'volume' },
+      })
+      volSeries.setData(series.volumes)
+      chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } })
+      const volMa5Series = addLine(chart, LW, { priceScaleId: 'vol', color: 'rgba(245, 158, 11, 0.9)', lineWidth: 1 })
+      const volMa10Series = addLine(chart, LW, { priceScaleId: 'vol', color: 'rgba(14, 165, 233, 0.9)', lineWidth: 1 })
+      volMa5Series.setData(mapLine(series.volMa5) as any)
+      volMa10Series.setData(mapLine(series.volMa10) as any)
+    }
+
+    if (ind.ma) {
+      const ma5Series = addLine(chart, LW, { color: 'rgba(99, 102, 241, 0.85)', lineWidth: 2 })
+      const ma10Series = addLine(chart, LW, { color: 'rgba(245, 158, 11, 0.85)', lineWidth: 2 })
+      const ma20Series = addLine(chart, LW, { color: 'rgba(14, 165, 233, 0.85)', lineWidth: 2 })
+      ma5Series.setData(mapLine(series.ma5) as any)
+      ma10Series.setData(mapLine(series.ma10) as any)
+      ma20Series.setData(mapLine(series.ma20) as any)
+    }
+
+    if (ind.boll) {
+      const midSeries = addLine(chart, LW, { color: 'rgba(148, 163, 184, 0.9)', lineWidth: 1 })
+      const upSeries = addLine(chart, LW, { color: 'rgba(239, 68, 68, 0.75)', lineWidth: 1, lineStyle: 2 })
+      const dnSeries = addLine(chart, LW, { color: 'rgba(16, 185, 129, 0.75)', lineWidth: 1, lineStyle: 2 })
+      midSeries.setData(mapLine(series.boll.mid) as any)
+      upSeries.setData(mapLine(series.boll.up) as any)
+      dnSeries.setData(mapLine(series.boll.dn) as any)
+    }
 
     // MACD chart
     let macdChart: any = null
     let rsiChart: any = null
-    if (macdEl) {
+    if (ind.macd && macdEl) {
       macdChart = LW.createChart(macdEl, {
         width: macdEl.clientWidth,
         height: 150,
@@ -397,9 +448,10 @@ export default function InteractiveKline(props: {
     }
 
     // RSI chart
-    if (showRsi && macdEl) {
+    if (ind.rsi && macdEl) {
+      macdEl.parentElement?.querySelectorAll('.pw-rsi-pane').forEach(node => node.remove())
       const rsiRoot = document.createElement('div')
-      rsiRoot.className = 'mt-2'
+      rsiRoot.className = 'pw-rsi-pane mt-2'
       macdEl.parentElement?.appendChild(rsiRoot)
       rsiChart = LW.createChart(rsiRoot, {
         width: macdEl.clientWidth,
@@ -478,6 +530,12 @@ export default function InteractiveKline(props: {
           high: k.high,
           low: k.low,
           close: k.close,
+          changePct: (() => {
+            const prev = idx > 0 ? series.klines[idx - 1]?.close : null
+            if (!prev || !k.close) return null
+            return ((k.close - prev) / prev) * 100
+          })(),
+          amplitude: k.close ? ((k.high - k.low) / k.close) * 100 : null,
           ma5: series.ma5[idx],
           ma10: series.ma10[idx],
           ma20: series.ma20[idx],
@@ -518,16 +576,31 @@ export default function InteractiveKline(props: {
         // ignore
       }
     }
-  }, [series, showRsi, indexByDate, interval])
+  }, [series, ind, indexByDate, interval])
 
   return (
     <div className="card p-4 md:p-5">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 mb-3">
-        <div className="flex flex-wrap items-center gap-3"><span className="text-[13px] font-semibold text-foreground">K线图</span><a className="inline-flex min-h-11 items-center text-sm underline" href={'/opportunities?'+new URLSearchParams({view:'studio',symbol:props.symbol,market:props.market})}>在策略工作台研究</a></div>
+        <div className="flex flex-wrap items-center gap-3"><span className="text-[13px] font-semibold text-foreground">K线图</span><a className="inline-flex min-h-11 items-center text-sm underline" href={'/strategy?'+new URLSearchParams({view:'studio',symbol:props.symbol,market:props.market})}>在策略工作台研究 ↗</a></div>
         <div className="flex items-center gap-2 flex-wrap">
-          <Button variant={showRsi ? 'default' : 'secondary'} size="sm" className="h-8 px-2.5" onClick={() => setShowRsi(v => !v)}>
-            强弱线
-          </Button>
+          {([
+            ['ma', '均线'],
+            ['boll', '布林'],
+            ['vol', '成交量'],
+            ['macd', 'MACD'],
+            ['rsi', 'RSI'],
+          ] as const).map(([key, label]) => (
+            <Button
+              key={key}
+              variant={ind[key] ? 'default' : 'secondary'}
+              size="sm"
+              className="h-8 px-2.5"
+              aria-pressed={ind[key]}
+              onClick={() => setInd(prev => ({ ...prev, [key]: !prev[key] }))}
+            >
+              {label}
+            </Button>
+          ))}
           <div className="inline-flex rounded-lg border border-border/60 bg-accent/20 p-0.5">
             {([
               { value: '1d', label: '日K' },
@@ -581,11 +654,11 @@ export default function InteractiveKline(props: {
       ) : null}
       <div className="relative">
         {showSkeleton ? (
-          <div className="w-full h-[380px] rounded-xl overflow-hidden border border-border/50 p-3 animate-pulse">
+          <div className="w-full rounded-xl overflow-hidden border border-border/50 p-3 animate-pulse" style={{ height: props.height ?? 380 }}>
             <div className="h-full w-full rounded-lg bg-accent/20" />
           </div>
         ) : (
-          <div ref={containerRef} className="w-full h-[380px] rounded-xl overflow-hidden border border-border/50" />
+          <div ref={containerRef} className="w-full rounded-xl overflow-hidden border border-border/50" style={{ height: props.height ?? 380 }} />
         )}
         {hoverTip.visible && hoverTip.row ? (
           <div
@@ -596,6 +669,28 @@ export default function InteractiveKline(props: {
             <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
               <span>开盘价 <span className="font-mono text-foreground">{hoverTip.row.open.toFixed(2)}</span></span>
               <span>收盘价 <span className="font-mono text-foreground">{hoverTip.row.close.toFixed(2)}</span></span>
+              <span>
+                涨跌幅{' '}
+                <span
+                  className={`font-mono ${
+                    hoverTip.row.changePct == null
+                      ? 'text-foreground'
+                      : hoverTip.row.changePct >= 0
+                        ? 'text-red-500'
+                        : 'text-emerald-500'
+                  }`}
+                >
+                  {hoverTip.row.changePct == null
+                    ? '--'
+                    : `${hoverTip.row.changePct > 0 ? '+' : ''}${hoverTip.row.changePct.toFixed(2)}%`}
+                </span>
+              </span>
+              <span>
+                振幅{' '}
+                <span className="font-mono text-foreground">
+                  {hoverTip.row.amplitude == null ? '--' : `${hoverTip.row.amplitude.toFixed(2)}%`}
+                </span>
+              </span>
               <span>最高价 <span className="font-mono text-foreground">{hoverTip.row.high.toFixed(2)}</span></span>
               <span>最低价 <span className="font-mono text-foreground">{hoverTip.row.low.toFixed(2)}</span></span>
               <span>5日均线 <span className="font-mono text-foreground">{hoverTip.row.ma5 != null ? hoverTip.row.ma5.toFixed(2) : '--'}</span></span>
@@ -609,19 +704,27 @@ export default function InteractiveKline(props: {
         ) : null}
       </div>
       <div className="mt-3 grid grid-cols-1 gap-3">
-        <div>
-          <div className="text-[11px] text-muted-foreground mb-1">动能指标（MACD{showRsi ? ' + RSI强弱线' : ''}）</div>
-          <div className="text-[11px] text-muted-foreground mb-2 rounded-lg bg-accent/15 border border-border/40 px-2.5 py-1.5">
-            MACD 用来看趋势动能和拐点；RSI 用来看是否偏热/偏弱（一般 70 以上偏热，30 以下偏弱）。
-          </div>
-          {showSkeleton ? (
-            <div className="w-full h-[150px] rounded-xl overflow-hidden border border-border/50 animate-pulse">
-              <div className="h-full w-full bg-accent/20" />
+        {(ind.macd || ind.rsi) && (
+          <div>
+            <div className="text-[11px] text-muted-foreground mb-1">
+              动能指标（{[ind.macd ? 'MACD' : null, ind.rsi ? 'RSI 强弱线' : null].filter(Boolean).join(' + ')}）
             </div>
-          ) : (
-            <div ref={macdRef} className="w-full h-[150px] rounded-xl overflow-hidden border border-border/50" />
-          )}
-        </div>
+            <div className="text-[11px] text-muted-foreground mb-2 rounded-lg bg-accent/15 border border-border/40 px-2.5 py-1.5">
+              MACD 用来看趋势动能和拐点；RSI 用来看是否偏热/偏弱（一般 70 以上偏热，30 以下偏弱）。
+            </div>
+            {ind.macd ? (
+              showSkeleton ? (
+                <div className="w-full h-[150px] rounded-xl overflow-hidden border border-border/50 animate-pulse">
+                  <div className="h-full w-full bg-accent/20" />
+                </div>
+              ) : (
+                <div ref={macdRef} className="w-full h-[150px] rounded-xl overflow-hidden border border-border/50" />
+              )
+            ) : (
+              <div ref={macdRef} className="hidden" />
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

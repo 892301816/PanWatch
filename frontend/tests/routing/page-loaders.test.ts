@@ -9,6 +9,7 @@ describe('route page loaders', () => {
       'dashboard',
       'stocks',
       'opportunities',
+      'strategyCenter',
       'screener',
       'messages',
       'paperTrading',
@@ -26,6 +27,11 @@ describe('route page loaders', () => {
   it('resolves both assistant routes to the same page loader', () => {
     expect(resolveRouteKey('/assistant')).toBe('assistant')
     expect(resolveRouteKey('/assistant/123')).toBe('assistant')
+  })
+
+  it('separates the opportunity center from the strategy center', () => {
+    expect(resolveRouteKey('/opportunities')).toBe('opportunities')
+    expect(resolveRouteKey('/strategy')).toBe('strategyCenter')
   })
 
   it('does not preload an unknown route', () => {

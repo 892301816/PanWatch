@@ -1,1 +1,1 @@
-export { default } from './StrategyCenter'
+export { default } from './OpportunityCenter'

@@ -18,6 +18,7 @@ const {
   LoginPage,
   DashboardPage,
   OpportunitiesPage,
+  StrategyCenterPage,
   ScreenerPage,
   StocksPage,
   AgentsPage,
@@ -35,8 +36,9 @@ const {
 const navItems = [
   { to: '/', icon: LayoutDashboard, label: '首页' },
   { to: '/portfolio', icon: List, label: '理财' },
-  { to: '/opportunities', icon: Sparkles, label: '策略中心' },
+  { to: '/opportunities', icon: Sparkles, label: '机会发现' },
   { to: '/screener', icon: ListFilter, label: '选股' },
+  { to: '/strategy', icon: ScrollText, label: '策略中心' },
   { to: '/messages', icon: Newspaper, label: '消息' },
   { to: '/paper-trading', icon: Activity, label: '模拟盘' },
   { to: '/assistant', icon: MessageCircle, label: '助手' },
@@ -291,6 +293,7 @@ function App() {
             <Routes>
               <Route path="/" element={<DashboardPage />} />
               <Route path="/opportunities" element={<OpportunitiesPage />} />
+              <Route path="/strategy" element={<StrategyCenterPage />} />
               <Route path="/screener" element={<ScreenerPage />} />
               <Route path="/messages" element={<MessagesPage />} />
               <Route path="/portfolio" element={<StocksPage />} />

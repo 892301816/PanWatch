@@ -166,6 +166,21 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   }
   events.sort((a,b)=>clockText(a.at).localeCompare(clockText(b.at)))
   const comparableRows = showAll ? members : members.slice(0, 8)
+  const [peers, setPeers] = useState<{ symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null }[] | null>(null)
+  const peersLoaded = useRef(false)
+
+  async function loadPeers() {
+    if (peersLoaded.current || !group?.theme_code) return
+    peersLoaded.current = true
+    try {
+      const result = await fetchAPI<{ items: { symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null }[] }>(
+        `/screener/desk/strong-peers?date=${data.trade_date}&theme=${encodeURIComponent(group.theme_code)}&exclude=${members.map(m => m.symbol).join(',')}&observe=${data.observation_date}&limit=8`
+      )
+      setPeers(result.items || [])
+    } catch {
+      setPeers([])
+    }
+  }
 
   function pick(symbol:string) {
     select(symbol)
@@ -234,8 +249,8 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         </ol>
         {sym && round?.data.follow?.[sym] && <p>同题材触板家数 · 前十分钟 {round.data.follow[sym]!.before} / 后十分钟 {round.data.follow[sym]!.after}（不含所选股）。</p>}
       </section>
-      <section className="cd-comparison">
-        <div className="cd-heading"><h3>同身位对照 <small>点股票名看个股详情</small></h3><small>{members.length} 只 · 所选票置顶</small></div>
+      <details className="cd-comparison" open>
+        <summary className="cd-heading"><h3>涨停板同身位对照 <small>仅含当日涨停/断板的同题材同板位票</small></h3><small>{members.length} 只 · 所选票置顶</small></summary>
         <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日封板</th>{showObservation ? <><th scope="col">竞价</th><th scope="col">观察日表现</th><th scope="col">成交 / 换手</th></> : <th scope="col">入池日成交额</th>}</tr></thead>
           <tbody>{comparableRows.map(m => {
             const q = quotes[m.symbol]
@@ -251,7 +266,26 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             </tr>
           })}</tbody></table>
         {members.length > 8 && <button className="cd-expand" onClick={() => setShowAll(!showAll)}>{showAll ? '收起其余对手' : `查看全部 ${members.length} 只对手`}</button>}
-      </section>
+      </details>
+
+      <details className="cd-comparison" open onToggle={event => { if ((event.target as HTMLDetailsElement).open) void loadPeers() }}>
+        <summary className="cd-heading"><h3>同题材较强（非涨停）对照 <small>同题材、今日上涨、未被涨停的参考票</small></h3><small>{peers === null ? '展开后加载' : `${peers.length} 只`}</small></summary>
+        <p className="cd-source-note">这些票今天没涨停，不属于上面的涨停板同身位；列在这里是为了看清题材里谁在走强、龙头是不是在绕异动。</p>
+        {peers === null && <p>正在加载…</p>}
+        {peers !== null && peers.length === 0 && <p>该题材今日没有可比的上涨票。</p>}
+        {peers !== null && peers.length > 0 && (
+          <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日涨跌</th><th scope="col">入池日成交额</th><th scope="col">观察日涨跌</th><th scope="col">观察日成交额</th></tr></thead>
+            <tbody>{peers.map(peer => (
+              <tr key={peer.symbol}>
+                <th scope="row"><button className="cd-stock-link" onClick={() => openStock({ symbol: peer.symbol, name: peer.name } as CandidateItem)}>{peer.name}</button><small>{peer.symbol}</small></th>
+                <td data-label="入池日涨跌"><span className={peer.change_pct >= 0 ? 'cd-up' : 'cd-down'}>{peer.change_pct > 0 ? '+' : ''}{peer.change_pct.toFixed(2)}%</span></td>
+                <td data-label="入池日成交额">{money(peer.amount ?? undefined)}</td>
+                <td data-label="观察日涨跌"><span className={peer.observe_pct == null ? '' : peer.observe_pct >= 0 ? 'cd-up' : 'cd-down'}>{peer.observe_pct == null ? '暂无对应行情' : `${peer.observe_pct > 0 ? '+' : ''}${peer.observe_pct.toFixed(2)}%`}</span></td>
+                <td data-label="观察日成交额">{money(peer.observe_amount ?? undefined)}</td>
+              </tr>
+            ))}</tbody></table>
+        )}
+      </details>
     </>:<>
       <div className="cd-controls"><span>同组研判频率</span><label>本组 AI<select aria-label="本组AI频率" disabled={!history||saving} value={history?.minutes??30} onChange={e=>void cadence(+e.target.value)}><option value={30}>每 30 分钟</option><option value={10}>每 10 分钟</option><option value={0}>关闭</option></select></label></div>
       <CandidateAnalysis

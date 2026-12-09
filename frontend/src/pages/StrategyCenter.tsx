@@ -11,6 +11,7 @@ import StrategyStudio, { type GalleryView } from './StrategyStudio'
 import TradeDecisionDialog, { type TradeIntentTarget, type RecordIntent } from '@/components/TradeDecisionDialog'
 import CustomFieldsDialog from '@/components/CustomFieldsDialog'
 import OpportunityDiscovery from './OpportunityDiscovery'
+import TemplateCatalog from '@/components/TemplateCatalog'
 import { saveTradeTransfer } from '@/lib/trade-intent-transfer'
 
 type Stock = { symbol: string; market: string; name: string; price?: number }
@@ -317,6 +318,7 @@ export default function StrategyCenter() {
         </Dialog>
       )}
       {view === 'my' && editing && !libraryOpen && work}
+      {view === 'my' && !editing && <TemplateCatalog onCreated={() => void load()} />}
       {view === 'my' && !editing && myView}
       {candidateDate && <p className="mb-4 text-sm text-muted-foreground">接力候选池 · 入池日 {candidateDate}{symbol && ` · 回测标的 ${symbol}`}</p>}
       {view !== 'my' && view !== 'studio' && !editing && <div className="mb-4 flex flex-wrap items-center gap-3"><label className="text-sm">我的策略<select aria-label="选择我的策略" className={`${selectClass} ml-2`} value={selectedId || ''} onChange={event => { go(view, Number(event.target.value)); setBatch(0); setResults(null) }}><option value="">{view === 'opportunities' || candidateDate ? '先选择一份策略' : '全部策略记录'}</option>{backtestItems.map(item => <option key={item.id} value={item.id}>{item.name} · {marketName(item.market)}</option>)}</select></label>{selected && !candidateDate && <Button variant="ghost" onClick={() => openWork(selected, view === 'backtest' ? 'backtest' : 'my')}>查看规则与应用范围</Button>}</div>}

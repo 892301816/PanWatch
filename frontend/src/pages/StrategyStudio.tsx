@@ -12,6 +12,7 @@ import {
   type ChartPreviewResult,
 } from '@panwatch/api'
 import { ResultChart } from '@panwatch/biz-ui/components/StrategyBacktest'
+import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import {
   Dialog,
   DialogContent,
@@ -325,6 +326,7 @@ export default function StrategyStudio({
   })
   // —— TideView 布局新增状态：只影响工作台外观，不改变原有数据流 ——
   const [editorOpen, setEditorOpen] = useState(false)
+  const [stockDetailOpen, setStockDetailOpen] = useState(false)
   // 关闭脚本编辑器：若从「我的策略」进来，则返回并重新打开弹窗
   const editorWasOpen = useRef(false)
   useEffect(() => {
@@ -1143,6 +1145,7 @@ export default function StrategyStudio({
         name={instrument.name}
         starred={starred}
         onStar={toggleStar}
+        onOpenStock={() => setStockDetailOpen(true)}
         chartType={chartType}
         onChartType={changeChartType}
         interval={period}
@@ -1787,6 +1790,18 @@ export default function StrategyStudio({
             await saveScript(next)
             await onSaved()
           }}
+        />
+      )}
+
+      {stockDetailOpen && (
+        <StockInsightModal
+          open
+          onOpenChange={open => {
+            if (!open) setStockDetailOpen(false)
+          }}
+          symbol={instrument.symbol}
+          market={instrument.market}
+          stockName={instrument.name}
         />
       )}
     </section>

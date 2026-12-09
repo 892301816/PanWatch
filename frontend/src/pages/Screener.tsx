@@ -1,4 +1,6 @@
 import CandidateDesk, { type CandidateTarget } from '@/components/CandidateDesk'
+import BoardPrefsControl from '@/components/BoardPrefsControl'
+import StockQuickSearch from '@/components/StockQuickSearch'
 import CandidateTracking from '@/components/CandidateTracking'
 import CandidateValidation from '@/components/CandidateValidation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -232,6 +234,9 @@ export default function ScreenerPage() {
   const [detail, setDetail] = useState<ScreenerItem | null>(null)
   const [insightOpen, setInsightOpen] = useState(false)
   const [candidateStock, setCandidateStock] = useState<{symbol:string;name:string} | null>(null)
+  // 个股直达：不想按条件筛的时候，直接输入 6 位代码打开个股详情
+  const [directStock, setDirectStock] = useState<{symbol:string;name:string} | null>(null)
+  const [boardPrefsVersion, setBoardPrefsVersion] = useState(0)
   const [kline, setKline] = useState<KlineBar[]>([])
 
   const fields = meta?.fields || []
@@ -250,6 +255,10 @@ export default function ScreenerPage() {
       return null
     }
   }, [])
+
+  const openDirectStock = (item: { symbol: string; name: string }) => {
+    setDirectStock({ symbol: item.symbol, name: item.name || item.symbol })
+  }
 
   const run = useCallback(
     async (
@@ -478,7 +487,7 @@ export default function ScreenerPage() {
       alive = false
       clearTimeout(timer)
     }
-  }, [view, ladder, ladderSide, loadLadder, boardSort, boardQuery, showStyleBoards])
+  }, [view, ladder, ladderSide, loadLadder, boardSort, boardQuery, showStyleBoards, boardPrefsVersion])
 
   const switchLadderSide = (side: 'up' | 'down') => {
     if (side === ladderSide) return
@@ -1083,6 +1092,7 @@ export default function ScreenerPage() {
               )}
 
               <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                <StockQuickSearch onSelect={openDirectStock} />
                 <span>
                   共 <b className="text-foreground">{total}</b> 只
                   {universe > 0 && <span className="ml-1 opacity-70">/ 全市场 {universe}</span>}
@@ -1516,6 +1526,10 @@ export default function ScreenerPage() {
               <div className="mb-2 flex items-center gap-2 px-1">
                 <div className="text-[11px] font-medium">今日强势板块</div>
                 <div className="text-[10px] text-muted-foreground">点击板块只看该板块的涨停股</div>
+                <BoardPrefsControl
+                  onChange={() => setBoardPrefsVersion(v => v + 1)}
+                  options={boards.map(board => board.name)}
+                />
               </div>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
                 {boards.slice(0, 12).map((b) => {
@@ -2040,6 +2054,16 @@ export default function ScreenerPage() {
             </div>
           </aside>
         </>
+      )}
+
+      {directStock && (
+        <StockInsightModal
+          open
+          onOpenChange={(open) => { if (!open) setDirectStock(null) }}
+          symbol={directStock.symbol}
+          market="CN"
+          stockName={directStock.name}
+        />
       )}
 
       {candidateStock && <StockInsightModal

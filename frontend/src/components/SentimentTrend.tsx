@@ -59,7 +59,11 @@ export default function SentimentTrend({ history = EMPTY_POINTS, current }: { hi
         role="slider" tabIndex={0} aria-label="近 20 日情绪温度趋势，使用左右方向键查看"
         aria-valuemin={0} aria-valuemax={last} aria-valuenow={activeIndex}
         aria-valuetext={`${active.trade_date} · ${active.stage} · ${active.score} 分`}
-        onPointerDown={event => selectIndex(Math.round((event.clientX - event.currentTarget.getBoundingClientRect().left - pad) / step))}
+        onPointerDown={event => {
+          // 鼠标点击只选日期，不抢焦点：否则 role=slider 会画出焦点框
+          if (event.pointerType === 'mouse') event.preventDefault()
+          selectIndex(Math.round((event.clientX - event.currentTarget.getBoundingClientRect().left - pad) / step))
+        }}
         onPointerMove={event => {
           if (event.pointerType !== 'mouse' && event.buttons === 0) return
           selectIndex(Math.round((event.clientX - event.currentTarget.getBoundingClientRect().left - pad) / step))
