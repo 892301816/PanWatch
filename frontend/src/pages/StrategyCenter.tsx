@@ -10,7 +10,6 @@ import './strategy-center.css'
 import StrategyStudio, { type GalleryView } from './StrategyStudio'
 import TradeDecisionDialog, { type TradeIntentTarget, type RecordIntent } from '@/components/TradeDecisionDialog'
 import CustomFieldsDialog from '@/components/CustomFieldsDialog'
-import OpportunityDiscovery from './OpportunityDiscovery'
 import TemplateCatalog from '@/components/TemplateCatalog'
 import { saveTradeTransfer } from '@/lib/trade-intent-transfer'
 
@@ -49,7 +48,6 @@ export default function StrategyCenter() {
     if (new URLSearchParams(window.location.search).get('library') === '1') setLibraryOpen(true)
   }, [])
   const [templateQuery,setTemplateQuery]=useState('')
-  const [systemOpen, setSystemOpen] = useState(query.get('system') === '1')
   const [compare, setCompare] = useState<number[]>([])
   const [editing, setEditing] = useState(!!query.get('step') || (requested === 'backtest' && !!selectedId && query.get('list') !== '1'))
   const [deleted, setDeleted] = useState<StrategyLibraryItem[]>([])
@@ -196,8 +194,7 @@ export default function StrategyCenter() {
     }
     setSymbol(ticker); setInputSymbol(ticker); setSourceMode(''); const updated = (() => { const params = new URLSearchParams({ view: target === 'studio' && script ? 'studio' : 'my', strategy:String(item.id),step:target==='backtest'?'backtest':'rules' }); if (script) { params.set('script', '1'); params.set('mode', 'script'); params.set('edit', '1'); params.delete('step'); setLibraryOpen(false); sessionStorage.setItem('pw:returnToLibrary', '1') } else { params.set('mode', 'conditions') }; return params })(); if(ticker)updated.set('symbol',ticker); setQuery(updated); setEditing(script ? false : true)
   }
-  const scan = async (targets: Stock[]) => {
-    if (!selected) { setError('请先选择我的策略。'); return }
+  const scan = async (targets: Stock[]) => {    if (!selected) { setError('请先选择我的策略。'); return }
     if (!targets.length) { setError('此范围没有候选；请添加关注或选择单票检查。'); return }
     const request = ++seq.current
     setScanBusy(true); setError(''); setResults(null)
@@ -207,7 +204,6 @@ export default function StrategyCenter() {
     } catch (e) { if (request === seq.current) setError(message(e)) }
     finally { if (request === seq.current) setScanBusy(false) }
   }
-  const inspectSystem = (stock: Stock) => { void scan([stock]) }
   const readReport = async (id: number) => {
     const request = ++reportSeq.current
     setError('')
@@ -328,7 +324,6 @@ export default function StrategyCenter() {
           {!selected && <p className="mt-3 text-sm text-muted-foreground">先从上方选择策略，或回“我的策略”创建一份。</p>}
           {results && <div className="mt-4 space-y-3"><p className="text-xs text-muted-foreground">检查 {results.items.length} 只 · {new Date(results.as_of).toLocaleString()} · 草稿 #{results.draft_id} · {stale ? '规则已变化，结果过时，请重新检查' : '对应所选规则快照'}</p>{results.items.map(row => <article key={`${row.market}:${row.symbol}`} className="rounded-lg border border-border p-4"><div className="flex flex-wrap justify-between gap-2"><h3 className="font-medium">{row.name} · {row.symbol}</h3><strong className="text-sm">{stale ? '结果已过时' : scanLabels[row.status]}</strong></div><p className="mt-2 text-sm text-muted-foreground">{row.summary} · 日线截至 {row.as_of || '未知'}</p><details className="mt-3 text-sm"><summary className="cursor-pointer">逐条依据</summary>{[...(row.buy_checks || []), ...(row.avoid_checks || [])].map((check, i) => <p className="mt-2" key={i}>{check.text || check.label} · 实际 {check.actual} · {check.ok == null ? '未知' : (row.avoid_checks || []).includes(check) ? check.ok ? '命中禁止项' : '未命中禁止项' : check.ok ? '满足' : '未满足'}</p>)}</details><Button variant="ghost" onClick={()=>chartLink(row.symbol,row.market,selectedId)}>查看信号图表</Button><Button variant="secondary" className="mt-3" disabled={stale} onClick={() => setIntent({ symbol: row.symbol, market: row.market, name: row.name, side: 'buy', price: row.price, quantity: 100, discoveryStrategyName: selected?.name })}>检查这笔操作（按实际启用规则）</Button></article>)}</div>}
         </section>
-        <details open={systemOpen} onToggle={event => setSystemOpen(event.currentTarget.open)} className="mt-5 rounded-xl border border-border p-4"><summary className="cursor-pointer font-medium">原机会发现 · 系统候选与发现标签</summary><p className="my-3 text-sm text-muted-foreground">系统评分用于发现和排序，未验证你的交易纪律。选好“我的策略”后，可逐只检查；不自动改动实际启用规则。</p>{systemOpen && <OpportunityDiscovery onChoose={inspectSystem} />}</details>
       </>}
       {view === 'backtest' && <>
         {selected && !editing && backtestItems.includes(selected) && <Button onClick={() => openWork(selected, 'backtest')}>{candidateDate ? '设置回测参数' : '选择标的，运行此策略回测'}</Button>}
