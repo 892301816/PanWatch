@@ -15,7 +15,15 @@ import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import FactorWeightsPanel from '@/components/FactorWeightsPanel'
 import SignalScoreShareCard from '@/components/SignalScoreShareCard'
 
-type SourceFilter = 'all' | 'market_scan' | 'watchlist' | 'mixed'
+type SourceFilter =
+  | 'all'
+  | 'market_scan'
+  | 'watchlist'
+  | 'mixed'
+  | 'limit_up'
+  | 'hot_board'
+  | 'playbook'
+  | 'history'
 type HoldingFilter = 'all' | 'held' | 'unheld'
 type RiskFilter = 'all' | 'low' | 'medium' | 'high'
 
@@ -27,6 +35,36 @@ type GroupedSignal = {
   sourceAgents: string[]
   hasMarketScan: boolean
   topScore: number
+  sources: string[]
+  fallback: boolean
+  sourceDetail: Record<string, unknown>
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  turnover: '成交额榜',
+  gainers: '涨幅榜',
+  limit_up: '涨停池',
+  hot_board: '强势板块',
+  watchlist: '自选',
+  holding: '持仓',
+  agent: 'Agent建议',
+  playbook: '我的策略命中',
+  history: '历史回补',
+}
+
+const CUSTOM_SOURCES: SourceFilter[] = ['limit_up', 'hot_board', 'playbook', 'history']
+
+const sourcesOf = (item: StrategySignalItem): string[] => {
+  const payload = item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {}
+  const meta = payload.source_meta && typeof payload.source_meta === 'object' ? (payload.source_meta as Record<string, unknown>) : {}
+  const list = meta.sources
+  return Array.isArray(list) ? list.map(String) : []
+}
+
+const sourceDetailOf = (item: StrategySignalItem): Record<string, unknown> => {
+  const payload = item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {}
+  const meta = payload.source_meta && typeof payload.source_meta === 'object' ? (payload.source_meta as Record<string, unknown>) : {}
+  return meta
 }
 
 const marketLabel = (m?: string) => {
@@ -289,9 +327,14 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
     setLoading(true)
     setError('')
     try {
+      const isCustomSource = CUSTOM_SOURCES.includes(source)
+      const sourcePoolParam: 'all' | 'market_scan' | 'watchlist' | 'mixed' =
+        source === 'all' || isCustomSource
+          ? 'all'
+          : (source as 'market_scan' | 'watchlist' | 'mixed')
       const req = {
         status: 'active' as const,
-        source_pool: source,
+        source_pool: sourcePoolParam,
         holding,
         market: market === 'ALL' ? '' : market,
         strategy_code: strategy === 'all' ? '' : strategy,
@@ -324,7 +367,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
             min_score: req.min_score,
             limit: req.limit,
             snapshot_date: '',
-            source: source === 'all' ? 'all' : source,
+            source: req.source_pool,
             holding: req.holding,
             timeoutMs: 90000,
           })
@@ -446,6 +489,8 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
       const sourceAgents = Array.from(new Set(val.members.map((x) => sourceAgentLabel(x.source_agent)).filter((x) => x && x !== '--')))
       const hasMarketScan = val.members.some((x) => x.source_pool === 'market_scan' || x.source_pool === 'mixed')
       const topScore = Math.max(...val.members.map(scoreOf))
+      const sources = Array.from(new Set(val.members.flatMap(sourcesOf))).filter(Boolean)
+      const fallback = val.members.some((x) => Boolean(sourceDetailOf(x).fallback))
       out.push({
         key,
         primary: val.primary,
@@ -454,17 +499,25 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
         sourceAgents,
         hasMarketScan,
         topScore,
+        sources,
+        fallback,
+        sourceDetail: sourceDetailOf(val.primary),
       })
     }
-    out.sort((a, b) => {
+    const filtered = CUSTOM_SOURCES.includes(source)
+      ? out.filter((group) =>
+          source === 'history' ? group.fallback : group.sources.includes(source)
+        )
+      : out
+    filtered.sort((a, b) => {
       const sourceDelta = Number(b.hasMarketScan) - Number(a.hasMarketScan)
       if (sourceDelta !== 0) return sourceDelta
       const scoreDelta = b.topScore - a.topScore
       if (Math.abs(scoreDelta) > 0.001) return scoreDelta
       return actionPriority(b.primary) - actionPriority(a.primary)
     })
-    return out
-  }, [items])
+    return filtered
+  }, [items, source])
 
   const filteredSummary = useMemo(() => {
     const total = groupedItems.length
@@ -570,6 +623,28 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
         </div>
       </div>
 
+      <div className="mb-4 flex flex-wrap items-center gap-2 text-[11px]">
+        <span className="text-muted-foreground">本期候选来源：</span>
+        {(() => {
+          const counts = new Map<string, number>()
+          for (const group of groupedItems) {
+            const tags = group.sources.length ? group.sources : [group.primary.source_pool || 'unknown']
+            for (const tag of tags) counts.set(tag, (counts.get(tag) || 0) + 1)
+          }
+          if (!counts.size) return <span className="text-muted-foreground">暂无数据</span>
+          return [...counts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .map(([tag, count]) => (
+              <span key={tag} className="rounded-md border border-border bg-card px-2 py-0.5 text-muted-foreground">
+                {SOURCE_LABELS[tag] || tag} <b className="text-foreground">{count}</b>
+              </span>
+            ))
+        })()}
+        {groupedItems.some((group) => group.fallback) && (
+          <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400">含历史回补</span>
+        )}
+      </div>
+
       {(factorStats || constraintStats) && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
           <div className="card p-3">
@@ -635,6 +710,10 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
               <SelectItem value="market_scan">市场池</SelectItem>
               <SelectItem value="mixed">融合池</SelectItem>
               <SelectItem value="watchlist">关注池</SelectItem>
+              <SelectItem value="limit_up">涨停池</SelectItem>
+              <SelectItem value="hot_board">强势板块</SelectItem>
+              <SelectItem value="playbook">我的策略命中</SelectItem>
+              <SelectItem value="history">历史回补</SelectItem>
             </SelectContent>
           </Select>
           <Select value={holding} onValueChange={(v) => setHolding(v as HoldingFilter)}>
@@ -747,6 +826,24 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
                   </div>
                 </div>
                 <div className="mt-2 text-[12px] text-foreground line-clamp-2">{item.signal || item.reason || '--'}</div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  {group.sources.length === 0 && (
+                    <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground">来源未知</span>
+                  )}
+                  {group.sources.map((tag) => (
+                    <span key={tag} className="rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      {SOURCE_LABELS[tag] || tag}
+                      {tag === 'hot_board' && group.sourceDetail.board ? ` · ${String(group.sourceDetail.board)}` : ''}
+                      {tag === 'limit_up' && group.sourceDetail.limit_up_days ? ` · ${String(group.sourceDetail.limit_up_days)}板` : ''}
+                    </span>
+                  ))}
+                  {group.fallback && (
+                    <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">历史回补</span>
+                  )}
+                  {Boolean(group.sourceDetail.playbook) && (
+                    <span className="rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">我的策略命中</span>
+                  )}
+                </div>
                 <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-muted-foreground">
                   <div>入场: {formatEntryDisplay(item.action, entryLow, entryHigh)}</div>
                   <div>止损: {formatPlanPrice(stopLoss)}</div>

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, text
 
 from src.platform.runtime.config import Settings
 from src.platform.marketdata.collectors.discovery_collector import EastMoneyDiscoveryCollector
@@ -63,6 +63,30 @@ STRATEGY_LABELS: dict[str, str] = {
     "rebound": "超跌反弹",
     "watchlist_agent": "Agent建议",
 }
+
+# 候选来源标签：前端按这个显示「这只票从哪来」
+SOURCE_LABELS: dict[str, str] = {
+    "turnover": "成交额榜",
+    "gainers": "涨幅榜",
+    "limit_up": "涨停池",
+    "hot_board": "强势板块",
+    "watchlist": "自选",
+    "holding": "持仓",
+    "agent": "Agent建议",
+    "playbook": "我的策略命中",
+    "history": "历史回补",
+}
+
+# 每市场每个来源的采集配额：避免候选被单一榜单（尤其成交额榜）支配
+SOURCE_QUOTAS: dict[str, int] = {
+    "turnover": 30,
+    "gainers": 30,
+    "limit_up": 40,
+    "hot_board": 40,
+}
+
+# 每市场候选上限（去重后）
+MAX_POOL_PER_MARKET = 120
 
 MARKET_SCAN_SEED_SYMBOLS: dict[str, list[str]] = {
     "CN": [
@@ -882,52 +906,225 @@ def _load_market_scan_snapshot_inputs(
     return out
 
 
-def _load_market_scan_seed_inputs(*, market: str, limit: int) -> dict[str, dict]:
-    if limit <= 0:
-        return {}
-    mkt = (market or "CN").strip().upper()
-    symbols = list(
-        dict.fromkeys(
-            [str(s).strip() for s in MARKET_SCAN_SEED_SYMBOLS.get(mkt, []) if str(s).strip()]
-        )
-    )
-    if not symbols:
-        return {}
+def _make_seed(
+    *,
+    symbol: str,
+    market: str,
+    name: str,
+    sources: list[str],
+    source_agent: str,
+    quote: dict | None = None,
+    meta: dict | None = None,
+) -> dict:
+    """统一来源种子结构：sources 记录「这只票从哪来」，供去重与展示。"""
+    tags = [item for item in dict.fromkeys(sources) if item]
+    merged_meta = {
+        "sources": tags,
+        "collected_at": to_iso_with_tz(utc_now()),
+    }
+    if meta:
+        merged_meta.update(meta)
+    return {
+        "symbol": symbol,
+        "market": market,
+        "stock_name": name,
+        "candidate_source": (
+            "watchlist"
+            if set(tags) & {"watchlist", "holding", "agent", "playbook"}
+            else "market_scan"
+        ),
+        "source_agent": source_agent,
+        "source_suggestion_id": None,
+        "source_trace_id": "",
+        "quote_seed": quote or {},
+        "meta": merged_meta,
+    }
+
+
+def _load_watchlist_inputs() -> dict[str, dict]:
+    """自选 + 持仓：关注池里最该看的票，不依赖 Agent 是否有产出。"""
+    db = SessionLocal()
     try:
-        rows = md_stock_data(symbols, _to_market(mkt).value)
-    except Exception as e:
-        logger.warning(f"市场扫描种子池拉取失败({mkt}): {e}")
-        rows = []
+        stocks = db.query(Stock).all()
+        held_ids = {
+            int(row.stock_id)
+            for row in db.query(Position).all()
+            if row.stock_id is not None and int(row.quantity or 0) > 0
+        }
+        rows = [
+            {
+                "id": int(row.id),
+                "symbol": (row.symbol or "").strip(),
+                "name": (row.name or "").strip(),
+                "market": (row.market or "CN").strip().upper(),
+            }
+            for row in stocks
+        ]
+    finally:
+        db.close()
+
     out: dict[str, dict] = {}
-    for row in rows or []:
-        symbol = (getattr(row, "symbol", "") or "").strip()
+    for row in rows:
+        symbol = row["symbol"]
         if not symbol:
             continue
-        key = f"{mkt}:{symbol}"
-        quote = {
-            "current_price": _safe_float(getattr(row, "current_price", None)),
-            "change_pct": _safe_float(getattr(row, "change_pct", None)),
-            "turnover": _safe_float(getattr(row, "turnover", None)),
-            "volume": _safe_float(getattr(row, "volume", None)),
-        }
-        if quote["current_price"] is None:
+        sources = ["watchlist"]
+        if row["id"] in held_ids:
+            sources.insert(0, "holding")
+        key = f"{row['market']}:{symbol}"
+        out[key] = _make_seed(
+            symbol=symbol,
+            market=row["market"],
+            name=row["name"] or symbol,
+            sources=sources,
+            source_agent="watchlist",
+        )
+    return out
+
+
+def _load_limit_up_inputs(snapshot: str) -> dict[str, dict]:
+    """涨停池 / 连板梯队：短线最核心的来源（A 股）。"""
+    try:
+        from src.modules.screener import engine
+
+        rows = engine.get_zt_pool(snapshot)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"涨停池候选拉取失败: {exc}")
+        return {}
+
+    out: dict[str, dict] = {}
+    for rank, item in enumerate(rows or [], start=1):
+        symbol = str(item.get("symbol") or "").strip()
+        if not symbol:
             continue
-        out[key] = {
-            "symbol": symbol,
-            "market": mkt,
-            "stock_name": (getattr(row, "name", "") or symbol).strip(),
-            "candidate_source": "market_scan",
-            "source_agent": "market_scan",
-            "source_suggestion_id": None,
-            "source_trace_id": "",
-            "quote_seed": quote,
-            "meta": {
-                "source": "market_scan_seed_universe",
-                "collected_at": to_iso_with_tz(utc_now()),
+        try:
+            change_pct = _safe_float(item.get("change_pct"))
+            amount = _safe_float(item.get("amount"))
+        except Exception:  # noqa: BLE001
+            change_pct, amount = None, None
+        out[f"CN:{symbol}"] = _make_seed(
+            symbol=symbol,
+            market="CN",
+            name=str(item.get("name") or symbol),
+            sources=["limit_up"],
+            source_agent="limit_up",
+            quote={"current_price": None, "change_pct": change_pct, "turnover": amount},
+            meta={
+                "limit_up_days": item.get("limit_up_days"),
+                "first_seal_time": item.get("first_seal_time") or "",
+                "industry": item.get("industry") or "",
+                "board": item.get("board") or "",
+                "rank": rank,
             },
-        }
-        if len(out) >= int(limit):
-            break
+        )
+    return out
+
+
+def _load_hot_board_inputs(snapshot: str, *, board_limit: int = 8, per_board: int = 5) -> dict[str, dict]:
+    """今日强势板块 → 板块内涨幅靠前的成分股（抓题材轮动，不限涨停）。"""
+    try:
+        from src.modules.screener import concepts, engine
+
+        items = (engine.get_boards(snapshot, limit=board_limit) or {}).get("items") or []
+        mapping = concepts.get_concept_map(snapshot) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"强势板块候选拉取失败: {exc}")
+        return {}
+    if not items or not mapping:
+        return {}
+
+    change_map: dict[str, float] = {}
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text(
+                """
+SELECT a.symbol, (a.close / b.close - 1) * 100
+FROM daily_bars a
+JOIN daily_bars b ON a.symbol = b.symbol
+WHERE a.trade_date = :day AND b.trade_date = (
+  SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day
+) AND b.close > 0
+"""
+            ),
+            {"day": snapshot},
+        ).fetchall()
+        change_map = {str(symbol): float(pct) for symbol, pct in rows}
+    except Exception:  # noqa: BLE001
+        change_map = {}
+    finally:
+        db.close()
+
+    out: dict[str, dict] = {}
+    for rank, board in enumerate(items[:board_limit], start=1):
+        code = str(board.get("code") or "")
+        name = str(board.get("name") or code)
+        if not code:
+            continue
+        members = [
+            symbol
+            for symbol, themes in mapping.items()
+            if any(str((theme or {}).get("code") or "") == code for theme in (themes or []))
+        ]
+        ranked = sorted(
+            [
+                (symbol, change_map[symbol])
+                for symbol in members
+                if change_map.get(symbol) is not None and change_map[symbol] >= 1.0
+            ],
+            key=lambda pair: -pair[1],
+        )[:per_board]
+        for pos, (symbol, pct) in enumerate(ranked, start=1):
+            key = f"CN:{symbol}"
+            if key in out:
+                continue
+            out[key] = _make_seed(
+                symbol=symbol,
+                market="CN",
+                name=symbol,
+                sources=["hot_board"],
+                source_agent="hot_board",
+                quote={"current_price": None, "change_pct": pct, "turnover": None},
+                meta={"board": name, "board_code": code, "board_rank": rank, "rank": pos},
+            )
+    return out
+
+
+def _load_playbook_hit_inputs(symbols: list[str]) -> dict[str, dict]:
+    """我的策略卡命中（买入/接近买入）→ 并入关注池。"""
+    wanted = [str(item).strip() for item in symbols if str(item).strip()]
+    if not wanted:
+        return {}
+    db = SessionLocal()
+    try:
+        from src.modules.strategy import playbooks
+
+        result = playbooks.board(wanted, db)
+    except Exception:  # noqa: BLE001
+        logger.exception("策略命中候选检查失败")
+        return {}
+    finally:
+        db.close()
+
+    out: dict[str, dict] = {}
+    for item in (result or {}).get("items") or []:
+        symbol = str(item.get("symbol") or "").strip()
+        verdict = str(item.get("verdict") or "")
+        if not symbol or not item.get("has_playbook") or "买" not in verdict:
+            continue
+        out[f"CN:{symbol}"] = _make_seed(
+            symbol=symbol,
+            market="CN",
+            name=symbol,
+            sources=["playbook"],
+            source_agent="playbook",
+            meta={
+                "playbook_name": item.get("name") or "我的策略",
+                "verdict": verdict,
+                "buy_hits": item.get("buy_hits"),
+                "buy_total": item.get("buy_total"),
+            },
+        )
     return out
 
 
@@ -946,20 +1143,28 @@ def _merge_market_scan_seed(
         if not key.startswith(f"{mkt}:"):
             continue
         if key in base:
-            exist_quote = (
-                base[key].get("quote_seed")
-                if isinstance(base[key].get("quote_seed"), dict)
-                else {}
+            exist = base[key]
+            exist_meta = exist.get("meta") if isinstance(exist.get("meta"), dict) else {}
+            item_meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            merged_meta = dict(exist_meta)
+            merged_meta["sources"] = list(
+                dict.fromkeys(
+                    [*(exist_meta.get("sources") or []), *(item_meta.get("sources") or [])]
+                )
             )
-            item_quote = (
-                item.get("quote_seed")
-                if isinstance(item.get("quote_seed"), dict)
-                else {}
-            )
-            if (_safe_float(exist_quote.get("turnover")) or 0.0) < (
-                _safe_float(item_quote.get("turnover")) or 0.0
-            ):
-                base[key] = item
+            if item_meta.get("fallback"):
+                merged_meta["fallback"] = True
+            for field in ("limit_up_days", "first_seal_time", "industry", "board", "board_code", "board_rank", "rank"):
+                if item_meta.get(field) not in (None, "") and merged_meta.get(field) in (None, ""):
+                    merged_meta[field] = item_meta.get(field)
+            exist_quote = exist.get("quote_seed") if isinstance(exist.get("quote_seed"), dict) else {}
+            item_quote = item.get("quote_seed") if isinstance(item.get("quote_seed"), dict) else {}
+            merged_quote = dict(exist_quote)
+            for field in ("current_price", "change_pct", "turnover", "volume"):
+                if merged_quote.get(field) is None and item_quote.get(field) is not None:
+                    merged_quote[field] = item_quote[field]
+            exist["meta"] = merged_meta
+            exist["quote_seed"] = merged_quote
             continue
         base[key] = item
         added += 1
@@ -973,71 +1178,77 @@ def _merge_market_scan_seed(
     return added
 
 
-def _load_market_scan_inputs(limit_per_market: int = 60) -> dict[str, dict]:
+def _load_market_scan_inputs(
+    limit_per_market: int = 60, *, snapshot_date: str | None = None
+) -> dict[str, dict]:
+    """市场类候选：榜单按来源配额采集，再并入涨停池/强势板块；历史只做兜底且打标。"""
     collector = EastMoneyDiscoveryCollector(
         proxy=_resolve_market_scan_proxy(),
     )
+    snapshot = (snapshot_date or date.today().strftime("%Y-%m-%d")).strip()
     result: dict[str, dict] = {}
-    safe_limit = max(20, int(limit_per_market))
+    safe_limit = max(20, min(int(limit_per_market), MAX_POOL_PER_MARKET))
     min_required = min(max(12, int(safe_limit * 0.55)), safe_limit)
 
     for market in ("CN", "HK", "US"):
-        try:
-            turnover = _run_async(
-                collector.fetch_hot_stocks(
-                    market=market,
-                    mode="turnover",
-                    limit=safe_limit,
+        for mode in ("turnover", "gainers"):
+            quota = SOURCE_QUOTAS.get(mode, 30)
+            taken = 0
+            try:
+                rows = _run_async(
+                    collector.fetch_hot_stocks(
+                        market=market,
+                        mode=mode,
+                        limit=max(quota, 20),
+                    )
                 )
-            )
-        except Exception as e:
-            logger.warning(f"市场扫描成交榜失败({market}): {e}")
-            turnover = []
-        try:
-            gainers = _run_async(
-                collector.fetch_hot_stocks(
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"市场扫描{mode}榜失败({market}): {exc}")
+                rows = []
+            for row in rows or []:
+                if taken >= quota:
+                    break
+                symbol = (getattr(row, "symbol", "") or "").strip()
+                if not symbol:
+                    continue
+                key = f"{market}:{symbol}"
+                quote = {
+                    "current_price": _safe_float(getattr(row, "price", None)),
+                    "change_pct": _safe_float(getattr(row, "change_pct", None)),
+                    "turnover": _safe_float(getattr(row, "turnover", None)),
+                    "volume": _safe_float(getattr(row, "volume", None)),
+                }
+                taken += 1
+                if key in result:
+                    merged_meta = result[key].setdefault("meta", {})
+                    merged_meta["sources"] = list(
+                        dict.fromkeys([*(merged_meta.get("sources") or []), mode])
+                    )
+                    exist_quote = result[key].get("quote_seed") or {}
+                    if exist_quote.get("turnover") is None and quote.get("turnover") is not None:
+                        result[key]["quote_seed"] = quote
+                    continue
+                result[key] = _make_seed(
+                    symbol=symbol,
                     market=market,
-                    mode="gainers",
-                    limit=safe_limit,
+                    name=(getattr(row, "name", "") or symbol).strip(),
+                    sources=[mode],
+                    source_agent="market_scan",
+                    quote=quote,
                 )
-            )
-        except Exception as e:
-            logger.warning(f"市场扫描涨幅榜失败({market}): {e}")
-            gainers = []
 
-        merged = list(turnover or []) + list(gainers or [])
-        for row in merged:
-            symbol = (getattr(row, "symbol", "") or "").strip()
-            if not symbol:
-                continue
-            key = f"{market}:{symbol}"
-            quote = {
-                "current_price": _safe_float(getattr(row, "price", None)),
-                "change_pct": _safe_float(getattr(row, "change_pct", None)),
-                "turnover": _safe_float(getattr(row, "turnover", None)),
-                "volume": _safe_float(getattr(row, "volume", None)),
-            }
-            if key in result:
-                exist_quote = result[key].get("quote_seed") or {}
-                if _safe_float(exist_quote.get("turnover")) is None and quote.get("turnover") is not None:
-                    result[key]["quote_seed"] = quote
-                continue
-            result[key] = {
-                "symbol": symbol,
-                "market": market,
-                "stock_name": (getattr(row, "name", "") or symbol).strip(),
-                "candidate_source": "market_scan",
-                "source_agent": "market_scan",
-                "source_suggestion_id": None,
-                "source_trace_id": "",
-                "quote_seed": quote,
-                "meta": {
-                    "source": "market_scan",
-                    "collected_at": to_iso_with_tz(utc_now()),
-                },
-            }
-            if len([k for k in result if k.startswith(f"{market}:")]) >= safe_limit:
-                break
+        # A 股额外并入涨停池与强势板块成分股（港股/美股不适用）
+        if market == "CN":
+            for extra_map in (
+                _load_limit_up_inputs(snapshot),
+                _load_hot_board_inputs(snapshot),
+            ):
+                _merge_market_scan_seed(
+                    result,
+                    extra_map,
+                    market=market,
+                    limit_per_market=safe_limit,
+                )
 
         market_count = len([k for k in result if k.startswith(f"{market}:")])
         if market_count < min_required:
@@ -1046,6 +1257,10 @@ def _load_market_scan_inputs(limit_per_market: int = 60) -> dict[str, dict]:
                 limit=max(0, safe_limit - market_count),
                 max_days=7,
             )
+            for item in fallback_map.values():
+                meta = item.setdefault("meta", {})
+                meta["fallback"] = True
+                meta["sources"] = list(dict.fromkeys([*(meta.get("sources") or []), "history"]))
             added = _merge_market_scan_seed(
                 result,
                 fallback_map,
@@ -1054,60 +1269,18 @@ def _load_market_scan_inputs(limit_per_market: int = 60) -> dict[str, dict]:
             )
             if added > 0:
                 logger.info(
-                    "市场扫描回退补全: market=%s added=%s current=%s",
+                    "市场扫描历史兜底(已标记): market=%s added=%s",
                     market,
                     added,
-                    len([k for k in result if k.startswith(f"{market}:")]),
-                )
-
-        market_count = len([k for k in result if k.startswith(f"{market}:")])
-        if market_count < min_required:
-            snapshot_map = _load_market_scan_snapshot_inputs(
-                market=market,
-                limit=max(0, safe_limit - market_count),
-                max_days=14,
-            )
-            snap_added = _merge_market_scan_seed(
-                result,
-                snapshot_map,
-                market=market,
-                limit_per_market=safe_limit,
-            )
-            if snap_added > 0:
-                logger.info(
-                    "市场扫描快照补全: market=%s added=%s current=%s",
-                    market,
-                    snap_added,
-                    len([k for k in result if k.startswith(f'{market}:')]),
-                )
-
-        market_count = len([k for k in result if k.startswith(f"{market}:")])
-        if market_count < min_required:
-            seed_map = _load_market_scan_seed_inputs(
-                market=market,
-                limit=max(0, safe_limit - market_count),
-            )
-            seed_added = _merge_market_scan_seed(
-                result,
-                seed_map,
-                market=market,
-                limit_per_market=safe_limit,
-            )
-            if seed_added > 0:
-                logger.info(
-                    "市场扫描种子补全: market=%s added=%s current=%s",
-                    market,
-                    seed_added,
-                    len([k for k in result if k.startswith(f"{market}:")]),
                 )
 
     # Final per-market cap and stable ordering.
     for market in ("CN", "HK", "US"):
         keys = [k for k in result.keys() if k.startswith(f"{market}:")]
-        if len(keys) <= safe_limit:
+        if len(keys) <= MAX_POOL_PER_MARKET:
             continue
         keys_sorted = sorted(keys, key=lambda k: _candidate_sort_key(result.get(k) or {}))
-        keep = set(keys_sorted[:safe_limit])
+        keep = set(keys_sorted[:MAX_POOL_PER_MARKET])
         for key in keys:
             if key not in keep:
                 result.pop(key, None)
@@ -1166,6 +1339,23 @@ def _format_candidate_row(row: EntryCandidate) -> dict:
         return to_iso_with_tz(dt)
 
     plan_data = row.plan if isinstance(row.plan, dict) else {}
+    meta_data = row.meta if isinstance(row.meta, dict) else {}
+    source_meta = meta_data.get("source_meta") if isinstance(meta_data.get("source_meta"), dict) else {}
+    sources = [str(item) for item in (source_meta.get("sources") or []) if str(item)]
+    source_detail = {
+        key: source_meta.get(key)
+        for key in (
+            "board",
+            "board_code",
+            "board_rank",
+            "limit_up_days",
+            "first_seal_time",
+            "industry",
+            "rank",
+            "playbook",
+        )
+        if source_meta.get(key) not in (None, "", {}, [])
+    }
     entry_low = row.entry_low if row.entry_low is not None else _safe_float(plan_data.get("entry_low"))
     entry_high = row.entry_high if row.entry_high is not None else _safe_float(plan_data.get("entry_high"))
     stop_loss = row.stop_loss if row.stop_loss is not None else _safe_float(plan_data.get("stop_loss"))
@@ -1184,6 +1374,10 @@ def _format_candidate_row(row: EntryCandidate) -> dict:
         "action_label": row.action_label,
         "candidate_source": row.candidate_source or "watchlist",
         "candidate_source_label": _candidate_source_label(row.candidate_source or "watchlist"),
+        "sources": sources,
+        "source_labels": [SOURCE_LABELS.get(item, item) for item in sources],
+        "source_detail": source_detail,
+        "fallback": bool(source_meta.get("fallback")),
         "strategy_tags": row.strategy_tags or [],
         "strategy_labels": _strategy_labels(row.strategy_tags or []),
         "is_holding_snapshot": bool(row.is_holding_snapshot),
@@ -1257,11 +1451,30 @@ def refresh_entry_candidates(
 ) -> dict:
     snapshot = (snapshot_date or date.today().strftime("%Y-%m-%d")).strip()
     suggestions = _load_latest_suggestions(limit=max_inputs)
-    market_scan_map = _load_market_scan_inputs(limit_per_market=max(20, int(market_scan_limit)))
+    market_scan_map = _load_market_scan_inputs(
+        limit_per_market=max(20, int(market_scan_limit)),
+        snapshot_date=snapshot,
+    )
+    watchlist_map = _load_watchlist_inputs()
     _persist_market_scan_snapshot(snapshot, market_scan_map)
     holding_keys = _load_holding_keys()
 
     input_map: dict[str, dict] = dict(market_scan_map)
+    for key, seed in watchlist_map.items():
+        if key in input_map:
+            exist_meta = input_map[key].setdefault("meta", {})
+            exist_meta["sources"] = list(
+                dict.fromkeys(
+                    [
+                        *(exist_meta.get("sources") or []),
+                        *((seed.get("meta") or {}).get("sources") or []),
+                    ]
+                )
+            )
+            if input_map[key].get("candidate_source") == "market_scan":
+                input_map[key]["candidate_source"] = "mixed"
+            continue
+        input_map[key] = seed
     for s in suggestions:
         market = _to_market(s.stock_market).value
         symbol = (s.stock_symbol or "").strip()
@@ -1282,7 +1495,10 @@ def refresh_entry_candidates(
             "action_label": (s.action_label or "观望").strip(),
             "signal": (s.signal or "").strip(),
             "reason": (s.reason or "").strip(),
-            "meta": to_jsonable(s.meta or {}),
+            "meta": {
+                **to_jsonable(s.meta or {}),
+                "sources": ["agent"],
+            },
             "suggestion_obj": s,
             "strategy_tags_seed": ["watchlist_agent"],
         }
@@ -1302,9 +1518,33 @@ def refresh_entry_candidates(
                     ),
                     **(seed.get("meta") or {}),
                     "source_mix": ["market_scan", "watchlist"],
+                    "sources": list(
+                        dict.fromkeys(
+                            [
+                                *((base.get("meta") or {}).get("sources") or []),
+                                "agent",
+                            ]
+                        )
+                    ),
                 }
             )
         input_map[key] = seed
+
+    # 我的策略卡命中 → 关注池（对已收集候选做一次批量检查，不联网）
+    playbook_hits = _load_playbook_hit_inputs([item["symbol"] for item in input_map.values()])
+    for key, hit in playbook_hits.items():
+        if key in input_map:
+            base = input_map[key]
+            meta = base.setdefault("meta", {})
+            meta["sources"] = list(dict.fromkeys([*(meta.get("sources") or []), "playbook"]))
+            meta["playbook"] = {
+                "name": (hit.get("meta") or {}).get("playbook_name") or "我的策略",
+                "verdict": (hit.get("meta") or {}).get("verdict") or "",
+            }
+            if base.get("candidate_source") == "market_scan":
+                base["candidate_source"] = "mixed"
+        else:
+            input_map[key] = hit
 
     if not input_map:
         return {"snapshot_date": snapshot, "count": 0, "items": []}
@@ -1478,6 +1718,11 @@ def refresh_entry_candidates(
             threshold = 62 if candidate_source in ("market_scan", "mixed") else 55
             if action in ("buy", "add") and quality >= 90 and score >= threshold:
                 status = "active"
+            row_meta = inp.get("meta") if isinstance(inp.get("meta"), dict) else {}
+            row_sources = [str(item) for item in (row_meta.get("sources") or []) if str(item)]
+            if row_meta.get("fallback") and not [item for item in row_sources if item != "history"]:
+                # 纯历史回补的票不参与「有效候选」，避免旧票冒充今天新扫到的
+                status = "inactive"
 
             row = EntryCandidate(
                 stock_symbol=symbol,

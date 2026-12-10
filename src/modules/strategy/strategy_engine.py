@@ -48,6 +48,15 @@ def _compact_source_meta(meta: dict | None) -> dict:
     if not raw:
         return {}
     out: dict[str, object] = {}
+    sources = raw.get("sources")
+    if isinstance(sources, list):
+        out["sources"] = [str(item) for item in sources if str(item).strip()][:8]
+    if raw.get("fallback"):
+        out["fallback"] = True
+    for detail_key in ("board", "board_code", "board_rank", "limit_up_days", "first_seal_time", "industry", "rank", "playbook"):
+        detail = raw.get(detail_key)
+        if detail not in (None, "", {}, []):
+            out[detail_key] = detail
     for key in (
         "trace_id",
         "context_quality_score",
