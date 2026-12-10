@@ -1738,9 +1738,10 @@ async def lifespan(app):
         auction.register_watch_jobs(dataset_scheduler._scheduler)
         from src.modules.screener.desk_rounds import register as register_desk
         register_desk(dataset_scheduler._scheduler)
-        # 机会中心:16:45 收盘选股(等日线落库与候选池刷新) / 15:05 到期结算
-        from src.modules.opportunity import jobs as opportunity_jobs
-        opportunity_jobs.register_opportunity_jobs(dataset_scheduler._scheduler)
+        # 机会中心(新版)暂停自动任务:页面已回退到旧的系统候选,不再自动建观察单/推送。
+        # 需要恢复时把下面两行放回来即可(代码与接口保留)。
+        # from src.modules.opportunity import jobs as opportunity_jobs
+        # opportunity_jobs.register_opportunity_jobs(dataset_scheduler._scheduler)
         # 指数收盘留存:异动偏离值要扣对应分类指数
         from src.platform.marketdata import index_store
         index_store.register_index_jobs(dataset_scheduler._scheduler)
