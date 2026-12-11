@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import and_, case, func, or_, text
 
 from src.platform.runtime.config import Settings
-from src.platform.marketdata.collectors.discovery_collector import EastMoneyDiscoveryCollector
+from src.platform.marketdata.collectors.discovery_collector import (
+    DEFAULT_DISCOVERY_PROVIDER,
+    EastMoneyDiscoveryCollector,
+)
 from src.platform.marketdata.collectors.kline_collector import KlineCollector
 from src.platform.persistence.json_safe import to_jsonable
 from src.platform.marketdata.marketdata_client import md_stock_data
@@ -87,6 +91,20 @@ SOURCE_QUOTAS: dict[str, int] = {
 
 # 每市场候选上限（去重后）
 MAX_POOL_PER_MARKET = 120
+
+# 来源归类：市场侧与关注侧同时出现才算「融合池」
+MARKET_SIDE_SOURCES = {"turnover", "gainers", "limit_up", "hot_board", "history"}
+WATCH_SIDE_SOURCES = {"watchlist", "holding", "agent", "playbook"}
+
+
+def _source_pool_of(sources: list[str] | None) -> str:
+    """融合池 = 同一只票命中 2 个及以上来源（例如涨停池 ∩ 强势板块、强势板块 ∩ 自选）。"""
+    tags = {str(item) for item in (sources or []) if str(item)}
+    if len(tags) >= 2:
+        return "mixed"
+    if tags & MARKET_SIDE_SOURCES:
+        return "market_scan"
+    return "watchlist"
 
 MARKET_SCAN_SEED_SYMBOLS: dict[str, list[str]] = {
     "CN": [
@@ -193,6 +211,7 @@ def _candidate_sort_key(item: dict) -> tuple[int, float, float]:
     source = str(meta.get("source") or "")
     source_priority = {
         "market_scan": 0,
+        "market_scan_local": 0,
         "market_scan_history": 1,
         "market_scan_seed_universe": 2,
         "market_scan_seed_watchlist": 3,
@@ -766,6 +785,232 @@ def _score_market_scan_candidate(
     return score, evidence[:8]
 
 
+def _derive_decision_cfg(quote: dict | None, kline: dict | None, rules: dict | None = None) -> dict:
+    """可配置版档位判定：规则数值来自 scoring_config。"""
+    from src.modules.strategy import scoring_config
+
+    cfg = rules if isinstance(rules, dict) else scoring_config.load()
+    r = cfg["action_rules"]
+    q = quote or {}
+    k = kline or {}
+    points = 0.0
+    tags: list[str] = []
+    reasons: list[str] = []
+
+    trend = (k.get("trend") or "").strip()
+    if trend == "多头排列":
+        points += float(r["ma_bull"])
+        tags.append("trend_follow")
+        reasons.append("均线多头排列")
+    elif trend == "空头排列":
+        points += float(r["ma_bear"])
+
+    macd = (k.get("macd_cross") or "").strip()
+    if macd == "金叉":
+        points += float(r["macd_golden"])
+        tags.append("macd_golden")
+        reasons.append("MACD金叉")
+    elif macd == "死叉":
+        points += float(r["macd_dead"])
+
+    vol_ratio = _safe_float(k.get("volume_ratio"))
+    if vol_ratio is not None:
+        if vol_ratio >= float(r["volume_up_ratio"]):
+            points += float(r["volume_up"])
+            tags.append("volume_breakout")
+            reasons.append(f"放量({vol_ratio:.1f}x)")
+        elif vol_ratio <= float(r["volume_down_ratio"]):
+            points += float(r["volume_down"])
+
+    pct = _safe_float(q.get("change_pct"))
+    if pct is not None:
+        if float(r["pct_ok_min"]) <= pct <= float(r["pct_ok_max"]):
+            points += float(r["pct_ok"])
+            tags.append("momentum")
+            reasons.append(f"涨幅{pct:+.2f}%")
+        elif pct >= float(r["pct_hot_min"]):
+            points += float(r["pct_hot"])
+        elif pct <= float(r["pct_rebound_max"]):
+            points += float(r["pct_rebound"])
+            tags.append("rebound")
+            reasons.append("短线超跌")
+
+    support = _safe_float(k.get("support_m")) or _safe_float(k.get("support"))
+    last_close = _safe_float(k.get("last_close")) or _safe_float(q.get("current_price"))
+    near = float(r["support_near_pct"]) / 100.0
+    if support and last_close and 0 < support < last_close <= support * (1 + near):
+        points += float(r["support_near"])
+        tags.append("pullback")
+        reasons.append("回踩支撑附近")
+
+    thresholds = cfg["action_thresholds"]
+    action = "watch"
+    action_label = "观望"
+    if points >= float(thresholds["buy"]):
+        action, action_label = "buy", "建仓"
+    elif points >= float(thresholds["add"]):
+        action, action_label = "add", "准备加仓"
+    elif points <= float(thresholds["avoid"]):
+        action, action_label = "avoid", "回避"
+
+    signal = "；".join(_strategy_labels(tags[:3])) if tags else "暂无明确信号"
+    reason = "；".join(reasons[:3]) if reasons else "等待更高确定性信号后介入"
+    return {
+        "action": action,
+        "action_label": action_label,
+        "signal": signal,
+        "reason": reason,
+        "strategy_tags": tags,
+        "points": points,
+    }
+
+
+def _score_candidate_cfg(
+    *,
+    action: str,
+    quote: dict | None,
+    kline: dict | None,
+    strategy_tags: list[str] | None,
+    rules: dict | None = None,
+) -> tuple[float, list[str]]:
+    """可配置版加减项打分：基础分 + 标签 + 涨幅 + 成交额 + 均线。"""
+    from src.modules.strategy import scoring_config
+
+    cfg = rules if isinstance(rules, dict) else scoring_config.load()
+    base = cfg["base_scores"]
+    sr = cfg["score_rules"]
+    score = float(base.get((action or "").strip().lower(), 45.0))
+    evidence: list[str] = []
+    q = quote or {}
+    k = kline or {}
+    tags = strategy_tags or []
+
+    if tags:
+        score += min(float(sr["tag_cap"]), len(tags) * float(sr["tag_each"]))
+        evidence.append("策略信号: " + " / ".join(_strategy_labels(tags[:3])))
+
+    pct = _safe_float(q.get("change_pct"))
+    if pct is not None:
+        if float(sr["pct_ok_min"]) <= pct <= float(sr["pct_ok_max"]):
+            score += float(sr["pct_ok"])
+            evidence.append(f"价格动量({pct:+.2f}%)")
+        elif pct >= float(sr["pct_hot_min"]):
+            score += float(sr["pct_hot"])
+            evidence.append(f"涨幅过热({pct:+.2f}%)")
+
+    turnover = _safe_float(q.get("turnover"))
+    if turnover is not None:
+        if turnover >= float(sr["turnover_high_amount"]):
+            score += float(sr["turnover_high"])
+            evidence.append("成交额高")
+        elif turnover >= float(sr["turnover_mid_amount"]):
+            score += float(sr["turnover_mid"])
+
+    trend = (k.get("trend") or "").strip()
+    if trend == "多头排列":
+        score += float(sr["ma_bull"])
+        evidence.append("均线多头排列")
+    elif trend == "空头排列":
+        score += float(sr["ma_bear"])
+        evidence.append("均线空头排列")
+
+    return _clamp(score, 0.0, 100.0), evidence[:8]
+
+
+def _score_suggestion_cfg(
+    *, action: str, suggestion, quote: dict | None, kline: dict | None, rules: dict | None = None
+) -> tuple[float, list[str]]:
+    """可配置版：自选 / Agent 建议的加减项。"""
+    from src.modules.strategy import scoring_config
+
+    cfg = rules if isinstance(rules, dict) else scoring_config.load()
+    base = cfg["base_scores"]
+    sr = cfg["suggestion_rules"]
+    score = float(base.get((action or "").strip().lower(), 45.0))
+    evidence: list[str] = []
+    q = quote or {}
+    k = kline or {}
+
+    if getattr(suggestion, "signal", None):
+        evidence.append(f"建议信号: {suggestion.signal}")
+    if getattr(suggestion, "reason", None):
+        evidence.append(f"建议依据: {suggestion.reason}")
+
+    pct = _safe_float(q.get("change_pct"))
+    if pct is not None:
+        if float(sr["pct_ok_min"]) <= abs(pct) <= float(sr["pct_ok_max"]):
+            score += float(sr["pct_ok"])
+            evidence.append(f"当日波动适中({pct:+.2f}%)")
+        elif abs(pct) >= float(sr["pct_hot_min"]):
+            score += float(sr["pct_hot"])
+            evidence.append(f"当日波动过大({pct:+.2f}%)")
+
+    trend = (k.get("trend") or "").strip()
+    if trend == "多头排列":
+        score += float(sr["ma_bull"])
+        evidence.append("均线多头排列")
+    elif trend == "空头排列":
+        score += float(sr["ma_bear"])
+        evidence.append("均线空头排列")
+
+    macd = (k.get("macd_cross") or "").strip()
+    if macd == "金叉":
+        score += float(sr["macd_golden"])
+        evidence.append("MACD 金叉")
+    elif macd == "死叉":
+        score += float(sr["macd_dead"])
+        evidence.append("MACD 死叉")
+
+    rsi_status = (k.get("rsi_status") or "").strip()
+    if rsi_status in ("超卖", "偏弱"):
+        score += float(sr["rsi_oversold"])
+        evidence.append(f"RSI {rsi_status}")
+    elif rsi_status == "超买":
+        score += float(sr["rsi_overbought"])
+        evidence.append("RSI 超买")
+
+    kdj_status = (k.get("kdj_status") or "").strip()
+    if "金叉" in kdj_status:
+        score += float(sr["kdj_golden"])
+        evidence.append("KDJ 金叉")
+    elif "死叉" in kdj_status:
+        score += float(sr["kdj_dead"])
+        evidence.append("KDJ 死叉")
+
+    vol_ratio = _safe_float(k.get("volume_ratio"))
+    if vol_ratio is not None:
+        if vol_ratio >= float(sr["volume_high_ratio"]):
+            score += float(sr["volume_high"])
+            evidence.append(f"量比放大({vol_ratio:.1f}x)")
+        elif vol_ratio >= float(sr["volume_mid_ratio"]):
+            score += float(sr["volume_mid"])
+            evidence.append(f"量比温和放大({vol_ratio:.1f}x)")
+
+    meta = getattr(suggestion, "meta", None) or {}
+    quality = _safe_float(meta.get("context_quality_score") if isinstance(meta, dict) else None)
+    if quality is not None:
+        bonus = _clamp((quality - 60.0) / 10.0, float(sr["context_penalty_min"]), float(sr["context_bonus_max"]))
+        score += bonus
+        evidence.append(f"上下文质量分 {quality:.0f}")
+
+    created_at = getattr(suggestion, "created_at", None)
+    if created_at:
+        try:
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=utc_now().tzinfo)
+            hours = (utc_now() - created_at).total_seconds() / 3600.0
+            if hours <= float(sr["fresh_hours"]):
+                score += float(sr["fresh_bonus"])
+                evidence.append("建议新鲜度高(6h内)")
+            elif hours >= float(sr["stale_hours"]):
+                score += float(sr["stale_penalty"])
+                evidence.append("建议时效偏旧(48h+)")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _clamp(score, 0.0, 100.0), evidence[:8]
+
+
 def _load_market_scan_history_inputs(
     *, market: str, limit: int, max_days: int = 7
 ) -> dict[str, dict]:
@@ -1178,13 +1423,92 @@ def _merge_market_scan_seed(
     return added
 
 
+def _load_local_rank_inputs(snapshot: str, *, mode: str, limit: int) -> dict[str, dict]:
+    """用本地日线（daily_bars）算成交额榜/涨幅榜：网络榜单不可达时的兜底。
+
+    口径与榜单一致：成交额榜按当日成交额降序，涨幅榜按相对上一交易日收盘涨幅降序；
+    只取 A 股主板/创业板/科创板，停牌（成交量为 0）不参与。
+    """
+    if limit <= 0:
+        return {}
+    db = SessionLocal()
+    try:
+        day_row = db.execute(
+            text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date <= :day"),
+            {"day": snapshot},
+        ).fetchone()
+        day = str(day_row[0]) if day_row and day_row[0] else ""
+        if not day:
+            return {}
+        prev_row = db.execute(
+            text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day"),
+            {"day": day},
+        ).fetchone()
+        prev = str(prev_row[0]) if prev_row and prev_row[0] else ""
+        if not prev:
+            return {}
+        order = "a.amount" if mode == "turnover" else "(a.close / b.close - 1)"
+        rows = db.execute(
+            text(
+                f"""
+SELECT a.symbol, s.name, a.close, a.volume, a.amount,
+       (a.close / b.close - 1) * 100 AS pct
+FROM daily_bars a
+JOIN daily_bars b ON b.symbol = a.symbol AND b.trade_date = :prev
+LEFT JOIN stocks s ON s.symbol = a.symbol AND s.market = 'CN'
+WHERE a.trade_date = :day AND a.close > 0 AND b.close > 0
+  AND COALESCE(a.volume, 0) > 0
+  AND (a.symbol LIKE '60%' OR a.symbol LIKE '00%' OR a.symbol LIKE '30%' OR a.symbol LIKE '68%')
+ORDER BY {order} DESC
+LIMIT :limit
+"""
+            ),
+            {"day": day, "prev": prev, "limit": max(1, int(limit))},
+        ).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"本地榜单计算失败({mode}): {exc}")
+        return {}
+    finally:
+        db.close()
+
+    out: dict[str, dict] = {}
+    for rank, (symbol, name, close, volume, amount, pct) in enumerate(rows, start=1):
+        out[f"CN:{symbol}"] = _make_seed(
+            symbol=str(symbol),
+            market="CN",
+            name=str(name or symbol),
+            sources=[mode],
+            source_agent="local_bars",
+            quote={
+                "current_price": float(close) if close else None,
+                "change_pct": float(pct) if pct is not None else None,
+                "turnover": float(amount) if amount else None,
+                "volume": float(volume) if volume else None,
+            },
+            meta={"provider": "local_bars", "local": True, "rank": rank, "source": "market_scan_local"},
+        )
+    return out
+
+
 def _load_market_scan_inputs(
     limit_per_market: int = 60, *, snapshot_date: str | None = None
 ) -> dict[str, dict]:
-    """市场类候选：榜单按来源配额采集，再并入涨停池/强势板块；历史只做兜底且打标。"""
-    collector = EastMoneyDiscoveryCollector(
-        proxy=_resolve_market_scan_proxy(),
-    )
+    """市场类候选：榜单按来源配额采集，再并入涨停池/强势板块；历史只做兜底且打标。
+
+    push2(push2delay) 在部分网络出口会被断开，这里按 provider 链依次尝试：
+    ``eastmoney`` → ``eastmoney_bkzj``（data.eastmoney.com），可用环境变量
+    ``PANWATCH_DISCOVERY_PROVIDER`` 指定优先使用的 provider。
+    """
+    proxy = _resolve_market_scan_proxy()
+    provider_chain: list[str] = []
+    preferred = (os.getenv("PANWATCH_DISCOVERY_PROVIDER") or "").strip()
+    if preferred:
+        provider_chain.append(preferred)
+    provider_chain += [DEFAULT_DISCOVERY_PROVIDER, "eastmoney_bkzj"]
+    collectors = [
+        (name, EastMoneyDiscoveryCollector(proxy=proxy, provider=name))
+        for name in dict.fromkeys(provider_chain)
+    ]
     snapshot = (snapshot_date or date.today().strftime("%Y-%m-%d")).strip()
     result: dict[str, dict] = {}
     safe_limit = max(20, min(int(limit_per_market), MAX_POOL_PER_MARKET))
@@ -1194,17 +1518,23 @@ def _load_market_scan_inputs(
         for mode in ("turnover", "gainers"):
             quota = SOURCE_QUOTAS.get(mode, 30)
             taken = 0
-            try:
-                rows = _run_async(
-                    collector.fetch_hot_stocks(
-                        market=market,
-                        mode=mode,
-                        limit=max(quota, 20),
+            rows: list = []
+            used_provider = ""
+            for name, collector in collectors:
+                try:
+                    rows = _run_async(
+                        collector.fetch_hot_stocks(
+                            market=market,
+                            mode=mode,
+                            limit=max(quota, 20),
+                        )
                     )
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"市场扫描{mode}榜失败({market}): {exc}")
-                rows = []
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"市场扫描{mode}榜失败({market}/{name}): {exc}")
+                    rows = []
+                if rows:
+                    used_provider = name
+                    break
             for row in rows or []:
                 if taken >= quota:
                     break
@@ -1235,7 +1565,33 @@ def _load_market_scan_inputs(
                     sources=[mode],
                     source_agent="market_scan",
                     quote=quote,
+                    meta={"provider": used_provider} if used_provider else None,
                 )
+
+        # 本地日线补足：网络榜单给不够配额时，用 daily_bars 自己算成交额/涨幅榜补齐
+        if market == "CN":
+            for mode in ("turnover", "gainers"):
+                quota = SOURCE_QUOTAS.get(mode, 30)
+                existing = sum(
+                    1
+                    for item in result.values()
+                    if mode in ((item.get("meta") or {}).get("sources") or [])
+                )
+                need = max(0, quota - existing)
+                if need <= 0:
+                    continue
+                local_map = _load_local_rank_inputs(snapshot, mode=mode, limit=max(quota, need))
+                picked = {key: value for key, value in local_map.items() if key not in result}
+                for key in list(picked)[need:]:
+                    picked.pop(key)
+                if picked:
+                    _merge_market_scan_seed(
+                        result,
+                        picked,
+                        market=market,
+                        limit_per_market=MAX_POOL_PER_MARKET,
+                    )
+                    logger.info("市场扫描%s榜用本地日线补足: added=%s", mode, len(picked))
 
         # A 股额外并入涨停池与强势板块成分股（港股/美股不适用）
         if market == "CN":
@@ -1247,7 +1603,7 @@ def _load_market_scan_inputs(
                     result,
                     extra_map,
                     market=market,
-                    limit_per_market=safe_limit,
+                    limit_per_market=MAX_POOL_PER_MARKET,
                 )
 
         market_count = len([k for k in result if k.startswith(f"{market}:")])
@@ -1549,6 +1905,11 @@ def refresh_entry_candidates(
     if not input_map:
         return {"snapshot_date": snapshot, "count": 0, "items": []}
 
+    # 按来源重新归类：市场侧 + 关注侧同时命中才算「融合池」
+    for item in input_map.values():
+        meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+        item["candidate_source"] = _source_pool_of(meta.get("sources") or [])
+
     key_set = set(input_map.keys())
     by_market: dict[MarketCode, list[str]] = {}
     for key in key_set:
@@ -1619,6 +1980,10 @@ def refresh_entry_candidates(
             EntryCandidate.snapshot_date == snapshot
         ).delete(synchronize_session=False)
 
+        from src.modules.strategy import scoring_config
+
+        scoring = scoring_config.load()
+
         for key, inp in input_map.items():
             market, symbol = key.split(":", 1)
             quote = dict(quotes.get(key, {}) or {})
@@ -1641,11 +2006,12 @@ def refresh_entry_candidates(
                 action_label = (inp.get("action_label") or "观望").strip()
                 signal = (inp.get("signal") or "").strip()
                 reason = (inp.get("reason") or "").strip()
-                score, evidence = _score_suggestion(
+                score, evidence = _score_suggestion_cfg(
                     action=action,
                     suggestion=suggestion_obj,
                     quote=quote,
                     kline=kline,
+                    rules=scoring,
                 )
                 if (kline.get("trend") or "").strip() == "多头排列":
                     strategy_tags.append("trend_follow")
@@ -1655,8 +2021,8 @@ def refresh_entry_candidates(
                     strategy_tags.append("volume_breakout")
             else:
                 seeded_action = (inp.get("action") or "").strip().lower()
-                decision = _derive_market_scan_decision(quote=quote, kline=kline)
-                if seeded_action in ACTION_BASE_SCORE:
+                decision = _derive_decision_cfg(quote=quote, kline=kline, rules=scoring)
+                if seeded_action in scoring["base_scores"]:
                     action = seeded_action
                     action_label = (inp.get("action_label") or decision.get("action_label") or "观望").strip()
                     signal = (inp.get("signal") or decision.get("signal") or "").strip()
@@ -1680,11 +2046,12 @@ def refresh_entry_candidates(
                     signal = decision["signal"]
                     reason = decision["reason"]
                     strategy_tags = list(decision.get("strategy_tags") or [])
-                score, evidence = _score_market_scan_candidate(
+                score, evidence = _score_candidate_cfg(
                     action=action,
                     quote=quote,
                     kline=kline,
                     strategy_tags=strategy_tags,
+                    rules=scoring,
                 )
 
             if is_holding and action == "buy":
@@ -1715,8 +2082,17 @@ def refresh_entry_candidates(
             confidence = round(score / 100.0, 3)
 
             status = "inactive"
-            threshold = 62 if candidate_source in ("market_scan", "mixed") else 55
-            if action in ("buy", "add") and quality >= 90 and score >= threshold:
+            validity = scoring["validity"]
+            threshold = float(
+                validity["market_min_score"]
+                if candidate_source in ("market_scan", "mixed")
+                else validity["watch_min_score"]
+            )
+            if (
+                action in set(validity["actions"])
+                and quality >= int(validity["min_plan_quality"])
+                and score >= threshold
+            ):
                 status = "active"
             row_meta = inp.get("meta") if isinstance(inp.get("meta"), dict) else {}
             row_sources = [str(item) for item in (row_meta.get("sources") or []) if str(item)]

@@ -66,6 +66,41 @@ class _BrokenCollector:
         raise RuntimeError("network down")
 
 
+def test_discovery_falls_back_to_bkzj_provider(monkeypatch):
+    from types import SimpleNamespace
+
+    class _ProviderCollector:
+        def __init__(self, *, proxy=None, provider="eastmoney"):
+            self.provider = provider
+
+        async def fetch_hot_stocks(self, *, market, mode, limit):
+            if self.provider == "eastmoney":
+                raise RuntimeError("push2 disconnected")
+            if market != "CN":
+                return []
+            return [
+                SimpleNamespace(
+                    symbol="600000",
+                    name="浦发银行",
+                    price=10.0,
+                    change_pct=2.5,
+                    turnover=1e9,
+                    volume=1e6,
+                )
+            ]
+
+    monkeypatch.setattr(ec, "EastMoneyDiscoveryCollector", _ProviderCollector)
+    monkeypatch.setattr(ec, "_load_limit_up_inputs", lambda snapshot: {})
+    monkeypatch.setattr(ec, "_load_hot_board_inputs", lambda snapshot: {})
+    monkeypatch.setattr(ec, "_load_market_scan_history_inputs", lambda **kwargs: {})
+
+    result = ec._load_market_scan_inputs(limit_per_market=20, snapshot_date="2026-12-10")
+
+    assert "CN:600000" in result
+    assert result["CN:600000"]["meta"]["provider"] == "eastmoney_bkzj"
+    assert "gainers" in result["CN:600000"]["meta"]["sources"]
+
+
 def test_market_scan_marks_history_fallback_and_drops_seed_symbols(monkeypatch):
     monkeypatch.setattr(ec, "EastMoneyDiscoveryCollector", _BrokenCollector)
     monkeypatch.setattr(ec, "_load_limit_up_inputs", lambda snapshot: {})

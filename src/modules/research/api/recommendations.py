@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import logging
 import threading
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from src.modules.strategy.entry_candidates import (
@@ -274,6 +274,42 @@ def get_strategy_risk_snapshots(
         market=market,
         limit=limit,
     )
+
+
+@router.get("/scoring-config")
+def get_scoring_config():
+    """机会打分规则：档位规则、加减项、有效门槛。"""
+    from src.modules.strategy import scoring_config
+
+    return {
+        "config": scoring_config.load(),
+        "defaults": scoring_config.DEFAULT_CONFIG,
+        "labels": {
+            "base_scores": "动作基础分",
+            "action_rules": "档位判定规则",
+            "action_thresholds": "档位阈值",
+            "score_rules": "加减项规则",
+            "suggestion_rules": "自选/Agent 加减项",
+            "validity": "有效候选门槛",
+        },
+    }
+
+
+@router.put("/scoring-config")
+def update_scoring_config(payload: dict):
+    from src.modules.strategy import scoring_config
+
+    try:
+        return {"config": scoring_config.save(payload)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/scoring-config/reset")
+def reset_scoring_config():
+    from src.modules.strategy import scoring_config
+
+    return {"config": scoring_config.reset()}
 
 
 @router.get("/strategy-factors/{signal_run_id}")
