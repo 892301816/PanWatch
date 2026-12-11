@@ -19,8 +19,8 @@ export interface IntradayResponse {
 const WIDTH = 600
 const HEIGHT = 216
 const PRICE_TOP = 10
-const PRICE_BOTTOM = 164
-const VOLUME_TOP = 180
+const PRICE_BOTTOM = 160
+const VOLUME_TOP = 172
 const UP = '#fb5c70'
 const DOWN = '#2ab889'
 const AVERAGE = '#e9ac49'
@@ -88,10 +88,11 @@ function chartData(data: IntradayResponse) {
   const levels = [center + span, center + span / 2, center, center - span / 2, center - span]
   return {
     points: chartPoints, prev, center, levels, priceY, timeTicks,
-    barWidth: Math.max(1, Math.min(5, WIDTH / minutes * 0.75)),
+    barWidth: Math.max(3, Math.min(8, WIDTH / minutes * 1.1)),
     digits: span < 0.02 ? 3 : 2,
     pricePath: linePath(chartPoints),
     averagePath: linePath(chartPoints.map(point => ({ x: point.x, y: point.averageY }))),
+    maxVolume,
   }
 }
 
@@ -128,7 +129,7 @@ export default function StockIntradayChart({ data, formatAmount }: { data: Intra
       </div>
       <time className="whitespace-nowrap font-medium tabular-nums">{selectedIndex < 0 ? '最新 ' : ''}{timeLabel(current.time)}</time>
     </div>
-    <dl className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-border/60 bg-accent/15 px-2.5 py-2 text-xs tabular-nums">
+    <dl className="grid grid-cols-2 gap-x-3 gap-y-1 px-0.5 text-[11px] tabular-nums sm:flex sm:flex-wrap sm:gap-x-4 sm:gap-y-1.5 sm:text-xs">
       {values.map(([label, value]) => <div className="flex items-baseline gap-1.5 whitespace-nowrap" key={label}>
         <dt className="text-muted-foreground">{label}</dt>
         <dd className="font-medium" style={label === '涨跌幅' && change ? { color: change < 0 ? DOWN : UP } : undefined}>{value}</dd>
@@ -137,9 +138,9 @@ export default function StockIntradayChart({ data, formatAmount }: { data: Intra
     <div className={`grid min-w-0 flex-1 gap-x-1.5 ${prev == null ? 'grid-cols-[auto_minmax(0,1fr)]' : 'grid-cols-[auto_minmax(0,1fr)_auto]'}`}>
       <div aria-hidden="true" className="relative min-w-[2.1rem] text-right text-[10px] tabular-nums text-muted-foreground">
         {levels.map(level => <span key={level} className="absolute right-0 -translate-y-1/2 whitespace-nowrap" style={{ top: `${priceY(level) / HEIGHT * 100}%` }}>{displayPrice(level, digits)}</span>)}
-        <span className="absolute bottom-2 right-0 whitespace-nowrap">成交量</span>
+        <span className="absolute right-0 -translate-y-1/2 whitespace-nowrap text-[9px] leading-none" style={{ top: `${VOLUME_TOP / HEIGHT * 100}%` }}>成交量</span>
       </div>
-      <div className="relative min-h-[192px] rounded-sm bg-accent/10 sm:min-h-[218px]">
+      <div className="relative h-[200px] w-full rounded-sm bg-accent/5 sm:h-[228px]">
         <svg
           className="absolute inset-0 h-full w-full touch-pan-y rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
@@ -169,10 +170,10 @@ export default function StockIntradayChart({ data, formatAmount }: { data: Intra
           }}
         >
           <g aria-hidden="true">
-            {levels.map(level => <line key={level} x2={WIDTH} y1={priceY(level)} y2={priceY(level)} stroke={prev != null && level === center ? 'hsl(var(--muted-foreground) / .7)' : 'hsl(var(--border))'} strokeDasharray={prev != null && level === center ? '4 4' : undefined} vectorEffect="non-scaling-stroke" />)}
-            {timeTicks.map(tick => <line key={tick.x} x1={tick.x} x2={tick.x} y1={PRICE_TOP} y2={HEIGHT} stroke="hsl(var(--border))" vectorEffect="non-scaling-stroke" />)}
-            <line y1={VOLUME_TOP - 3} y2={VOLUME_TOP - 3} x2={WIDTH} stroke="hsl(var(--border))" vectorEffect="non-scaling-stroke" />
-            {points.map((point, index) => <rect key={`${point.time}-${index}`} x={point.x - barWidth / 2} width={barWidth} y={HEIGHT - point.volumeHeight} height={point.volumeHeight} fill={point.price < (points[index - 1]?.price ?? prev ?? point.price) ? DOWN : UP} opacity={index === selectedIndex ? .9 : .45} />)}
+            {levels.map(level => <line key={level} x2={WIDTH} y1={priceY(level)} y2={priceY(level)} stroke={prev != null && level === center ? 'hsl(var(--muted-foreground) / .55)' : 'hsl(var(--border) / .45)'} strokeDasharray={prev != null && level === center ? '4 4' : undefined} vectorEffect="non-scaling-stroke" />)}
+            {timeTicks.map(tick => <line key={tick.x} x1={tick.x} x2={tick.x} y1={PRICE_TOP} y2={HEIGHT} stroke="hsl(var(--border) / .35)" vectorEffect="non-scaling-stroke" />)}
+            <line y1={VOLUME_TOP - 3} y2={VOLUME_TOP - 3} x2={WIDTH} stroke="hsl(var(--border) / .5)" vectorEffect="non-scaling-stroke" />
+            {points.map((point, index) => <rect key={`${point.time}-${index}`} x={point.x - barWidth / 2} width={barWidth} y={HEIGHT - point.volumeHeight} height={Math.max(1.5, point.volumeHeight)} fill={point.price < (points[index - 1]?.price ?? prev ?? point.price) ? DOWN : UP} opacity={index === selectedIndex ? .95 : .6} />)}
             <path d={averagePath} stroke={AVERAGE} strokeWidth={1.3} strokeDasharray="5 3" fill="none" vectorEffect="non-scaling-stroke" />
             <path d={pricePath} stroke={lineColor} strokeWidth={1.7} strokeLinejoin="round" fill="none" vectorEffect="non-scaling-stroke" />
             {selectedIndex >= 0 && <line x1={current.x} x2={current.x} y1={PRICE_TOP} y2={HEIGHT} stroke="hsl(var(--muted-foreground))" strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />}
