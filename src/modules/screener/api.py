@@ -586,6 +586,48 @@ def get_auction(date: str | None = Query(default=None, description="YYYY-MM-DD")
     }
 
 
+@router.post("/auction/backfill")
+def post_auction_backfill(
+    date: str | None = Query(default=None),
+    symbols: str | None = Query(default=None, description="逗号分隔；不传则用当日候选范围"),
+):
+    """盘后补抓某日竞价（近 5 个交易日内有效）。"""
+    day = date or snapshot.latest_trade_date().isoformat()
+    wanted = (
+        [item.strip() for item in str(symbols).split(",") if item.strip()]
+        if symbols
+        else None
+    )
+    rows = auction.backfill(day, symbols=wanted)
+    return {"trade_date": day, "backfilled": len(rows)}
+
+
+@router.get("/auction/history")
+def get_auction_history(
+    symbols: str = Query(description="逗号分隔的股票代码"),
+    days: int = Query(default=10, ge=1, le=60),
+    date: str | None = Query(default=None, description="截止日期 YYYY-MM-DD"),
+):
+    """近 N 日竞价快照（竞价量柱用）。每天 9:25 采集后落本地库，历史随天数累积。"""
+    wanted = [item.strip() for item in str(symbols or "").split(",") if item.strip()][:40]
+    return {
+        "days": days,
+        "items": auction.history(wanted, days=days, end=date),
+    }
+
+
+@router.post("/auction/capture")
+def post_auction_capture(date: str | None = Query(default=None)):
+    """手动补抓当日竞价快照（仅在 09:25–09:30 之间有效）。"""
+    day = date or snapshot.latest_trade_date().isoformat()
+    rows = auction.capture(day)
+    return {
+        "trade_date": day,
+        "captured": len(rows),
+        "note": "集合竞价只在 09:25–09:30 之间可抓；其它时间返回 0",
+    }
+
+
 @router.get("/candidates")
 def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-DD")):
     """盘后候选池：一进二 / 二进三 / 弱转强观察（附竞价数据）。"""

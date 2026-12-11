@@ -168,6 +168,198 @@ def capture(trade_date: str, *, store: bool = True) -> list[dict]:
     return rows
 
 
+def _secid(symbol: str) -> str:
+    """东财 secid：沪市 1.，深市/北交所 0.。"""
+    code = str(symbol).strip()
+    for prefix in ("sz", "sh", "bj"):
+        if code.startswith(prefix):
+            code = code[2:]
+            break
+    market = "1" if code.startswith(("6", "9", "5")) else "0"
+    return f"{market}.{code}"
+
+
+_TRENDS_API = "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
+
+
+def fetch_auction_from_trends(symbols: list[str], trade_date: str, *, ndays: int = 5, timeout: float = 10.0) -> list[dict]:
+    """盘后用东财分时补抓集合竞价（09:25 那一点即竞价成交）。
+
+    分时接口保留最近 5 个交易日的逐分钟数据，所以能补当天/最近几天的竞价；
+    更早的日期第三方已不提供，只能靠当时的本地快照。
+    """
+    from src.platform.persistence.database import SessionLocal
+    from sqlalchemy import text as _text
+
+    wanted = [str(item).strip() for item in symbols if str(item).strip()]
+    if not wanted:
+        return []
+    day_key = trade_date.replace("-", "")
+
+    db = SessionLocal()
+    try:
+        prev_row = db.execute(
+            _text(
+                "SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day"
+            ),
+            {"day": trade_date},
+        ).fetchone()
+        prev_day = str(prev_row[0]) if prev_row and prev_row[0] else ""
+        prev_close_map: dict[str, float] = {}
+        if prev_day:
+            rows = db.execute(
+                _text("SELECT symbol, close FROM daily_bars WHERE trade_date = :day AND close > 0"),
+                {"day": prev_day},
+            ).fetchall()
+            prev_close_map = {str(symbol): float(close) for symbol, close in rows}
+    finally:
+        db.close()
+
+    out: list[dict] = []
+    for symbol in dict.fromkeys(wanted):
+        try:
+            resp = httpx.get(
+                _TRENDS_API,
+                params={
+                    "secid": _secid(symbol),
+                    "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                    "ndays": max(1, min(int(ndays), 5)),
+                    "iscr": 0,
+                    "iscca": 0,
+                },
+                timeout=timeout,
+            )
+            payload = resp.json() or {}
+            data = payload.get("data") or {}
+            trends = data.get("trends") or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[竞价] 分时补抓失败 %s: %s", symbol, exc)
+            continue
+        for line in trends:
+            parts = str(line).split(",")
+            if len(parts) < 7:
+                continue
+            stamp = parts[0]
+            if not stamp.startswith(f"{trade_date} 09:25") and not stamp.startswith(f"{day_key}0925"):
+                continue
+            try:
+                price = float(parts[2])
+                volume = float(parts[5])
+                amount = float(parts[6])
+            except (TypeError, ValueError):
+                continue
+            prev_close = prev_close_map.get(symbol) or data.get("preClose")
+            try:
+                prev_close = float(prev_close) if prev_close else None
+            except (TypeError, ValueError):
+                prev_close = None
+            out.append(
+                {
+                    "symbol": symbol,
+                    "name": str(data.get("name") or ""),
+                    "prev_close": prev_close,
+                    "open_price": price,
+                    "volume": volume,
+                    "amount": amount,
+                    "pct": round((price / prev_close - 1) * 100, 2) if prev_close else None,
+                }
+            )
+            break
+    return out
+
+
+_DETAIL_API = "https://stock.gtimg.cn/data/index.php"
+
+
+def fetch_auction_from_detail(symbols: list[str], trade_date: str, *, timeout: float = 10.0) -> list[dict]:
+    """用腾讯逐笔成交明细补抓当日竞价：当天第一条 09:25 成交即集合竞价。
+
+    逐笔明细只保留当天，所以只能补「今天」；昨天及更早需要当时的快照或东财分时。
+    """
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    if trade_date != today:
+        return []
+
+    from sqlalchemy import text as _text
+
+    db = SessionLocal()
+    try:
+        prev_row = db.execute(
+            _text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day"),
+            {"day": trade_date},
+        ).fetchone()
+        prev_day = str(prev_row[0]) if prev_row and prev_row[0] else ""
+        prev_close_map: dict[str, float] = {}
+        if prev_day:
+            rows = db.execute(
+                _text("SELECT symbol, close FROM daily_bars WHERE trade_date = :day AND close > 0"),
+                {"day": prev_day},
+            ).fetchall()
+            prev_close_map = {str(symbol): float(close) for symbol, close in rows}
+    finally:
+        db.close()
+
+    out: list[dict] = []
+    for symbol in dict.fromkeys(str(item).strip() for item in symbols if str(item).strip()):
+        try:
+            resp = httpx.get(
+                _DETAIL_API,
+                params={"appn": "detail", "action": "data", "c": _quote_key(symbol), "p": 0},
+                timeout=timeout,
+            )
+            resp.encoding = "gbk"
+            body = resp.text.split("=", 1)[1].strip().strip('"')
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[竞价] 逐笔补抓失败 %s: %s", symbol, exc)
+            continue
+        parts = body.split("|")[0].split("/")
+        if len(parts) < 7 or not parts[1].startswith("09:25"):
+            continue
+        try:
+            price = float(parts[2])
+            volume = float(parts[4])
+            amount = float(parts[5])
+        except (TypeError, ValueError):
+            continue
+        prev_close = prev_close_map.get(symbol)
+        out.append(
+            {
+                "symbol": symbol,
+                "name": "",
+                "prev_close": prev_close,
+                "open_price": price,
+                "volume": volume,
+                "amount": amount,
+                "pct": round((price / prev_close - 1) * 100, 2) if prev_close else None,
+            }
+        )
+    return out
+
+
+def backfill(trade_date: str, *, symbols: list[str] | None = None) -> list[dict]:
+    """盘后补抓某日竞价并落库：先试东财分时（近 5 日），再试腾讯逐笔（当天）。"""
+    target = [str(item).strip() for item in (symbols or []) if str(item).strip()]
+    if not target:
+        target = candidate_symbols(trade_date)
+    rows = fetch_auction_from_trends(target, trade_date)
+    if not rows:
+        rows = fetch_auction_from_detail(target, trade_date)
+    if rows:
+        with SessionLocal.begin() as db:
+            for row in rows:
+                values = dict(row)
+                values.update(trade_date=trade_date, fetched_at="backfill")
+                stmt = insert(AuctionSnapshot).values(**values)
+                db.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=["trade_date", "symbol"],
+                        set_={k: stmt.excluded[k] for k in values if k not in ("trade_date", "symbol")},
+                    )
+                )
+    return rows
+
+
 def snapshot_map(trade_date: str) -> dict[str, dict]:
     """读取当日竞价快照 → {symbol: row}。"""
     db = SessionLocal()
@@ -189,6 +381,49 @@ def snapshot_map(trade_date: str) -> dict[str, dict]:
         return out
     finally:
         db.close()
+
+
+def history(symbols: list[str], *, days: int = 10, end: str | None = None) -> dict[str, list[dict]]:
+    """近 N 个交易日的竞价快照（本地库，按日期升序）。
+
+    每天 9:25 采集后即落本地，所以历史会随时间自然积累；早于首次部署的日期没有数据。
+    """
+    wanted = [str(item).strip() for item in symbols if str(item).strip()][:60]
+    if not wanted:
+        return {}
+    limit_days = max(1, min(int(days or 10), 60))
+    db = SessionLocal()
+    try:
+        query = db.query(AuctionSnapshot).filter(AuctionSnapshot.symbol.in_(wanted))
+        if end:
+            query = query.filter(AuctionSnapshot.trade_date <= str(end))
+        rows = (
+            query.order_by(AuctionSnapshot.trade_date.desc())
+            .limit(len(wanted) * limit_days * 2)
+            .all()
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[竞价] 读取历史失败: %s", exc)
+        return {}
+    finally:
+        db.close()
+
+    out: dict[str, list[dict]] = {}
+    for row in reversed(rows):
+        bucket = out.setdefault(str(row.symbol), [])
+        if len(bucket) >= limit_days:
+            bucket.pop(0)
+        bucket.append(
+            {
+                "trade_date": row.trade_date,
+                "volume": row.volume,
+                "amount": row.amount,
+                "pct": row.pct,
+                "open_price": row.open_price,
+                "fetched_at": row.fetched_at,
+            }
+        )
+    return out
 
 
 def register_auction_jobs(scheduler) -> None:
@@ -223,6 +458,30 @@ def register_auction_jobs(scheduler) -> None:
             misfire_grace_time=120,
         )
     logger.info("[竞价] 9:25 抓取任务已注册（3 次）")
+
+    def _backfill() -> None:
+        try:
+            from src.modules.screener.snapshot import latest_trade_date
+
+            day = latest_trade_date().isoformat()
+            if len(snapshot_map(day)) >= 5:
+                return
+            rows = backfill(day)
+            logger.info("[竞价] 盘后补抓 %s：%d 只", day, len(rows))
+        except Exception:  # noqa: BLE001
+            logger.exception("[竞价] 盘后补抓失败")
+
+    job_id = "auction_backfill"
+    if scheduler.get_job(job_id):
+        scheduler.remove_job(job_id)
+    scheduler.add_job(
+        _backfill,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=35, timezone="Asia/Shanghai"),
+        id=job_id,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    logger.info("[竞价] 盘后补抓任务已注册 15:35")
 
 def register_candidate_jobs(scheduler) -> None:
     """收盘后刷新候选池缓存（一进二/二进三/弱转强观察）。"""
