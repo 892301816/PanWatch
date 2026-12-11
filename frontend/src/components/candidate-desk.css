@@ -202,3 +202,12 @@
   .cd-list, .cd-stock-list { overflow: visible; }
   .cd-track-row { grid-template-columns: 1fr; gap: 6px; }
 }
+
+.cd-auction-bars{display:inline-flex;align-items:flex-end;gap:2px;height:24px}
+.cd-auction-bars i{display:block;width:4px;border-radius:1px;background:#8b8f98;opacity:.55}
+.cd-auction-bars i.up{background:#e5484d;opacity:.9}
+.cd-auction-bars i.down{background:#2f9e44;opacity:.9}
+.cd-auction-bars i.flat{background:#8b8f98;opacity:.6}
+.cd-auction-empty{font-size:11px;color:var(--muted-foreground,#8b8f98)}
+
+.cd-auction-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 8px;font-size:11px;color:var(--muted-foreground,#8b8f98)}

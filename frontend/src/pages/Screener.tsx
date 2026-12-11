@@ -1,4 +1,5 @@
 import CandidateDesk, { type CandidateTarget } from '@/components/CandidateDesk'
+import CandidatePoolFlow from '@/components/CandidatePoolFlow'
 import BoardPrefsControl from '@/components/BoardPrefsControl'
 import StockQuickSearch from '@/components/StockQuickSearch'
 import CandidateTracking from '@/components/CandidateTracking'
@@ -853,6 +854,7 @@ export default function ScreenerPage() {
               {lastSentimentPoint && <SentimentTrend history={sentimentHistory?.points} current={{ trade_date: lastSentimentPoint.trade_date, available: false }} />}
             </section>
           )}
+      <CandidatePoolFlow />
       {/* 顶部 */}
       <div className="card p-3">
         <div className="flex flex-wrap items-center gap-2">

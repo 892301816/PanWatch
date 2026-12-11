@@ -13,6 +13,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { useLocalStorage } from '@/lib/utils'
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import FactorWeightsPanel from '@/components/FactorWeightsPanel'
+import OpportunityFlow from '@/components/OpportunityFlow'
+import ScoringSettingsDialog from '@/components/ScoringSettingsDialog'
 import SignalScoreShareCard from '@/components/SignalScoreShareCard'
 
 type SourceFilter =
@@ -45,11 +47,14 @@ const SOURCE_LABELS: Record<string, string> = {
   gainers: '涨幅榜',
   limit_up: '涨停池',
   hot_board: '强势板块',
-  watchlist: '自选',
+  watchlist: '关注池',
   holding: '持仓',
   agent: 'Agent建议',
   playbook: '我的策略命中',
   history: '历史回补',
+  market_scan: '市场池',
+  mixed: '融合池',
+  all: '全部来源',
 }
 
 const CUSTOM_SOURCES: SourceFilter[] = ['limit_up', 'hot_board', 'playbook', 'history']
@@ -263,6 +268,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
   const loadSequence = useRef(0)
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [scoringOpen, setScoringOpen] = useState(false)
   const [error, setError] = useState('')
   const [items, setItems] = useState<StrategySignalItem[]>([])
   const [stats, setStats] = useState<StrategyStatsResponse | null>(null)
@@ -271,6 +277,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
 
   const [market, setMarket] = useLocalStorage<'ALL' | 'CN' | 'HK' | 'US'>('panwatch_opportunities_market_v3', DEFAULT_FILTERS.market)
   const [source, setSource] = useLocalStorage<SourceFilter>('panwatch_opportunities_source_v3', DEFAULT_FILTERS.source)
+  const [signalStatus, setSignalStatus] = useLocalStorage<'active' | 'all'>('panwatch_opportunities_status_v1', 'active')
   const [holding, setHolding] = useLocalStorage<HoldingFilter>('panwatch_opportunities_holding_v3', DEFAULT_FILTERS.holding)
   const [strategy, setStrategy] = useLocalStorage('panwatch_opportunities_strategy_v3', DEFAULT_FILTERS.strategy)
   const [risk, setRisk] = useLocalStorage<RiskFilter>('panwatch_opportunities_risk_v3', DEFAULT_FILTERS.risk)
@@ -333,7 +340,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
           ? 'all'
           : (source as 'market_scan' | 'watchlist' | 'mixed')
       const req = {
-        status: 'active' as const,
+        status: signalStatus,
         source_pool: sourcePoolParam,
         holding,
         market: market === 'ALL' ? '' : market,
@@ -341,7 +348,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
         risk_level: risk,
         min_score: Number(minScore) || 0,
         limit: 120,
-        include_payload: false,
+        include_payload: true,
       }
       let data: Awaited<ReturnType<typeof recommendationsApi.listStrategySignals>>
       try {
@@ -392,7 +399,7 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
     } finally {
       if (seq === loadSequence.current) setLoading(false)
     }
-  }, [holding, market, minScore, risk, source, strategy])
+  }, [holding, market, minScore, risk, source, strategy, signalStatus])
 
   useEffect(() => {
     load()
@@ -579,6 +586,9 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
         </div>
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-muted-foreground">{snapshotDate || '最新快照'}</span>
+          <Button variant="ghost" size="sm" className="h-8 text-[12px]" onClick={() => setScoringOpen(true)}>
+            打分设置
+          </Button>
           <Button
             variant="secondary"
             size="sm"
@@ -591,6 +601,8 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
           </Button>
         </div>
       </div>
+
+      <OpportunityFlow />
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
         <div className="card p-3">
@@ -627,9 +639,10 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
         <span className="text-muted-foreground">本期候选来源：</span>
         {(() => {
           const counts = new Map<string, number>()
-          for (const group of groupedItems) {
-            const tags = group.sources.length ? group.sources : [group.primary.source_pool || 'unknown']
-            for (const tag of tags) counts.set(tag, (counts.get(tag) || 0) + 1)
+          for (const item of items) {
+            const tags = sourcesOf(item)
+            const list = tags.length ? tags : [item.source_pool || 'unknown']
+            for (const tag of list) counts.set(tag, (counts.get(tag) || 0) + 1)
           }
           if (!counts.size) return <span className="text-muted-foreground">暂无数据</span>
           return [...counts.entries()]
@@ -644,6 +657,23 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
           <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400">含历史回补</span>
         )}
       </div>
+
+      {items.length > 0 && !items.some((item) => sourcesOf(item).length > 0) && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+          <span>
+            当前快照是旧版生成的，还没有来源标签：涨停池 / 强势板块 / 我的策略命中 / 历史回补 需要重新扫描后才会出现。
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            className="h-7 text-[11px]"
+            disabled={refreshing}
+            onClick={handleRefresh}
+          >
+            重新扫描
+          </Button>
+        </div>
+      )}
 
       {(factorStats || constraintStats) && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
@@ -714,6 +744,13 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
               <SelectItem value="hot_board">强势板块</SelectItem>
               <SelectItem value="playbook">我的策略命中</SelectItem>
               <SelectItem value="history">历史回补</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select value={signalStatus} onValueChange={(v) => setSignalStatus(v as 'active' | 'all')}>
+            <SelectTrigger className="h-8 text-[12px]"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="active">只看有效机会</SelectItem>
+              <SelectItem value="all">全部（含观察）</SelectItem>
             </SelectContent>
           </Select>
           <Select value={holding} onValueChange={(v) => setHolding(v as HoldingFilter)}>
@@ -916,7 +953,20 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
       </div>
 
       {!loading && groupedItems.length === 0 && (
-        <div className="card p-8 text-center text-[12px] text-muted-foreground mt-4">暂无满足条件的机会</div>
+        <div className="card p-8 text-center text-[12px] text-muted-foreground mt-4">
+          {CUSTOM_SOURCES.includes(source) ? (
+            <>
+              没有带「{SOURCE_LABELS[source] || source}」标签的机会。
+              {!items.some((item) => sourcesOf(item).length > 0) && (
+                <span className="block mt-2">
+                  当前快照由旧版生成，来源标签还没有写入；点上方「扫描系统候选」重新生成后即可筛选。
+                </span>
+              )}
+            </>
+          ) : (
+            '暂无满足条件的机会'
+          )}
+        </div>
       )}
 
       <details className="mt-6 group">
@@ -928,6 +978,8 @@ export default function OpportunityDiscovery({ onChoose }: { onChoose?: (item: {
           <FactorWeightsPanel />
         </div>
       </details>
+
+      <ScoringSettingsDialog open={scoringOpen} onOpenChange={setScoringOpen} />
 
       <StockInsightModal
         open={insightOpen}

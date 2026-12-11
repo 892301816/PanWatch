@@ -36,6 +36,20 @@ export type CandidateTarget = { day: string; symbol: string; groupKey?: string }
 type Props = {data:CandidatesResponse; onDay:(day:string)=>void; openChart:(s:string,date:string)=>void;
  openStock:(s:{symbol:string;name:string})=>void; watched:Set<string>; busy:string|null; target?:CandidateTarget; toggle:(r:CandidateItem,m:Mode,groupKey:string)=>void}
 
+type AuctionPoint = { trade_date: string; volume?: number | null; pct?: number | null; amount?: number | null }
+const AuctionBars = ({ rows }: { rows: AuctionPoint[] }) => {
+  if (!rows.length) return <span className="cd-auction-empty">暂无历史</span>
+  const max = Math.max(...rows.map(row => Number(row.volume) || 0), 1)
+  return (
+    <span className="cd-auction-bars" title={rows.map(row => `${row.trade_date.slice(5)} 量 ${((row.volume || 0) / 100).toFixed(0)} 手`).join('\n')}>
+      {rows.map(row => {
+        const height = Math.max(2, Math.round(((Number(row.volume) || 0) / max) * 22))
+        const tone = row.pct == null ? 'flat' : row.pct > 0 ? 'up' : row.pct < 0 ? 'down' : 'flat'
+        return <i key={row.trade_date} className={tone} style={{ height }} />
+      })}
+    </span>
+  )
+}
 export default function CandidateDesk({data,onDay,openChart,openStock,watched,busy,target,toggle}:Props) {
   const [mode, setMode] = useState('全部')
   const [theme, setTheme] = useState('')
@@ -80,6 +94,31 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   const sym = item?.r.symbol
   const group = sym ? groupsByStock.get(sym) : undefined
   const key = group?.key
+  const [auctionHist, setAuctionHist] = useState<Record<string, AuctionPoint[]>>({})
+  const [capturing, setCapturing] = useState(false)
+  const backfillAuction = async () => {
+    setCapturing(true)
+    try {
+      await fetchAPI('/screener/auction/backfill?date=' + encodeURIComponent(data.trade_date), { method: 'POST' })
+      onDay(data.trade_date)
+    } finally {
+      setCapturing(false)
+    }
+  }
+  useEffect(() => {
+    const symbols = (group?.candidates || []).slice(0, 12)
+    if (!symbols.length) {
+      setAuctionHist({})
+      return
+    }
+    let alive = true
+    fetchAPI<{ items: Record<string, AuctionPoint[]> }>(
+      '/screener/auction/history?' + new URLSearchParams({ symbols: symbols.join(','), days: '10' }),
+    )
+      .then(res => { if (alive) setAuctionHist(res.items || {}) })
+      .catch(() => { if (alive) setAuctionHist({}) })
+    return () => { alive = false }
+  }, [key, data.trade_date])
   const panelRef = useRef<HTMLElement>(null)
   useEffect(() => {
     if (key) sessionStorage.setItem('pw:candidate:group', key)
@@ -251,7 +290,13 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
       </section>
       <details className="cd-comparison" open>
         <summary className="cd-heading"><h3>涨停板同身位对照 <small>仅含当日涨停/断板的同题材同板位票</small></h3><small>{members.length} 只 · 所选票置顶</small></summary>
-        <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日封板</th>{showObservation ? <><th scope="col">竞价</th><th scope="col">观察日表现</th><th scope="col">成交 / 换手</th></> : <th scope="col">入池日成交额</th>}</tr></thead>
+        <div className="cd-auction-actions">
+          <button className="cd-expand" disabled={capturing} onClick={() => void backfillAuction()}>
+            {capturing ? '补抓中…' : '补抓当日竞价'}
+          </button>
+          <span>盘后可用（东财分时 / 腾讯逐笔），补抓后刷新即可看到柱子</span>
+        </div>
+        <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日封板</th><th scope="col">近10日竞价量</th>{showObservation ? <><th scope="col">竞价</th><th scope="col">观察日表现</th><th scope="col">成交 / 换手</th></> : <th scope="col">入池日成交额</th>}</tr></thead>
           <tbody>{comparableRows.map(m => {
             const q = quotes[m.symbol]
             const a = auctionVisible ? group.auctions?.[m.symbol] : undefined
@@ -260,6 +305,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             return <tr key={m.symbol} className={m.symbol === sym ? 'cd-current' : ''}>
               <th scope="row"><button className="cd-stock-link" aria-label={`查看 ${m.name} 个股详情`} onClick={() => openStock(m)}>{m.name}</button><small>{m.symbol}{m.symbol === sym ? ' · 所选票' : ''}</small></th>
               <td data-label="入池日封板"><span>{clockText(base?.first_seal)}</span><small>开板 {base?.breaks ?? '—'} 次 · 换手 {turnover(base)}</small></td>
+              <td data-label="近10日竞价量"><AuctionBars rows={auctionHist[m.symbol] || []} /></td>
               {showObservation ? <><td data-label="竞价"><span className={color(a?.pct)}>{pct(a?.pct)}</span><small>{a ? money(a.amount) : '暂无记录'}</small></td>
               <td data-label="观察日表现"><span className={color(q?.pct)}>{pct(q?.pct)}</span><small>{q ? isWeak ? q.at_limit ? '涨停价' : '低于涨停价' : isClose ? q.at_limit ? '晋级' : '未晋级' : q.at_limit ? '触及涨停价' : '未封板' : '暂无对应行情'}</small></td>
               <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}{close?.first_seal ? ` · 首封 ${clockText(close.first_seal)}` : ''}</small></td></> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
