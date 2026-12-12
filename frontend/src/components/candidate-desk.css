@@ -211,3 +211,6 @@
 .cd-auction-empty{font-size:11px;color:var(--muted-foreground,#8b8f98)}
 
 .cd-auction-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 8px;font-size:11px;color:var(--muted-foreground,#8b8f98)}
+
+.cd-kline{width:104px;height:42px}
+@media (max-width: 700px){.cd-kline{width:88px;height:38px}}

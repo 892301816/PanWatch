@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { fetchAPI, type CandidateItem, type CandidatesResponse } from '@panwatch/api'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@panwatch/base-ui/components/ui/dialog'
+import { CandleSpark, type SparkBar } from './CandleSpark'
 import CandidateAnalysis from './CandidateAnalysis'
 import './candidate-desk.css'
 
@@ -208,6 +209,36 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   const [peers, setPeers] = useState<{ symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null }[] | null>(null)
   const peersLoaded = useRef(false)
 
+  const [sparks, setSparks] = useState<Record<string, SparkBar[]>>({})
+  const [sparkTried, setSparkTried] = useState<Record<string, true>>({})
+  const sparkLoading = useRef<Record<string, true>>({})
+  const sparkSymbols = useMemo(() => {
+    const list = [
+      ...(group?.members || []).map(member => member.symbol),
+      ...((peers || []).map(peer => peer.symbol)),
+    ]
+    return Array.from(new Set(list)).slice(0, 40)
+  }, [group?.key, peers])
+
+  useEffect(() => {
+    const need = sparkSymbols.filter(symbol => !sparkTried[symbol] && !sparkLoading.current[symbol])
+    if (!need.length) return
+    need.forEach(symbol => { sparkLoading.current[symbol] = true })
+    fetchAPI<{ data: Record<string, SparkBar[]> }>(
+      `/dataset/spark-ohlc?symbols=${need.join(',')}&days=20&fallback=false&include_live=true`,
+    )
+      .then(res => setSparks(prev => ({ ...prev, ...(res.data || {}) })))
+      .catch(() => {})
+      .finally(() => {
+        need.forEach(symbol => { delete sparkLoading.current[symbol] })
+        setSparkTried(prev => {
+          const next: Record<string, true> = { ...prev }
+          need.forEach(symbol => { next[symbol] = true })
+          return next
+        })
+      })
+  }, [sparkSymbols.join(','), sparkTried])
+
   async function loadPeers() {
     if (peersLoaded.current || !group?.theme_code) return
     peersLoaded.current = true
@@ -296,7 +327,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
           </button>
           <span>盘后可用（东财分时 / 腾讯逐笔），补抓后刷新即可看到柱子</span>
         </div>
-        <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日封板</th><th scope="col">近10日竞价量</th>{showObservation ? <><th scope="col">竞价</th><th scope="col">观察日表现</th><th scope="col">成交 / 换手</th></> : <th scope="col">入池日成交额</th>}</tr></thead>
+        <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日封板</th><th scope="col">近10日竞价量</th>{showObservation ? <><th scope="col">竞价</th><th scope="col">观察日表现</th><th scope="col">成交 / 换手</th></> : <th scope="col">入池日成交额</th>}<th scope="col">近20日K线</th></tr></thead>
           <tbody>{comparableRows.map(m => {
             const q = quotes[m.symbol]
             const a = auctionVisible ? group.auctions?.[m.symbol] : undefined
@@ -309,6 +340,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
               {showObservation ? <><td data-label="竞价"><span className={color(a?.pct)}>{pct(a?.pct)}</span><small>{a ? money(a.amount) : '暂无记录'}</small></td>
               <td data-label="观察日表现"><span className={color(q?.pct)}>{pct(q?.pct)}</span><small>{q ? isWeak ? q.at_limit ? '涨停价' : '低于涨停价' : isClose ? q.at_limit ? '晋级' : '未晋级' : q.at_limit ? '触及涨停价' : '未封板' : '暂无对应行情'}</small></td>
               <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}{close?.first_seal ? ` · 首封 ${clockText(close.first_seal)}` : ''}</small></td></> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
+              <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[m.symbol]} pending={!sparkTried[m.symbol]} /></div></td>
             </tr>
           })}</tbody></table>
         {members.length > 8 && <button className="cd-expand" onClick={() => setShowAll(!showAll)}>{showAll ? '收起其余对手' : `查看全部 ${members.length} 只对手`}</button>}
@@ -320,7 +352,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         {peers === null && <p>正在加载…</p>}
         {peers !== null && peers.length === 0 && <p>该题材今日没有可比的上涨票。</p>}
         {peers !== null && peers.length > 0 && (
-          <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日涨跌</th><th scope="col">入池日成交额</th><th scope="col">观察日涨跌</th><th scope="col">观察日成交额</th></tr></thead>
+          <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日涨跌</th><th scope="col">入池日成交额</th><th scope="col">观察日涨跌</th><th scope="col">观察日成交额</th><th scope="col">近20日K线</th></tr></thead>
             <tbody>{peers.map(peer => (
               <tr key={peer.symbol}>
                 <th scope="row"><button className="cd-stock-link" onClick={() => openStock({ symbol: peer.symbol, name: peer.name } as CandidateItem)}>{peer.name}</button><small>{peer.symbol}</small></th>
@@ -328,6 +360,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                 <td data-label="入池日成交额">{money(peer.amount ?? undefined)}</td>
                 <td data-label="观察日涨跌"><span className={peer.observe_pct == null ? '' : peer.observe_pct >= 0 ? 'cd-up' : 'cd-down'}>{peer.observe_pct == null ? '暂无对应行情' : `${peer.observe_pct > 0 ? '+' : ''}${peer.observe_pct.toFixed(2)}%`}</span></td>
                 <td data-label="观察日成交额">{money(peer.observe_amount ?? undefined)}</td>
+                <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[peer.symbol]} pending={!sparkTried[peer.symbol]} /></div></td>
               </tr>
             ))}</tbody></table>
         )}
