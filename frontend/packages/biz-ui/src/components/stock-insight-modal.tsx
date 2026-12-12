@@ -1694,7 +1694,8 @@ export default function StockInsightModal(props: {
                         ) : miniKlines.length > 0 && miniKlineExtrema ? (
                           <div className="relative">
                             <svg
-                              viewBox="0 0 320 120"
+                              viewBox="0 0 320 140"
+                              preserveAspectRatio="none"
                               className="w-full h-32 cursor-crosshair"
                               onClick={() => setTab('kline')}
                               onMouseLeave={() => setMiniHoverIdx(null)}
@@ -1711,7 +1712,9 @@ export default function StockInsightModal(props: {
                                 const xStep = 320 / miniKlines.length
                                 const x = xStep * idx + xStep / 2
                                 const bodyW = Math.max(2, xStep * 0.5)
-                                const toY = (v: number) => 114 - ((v - miniKlineExtrema.low) / (miniKlineExtrema.high - miniKlineExtrema.low)) * 100
+                                const span = Math.max(0.0001, miniKlineExtrema.high - miniKlineExtrema.low)
+                                const toY = (v: number) => 88 - ((v - miniKlineExtrema.low) / span) * 78
+                                const maxVol = Math.max(1, ...miniKlines.map(item => Number(item.volume) || 0))
                                 const yOpen = toY(Number(k.open))
                                 const yClose = toY(Number(k.close))
                                 const yHigh = toY(Number(k.high))
@@ -1720,21 +1723,24 @@ export default function StockInsightModal(props: {
                                 const color = up ? '#ef4444' : '#10b981'
                                 const bodyTop = Math.min(yOpen, yClose)
                                 const bodyH = Math.max(1.4, Math.abs(yOpen - yClose))
+                                const volH = Math.max(0.8, ((Number(k.volume) || 0) / maxVol) * 34)
                                 const active = miniHoverIdx === idx
                                 return (
                                   <g key={`${k.date}-${idx}`}>
-                                    {active && <rect x={x - xStep / 2} y={6} width={xStep} height={108} fill="rgba(59,130,246,0.10)" />}
+                                    {active && <rect x={x - xStep / 2} y={4} width={xStep} height={132} fill="rgba(59,130,246,0.10)" />}
                                     <line x1={x} y1={yHigh} x2={x} y2={yLow} stroke={color} strokeWidth="1" />
                                     <rect x={x - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH} fill={color} rx="0.6" />
+                                    <rect x={x - bodyW / 2} y={134 - volH} width={bodyW} height={volH} fill={color} opacity="0.55" rx="0.4" />
                                   </g>
                                 )
                               })}
+                              <text x={2} y={100} fontSize="7" fill="#94a3b8" opacity="0.75">量</text>
                               {miniHoverIdx != null && (
                                 <line
                                   x1={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
-                                  y1={4}
+                                  y1={2}
                                   x2={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
-                                  y2={116}
+                                  y2={136}
                                   stroke="rgba(148,163,184,0.65)"
                                   strokeWidth="0.8"
                                   strokeDasharray="2 2"
