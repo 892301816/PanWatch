@@ -1,5 +1,6 @@
 import CandidateDesk, { type CandidateTarget } from '@/components/CandidateDesk'
 import CandidatePoolFlow from '@/components/CandidatePoolFlow'
+import ThemeStrength from '@/components/ThemeStrength'
 import BoardPrefsControl from '@/components/BoardPrefsControl'
 import StockQuickSearch from '@/components/StockQuickSearch'
 import CandidateTracking from '@/components/CandidateTracking'
@@ -200,7 +201,7 @@ export default function ScreenerPage() {
   const [ladder, setLadder] = useState<LadderResponse | null>(null)
   const [ladderLoading, setLadderLoading] = useState(false)
   const [boards, setBoards] = useState<BoardItem[]>([])
-  const [boardsLoading, setBoardsLoading] = useState(false)
+  const [, setBoardsLoading] = useState(false)
   const [showStyleBoards, setShowStyleBoards] = useState(false)
   const [boardSort, setBoardSort] = useState<'score' | 'limit_up'>('score')
   const [boardQuery, setBoardQuery] = useState('')
@@ -231,6 +232,135 @@ export default function ScreenerPage() {
   const [ladderSide, setLadderSide] = useState<'up' | 'down'>('up')
   const [ladderFiltering, setLadderFiltering] = useState(false)
   const [ladderDetailLoading, setLadderDetailLoading] = useState<string | null>(null)
+  const [ladderBrokenOpen, setLadderBrokenOpen] = useState<Record<string, boolean>>({})
+
+  const renderLadderCard = (it: LadderItem) => (
+<button
+                      key={it.symbol}
+                      onClick={() => void openLadderStock(it)}
+                      className={
+                    'relative rounded-md border bg-background p-2 text-left transition hover:border-primary/40 active:border-primary/60' +
+                    (it.broken ? ' border-dashed pr-7 opacity-70 sm:pr-8' : '')
+                  }
+                  title={
+                    it.broken
+                      ? `昨日 ${it.broken_from || ''} 连板，今日断板（连板中断）`
+                      : it.score != null
+                        ? [
+                            `连板分 ${it.score}`,
+                            ...(it.score_factors || [])
+                              .filter((factor) => !factor.missing)
+                              .map((factor) => `${factor.label} ${factor.points > 0 ? '+' : ''}${factor.points}（${factor.detail}）`),
+                          ].join('\n')
+                        : undefined
+                  }
+                    >
+                      <span className="absolute right-2 top-1 text-[10px] text-muted-foreground">
+                        {ladderDetailLoading === it.symbol ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          it.time
+                        )}
+                      </span>
+                      <div className="flex items-start gap-1 pr-8 sm:pr-10">
+                        <span className="min-w-0 flex-1 break-all text-xs font-semibold leading-snug">{it.name}</span>
+                        {it.source === 'local' && (
+                          <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9px] text-amber-600">本地</span>
+                        )}
+                        {it.conflict && (
+                          <span className="shrink-0 rounded bg-red-500/15 px-1 text-[9px] text-red-600">连板冲突</span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        {(it.concepts?.length ? it.concepts : [it.concept || '--']).map((c, ci) => (
+                          <span
+                            key={`${c}-${ci}`}
+                            className={
+                              ci === 0
+                                ? `text-[10px] font-medium ${ladderSide === 'down' ? 'text-stock-down' : 'text-stock-up'}`
+                                : 'rounded bg-muted/50 px-1 text-[10px] text-muted-foreground'
+                            }
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                    {it.broken && (
+                      <span
+                        className={
+                          'rounded px-1 text-[9px] ' +
+                          (it.broken_reason === 'abnormal'
+                            ? 'bg-amber-500/15 text-amber-600'
+                            : 'bg-red-500/12 text-red-500')
+                        }
+                        title={
+                          it.broken_reason === 'abnormal'
+                            ? `昨日距监管异动 ${it.broken_room ?? '--'}%，属监管停板`
+                            : '非监管原因断板'
+                        }
+                      >
+                        昨日 {it.broken_from || ''} 板
+                        {it.broken_reason === 'abnormal' ? '异动停板' : '情绪断板'}
+                      </span>
+                    )}
+                    {it.abnormal_hit ? (
+                      <span className="rounded bg-red-500/15 px-1 text-[9px] font-medium text-red-600">已触发异动</span>
+                    ) : it.abnormal_room != null ? (
+                      <span
+                        className={
+                          'rounded px-1 text-[9px] ' +
+                          ((it.abnormal_room ?? 99) <= 5
+                            ? 'bg-amber-500/15 font-medium text-amber-600'
+                            : 'bg-muted/60 text-muted-foreground')
+                        }
+                        title={
+                          `近3日累计偏离 ${it.abnormal_deviation?.toFixed(2) ?? '--'}%，` +
+                          `阈值 ${it.abnormal_threshold ?? '--'}%，再涨 ${it.abnormal_room.toFixed(2)}% 触发`
+                        }
+                      >
+                        距异动 {it.abnormal_room.toFixed(1)}%
+                      </span>
+                    ) : null}
+                    {it.score != null && (
+                      <span
+                        className={
+                          'shrink-0 rounded px-1 text-[10px] font-medium tabular-nums ' +
+                          (it.score >= 75
+                            ? 'bg-red-500/15 text-red-600'
+                            : it.score >= 60
+                              ? 'bg-amber-500/15 text-amber-600'
+                              : 'bg-muted/60 text-muted-foreground')
+                        }
+                      >
+                        {it.score} 分
+                      </span>
+                    )}
+                    {it.auction_pct != null && (
+                      <span
+                        className={
+                          'shrink-0 rounded px-1 text-[10px] tabular-nums ' +
+                          ((it.auction_pct || 0) >= 2 ? 'bg-red-500/12 text-red-500' : 'bg-muted/60 text-muted-foreground')
+                        }
+                        title="集合竞价涨幅（9:25 撮合）"
+                      >
+                        竞价 {it.auction_pct > 0 ? '+' : ''}
+                        {it.auction_pct}%
+                      </span>
+                    )}
+                    {it.stat && <span className="text-[10px] text-muted-foreground">{it.stat}</span>}
+                  </div>
+                    {it.broken && (
+                      <span
+                        className="pointer-events-none absolute right-0.5 top-1/2 -translate-y-1/2 text-lg font-bold leading-none text-red-500"
+                        aria-label="断板"
+                      >
+                        ×
+                      </span>
+                    )}
+                    </button>
+  )
+
 
   const [detail, setDetail] = useState<ScreenerItem | null>(null)
   const [insightOpen, setInsightOpen] = useState(false)
@@ -864,7 +994,7 @@ export default function ScreenerPage() {
             {([
               ['screen', '选股'],
               ['ladder', '连涨天梯'],
-              ['boards', '板块强弱'],
+              ['boards', '题材强度'],
               ['candidates', '候选池'],
             ] as Array<[View, string]>).map(([key, label]) => (
               <button
@@ -1611,132 +1741,28 @@ export default function ScreenerPage() {
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-                  {g.items.map((it) => (
-                    <button
-                      key={it.symbol}
-                      onClick={() => void openLadderStock(it)}
-                      className={
-                    'relative rounded-md border bg-background p-2 text-left transition hover:border-primary/40 active:border-primary/60' +
-                    (it.broken ? ' border-dashed pr-7 opacity-70 sm:pr-8' : '')
-                  }
-                  title={
-                    it.broken
-                      ? `昨日 ${it.broken_from || ''} 连板，今日断板（连板中断）`
-                      : it.score != null
-                        ? [
-                            `连板分 ${it.score}`,
-                            ...(it.score_factors || [])
-                              .filter((factor) => !factor.missing)
-                              .map((factor) => `${factor.label} ${factor.points > 0 ? '+' : ''}${factor.points}（${factor.detail}）`),
-                          ].join('\n')
-                        : undefined
-                  }
-                    >
-                      <span className="absolute right-2 top-1 text-[10px] text-muted-foreground">
-                        {ladderDetailLoading === it.symbol ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          it.time
-                        )}
-                      </span>
-                      <div className="flex items-start gap-1 pr-8 sm:pr-10">
-                        <span className="min-w-0 flex-1 break-all text-xs font-semibold leading-snug">{it.name}</span>
-                        {it.source === 'local' && (
-                          <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9px] text-amber-600">本地</span>
-                        )}
-                        {it.conflict && (
-                          <span className="shrink-0 rounded bg-red-500/15 px-1 text-[9px] text-red-600">连板冲突</span>
+                  {g.items.filter(it => !it.broken).map(renderLadderCard)}
+                  {g.items.some(it => it.broken) && (() => {
+                    const broken = g.items.filter(it => it.broken)
+                    const open = !!ladderBrokenOpen[g.level]
+                    return (
+                      <div className="col-span-full mt-1">
+                        <button
+                          type="button"
+                          aria-expanded={open}
+                          onClick={() => setLadderBrokenOpen(prev => ({ ...prev, [g.level]: !open }))}
+                          className="w-full rounded-md border border-dashed border-border/60 px-2 py-1 text-[10.5px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                        >
+                          {open ? '收起' : '展开'}断板 {broken.length} 只{open ? '' : ' · 默认折叠'}
+                        </button>
+                        {open && (
+                          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+                            {broken.map(renderLadderCard)}
+                          </div>
                         )}
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1">
-                        {(it.concepts?.length ? it.concepts : [it.concept || '--']).map((c, ci) => (
-                          <span
-                            key={`${c}-${ci}`}
-                            className={
-                              ci === 0
-                                ? `text-[10px] font-medium ${ladderSide === 'down' ? 'text-stock-down' : 'text-stock-up'}`
-                                : 'rounded bg-muted/50 px-1 text-[10px] text-muted-foreground'
-                            }
-                          >
-                            {c}
-                          </span>
-                        ))}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
-                    {it.broken && (
-                      <span
-                        className={
-                          'rounded px-1 text-[9px] ' +
-                          (it.broken_reason === 'abnormal'
-                            ? 'bg-amber-500/15 text-amber-600'
-                            : 'bg-red-500/12 text-red-500')
-                        }
-                        title={
-                          it.broken_reason === 'abnormal'
-                            ? `昨日距监管异动 ${it.broken_room ?? '--'}%，属监管停板`
-                            : '非监管原因断板'
-                        }
-                      >
-                        昨日 {it.broken_from || ''} 板
-                        {it.broken_reason === 'abnormal' ? '异动停板' : '情绪断板'}
-                      </span>
-                    )}
-                    {it.abnormal_hit ? (
-                      <span className="rounded bg-red-500/15 px-1 text-[9px] font-medium text-red-600">已触发异动</span>
-                    ) : it.abnormal_room != null ? (
-                      <span
-                        className={
-                          'rounded px-1 text-[9px] ' +
-                          ((it.abnormal_room ?? 99) <= 5
-                            ? 'bg-amber-500/15 font-medium text-amber-600'
-                            : 'bg-muted/60 text-muted-foreground')
-                        }
-                        title={
-                          `近3日累计偏离 ${it.abnormal_deviation?.toFixed(2) ?? '--'}%，` +
-                          `阈值 ${it.abnormal_threshold ?? '--'}%，再涨 ${it.abnormal_room.toFixed(2)}% 触发`
-                        }
-                      >
-                        距异动 {it.abnormal_room.toFixed(1)}%
-                      </span>
-                    ) : null}
-                    {it.score != null && (
-                      <span
-                        className={
-                          'shrink-0 rounded px-1 text-[10px] font-medium tabular-nums ' +
-                          (it.score >= 75
-                            ? 'bg-red-500/15 text-red-600'
-                            : it.score >= 60
-                              ? 'bg-amber-500/15 text-amber-600'
-                              : 'bg-muted/60 text-muted-foreground')
-                        }
-                      >
-                        {it.score} 分
-                      </span>
-                    )}
-                    {it.auction_pct != null && (
-                      <span
-                        className={
-                          'shrink-0 rounded px-1 text-[10px] tabular-nums ' +
-                          ((it.auction_pct || 0) >= 2 ? 'bg-red-500/12 text-red-500' : 'bg-muted/60 text-muted-foreground')
-                        }
-                        title="集合竞价涨幅（9:25 撮合）"
-                      >
-                        竞价 {it.auction_pct > 0 ? '+' : ''}
-                        {it.auction_pct}%
-                      </span>
-                    )}
-                    {it.stat && <span className="text-[10px] text-muted-foreground">{it.stat}</span>}
-                  </div>
-                    {it.broken && (
-                      <span
-                        className="pointer-events-none absolute right-0.5 top-1/2 -translate-y-1/2 text-lg font-bold leading-none text-red-500"
-                        aria-label="断板"
-                      >
-                        ×
-                      </span>
-                    )}
-                    </button>
-                  ))}
+                    )
+                  })()}
                 </div>
               </div>
             ))}
@@ -1867,87 +1893,10 @@ export default function ScreenerPage() {
       )}
 
       {view === 'boards' && (
-        <div className="card overflow-hidden">
-          <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-2">
-            <div className="text-[11px] font-medium">板块强弱</div>
-            <div className="text-[10px] text-muted-foreground">默认只列主题/概念板块</div>
-            <label className="ml-auto flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground">
-              <input
-                type="checkbox"
-                checked={showStyleBoards}
-                onChange={(e) => {
-                  setShowStyleBoards(e.target.checked)
-                  setBoardsLoading(true)
-                  screenerApi
-                    .boards(undefined, 30, e.target.checked)
-                    .then((r) => setBoards(r.items))
-                    .catch(() => {})
-                    .finally(() => setBoardsLoading(false))
-                }}
-                className="h-3 w-3 cursor-pointer"
-              />
-              含风格板块（新高/破净/红利等）
-            </label>
-          </div>
-          <div className="hidden grid-cols-[36px_1fr_80px_90px_70px_120px] gap-2 border-b bg-muted/30 px-3 py-2 text-[10px] text-muted-foreground sm:grid">
-            <div>#</div>
-            <div>板块 / 概念</div>
-            <div className="text-right">涨跌幅</div>
-            <div className="text-right">涨停数</div>
-            <div className="text-right">最高板</div>
-            <div>强度</div>
-          </div>
-          {boardsLoading ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              加载板块…
-            </div>
-          ) : (
-            boards.map((b, i) => (
-              <button
-                key={b.code}
-                onClick={() => {
-                  setSectorFilter(b.name)
-                  setView('screen')
-                  void run(conditions, { code: activeCode, sector: b.name, offset: 0 })
-                }}
-                className="grid w-full grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2 border-b px-3 py-2.5 text-left last:border-0 hover:bg-accent/40 sm:grid-cols-[36px_1fr_80px_90px_70px_120px] sm:py-2"
-              >
-                <div className="text-[11px] text-muted-foreground">{i + 1}</div>
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-medium">{b.name}</div>
-                  <div className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground sm:hidden">
-                    <span className="shrink-0">涨停 {b.limit_up_count}</span>
-                    <span className="shrink-0">最高 {b.max_days} 板</span>
-                    <span className="shrink-0">强度 {Math.round(b.score)}</span>
-                    <span className="block h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
-                      <span
-                        className="block h-full rounded-full bg-stock-up/70"
-                        style={{ width: `${Math.min(100, b.score)}%` }}
-                      />
-                    </span>
-                  </div>
-                  <div className="hidden text-[10px] text-muted-foreground sm:block">{b.members || '--'} 只成分股</div>
-                </div>
-                <div
-                  className={`text-right text-[11px] ${
-                    (b.change_pct || 0) >= 0 ? 'text-stock-up' : 'text-stock-down'
-                  }`}
-                >
-                  {pctText(b.change_pct)}
-                </div>
-                <div className="hidden text-right text-[11px] sm:block">{b.limit_up_count}</div>
-                <div className="hidden text-right text-[11px] sm:block">{b.max_days}</div>
-                <div className="hidden h-1.5 overflow-hidden rounded-full bg-muted sm:block">
-                  <div
-                    className="h-full rounded-full bg-stock-up/70"
-                    style={{ width: `${Math.min(100, b.score)}%` }}
-                  />
-                </div>
-              </button>
-            ))
-          )}
-        </div>
+        <ThemeStrength
+          onPickTheme={(name) => { setSectorFilter(name); setView('screen'); void run(conditions, { code: activeCode, sector: name, offset: 0 }) }}
+          onOpenStock={(symbol, name) => setDirectStock({ symbol, name })}
+        />
       )}
 
       {/* 详情抽屉 */}
