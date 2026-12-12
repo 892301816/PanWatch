@@ -2718,6 +2718,57 @@ def _m145_watch_candidate_evidence(conn: Connection) -> None:
     )
 
 
+def _m146_stock_names(conn: Connection) -> None:
+    """本地股票名称缓存：日线表没有名称，避免离线时回退成代码。"""
+    if _has_table(conn, "stock_names"):
+        return
+    conn.execute(
+        text(
+            """
+CREATE TABLE stock_names (
+    symbol TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    market TEXT DEFAULT 'CN',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+
+def _m147_theme_strength_snapshots(conn: Connection) -> None:
+    """题材强度每日快照：定时计算后落库，页面只读。"""
+    if _has_table(conn, "theme_strength_snapshots"):
+        return
+    conn.execute(
+        text(
+            """
+CREATE TABLE theme_strength_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    score REAL,
+    stage TEXT DEFAULT '',
+    action TEXT DEFAULT '',
+    zt_today INTEGER DEFAULT 0,
+    zt_prev INTEGER DEFAULT 0,
+    max_days INTEGER DEFAULT 0,
+    breadth REAL,
+    amount_share REAL,
+    change_pct REAL,
+    members INTEGER DEFAULT 0,
+    parts JSON,
+    leaders JSON,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_theme_strength_day_code UNIQUE (trade_date, code)
+)
+"""
+        )
+    )
+    conn.execute(
+        text("CREATE INDEX IF NOT EXISTS ix_theme_strength_date ON theme_strength_snapshots(trade_date)")
+    )
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2764,6 +2815,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(143, "opportunity_insight", _m143_opportunity_insight),
     Migration(144, "board_sentiment_store", _m144_board_sentiment_store),
     Migration(145, "watch_candidate_evidence", _m145_watch_candidate_evidence),
+    Migration(146, "stock_names", _m146_stock_names),
+    Migration(147, "theme_strength_snapshots", _m147_theme_strength_snapshots),
 )
 
 

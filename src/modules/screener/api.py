@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, topics
+from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, theme_strength, topics
 from src.modules.screener.constants import (
     DISCLAIMER,
     FIELD_CATALOG,
@@ -299,6 +299,32 @@ def search_stocks(
             break
     items = (exact + starts + contains)[: max(1, int(limit))]
     return {"items": items, "total": len(items)}
+
+
+@router.get("/themes/strength")
+def get_theme_strength(
+    date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    limit: int = Query(default=40, ge=10, le=100),
+    q: str | None = Query(default=None, description="按题材名或代码搜索"),
+):
+    """题材强度榜：读取每日定时落库的快照，不做实时计算。"""
+    return theme_strength.read_snapshot(date, limit=limit, q=q)
+
+
+@router.get("/themes/strength/history")
+def get_theme_strength_history(
+    days: int = Query(default=10, ge=2, le=30),
+    codes: str | None = Query(default=None, description="逗号分隔题材代码"),
+):
+    """近 N 日题材强度曲线（读取快照）。"""
+    code_list = [item.strip() for item in str(codes or "").split(",") if item.strip()][:80]
+    return theme_strength.history(days=days, codes=code_list)
+
+
+@router.post("/themes/strength/backfill")
+def post_theme_strength_backfill(days: int = Query(default=10, ge=1, le=20)):
+    """立即补齐最近 N 个交易日的题材强度快照。"""
+    return theme_strength.persist_recent(days=days)
 
 
 @router.get("/boards")

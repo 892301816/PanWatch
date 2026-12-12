@@ -2067,6 +2067,21 @@ class OpportunityRun(Base):
     created_at = Column(DateTime, server_default=func.now())
 
 
+class StockName(Base):
+    """股票代码 → 名称的本地缓存。
+
+    日线表只存价格/量/额，不含名称；名称从行情快照、涨停池或自选表取到后
+    写进这里，离线时也能解析，避免回退成 6 位代码。
+    """
+
+    __tablename__ = "stock_names"
+
+    symbol = Column(String, primary_key=True)
+    name = Column(String, nullable=False, default="")
+    market = Column(String, default="CN")
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class BoardSentimentSnapshot(Base):
     """打板情绪温度快照（涨停/炸板/晋级/龙头 → 分数与阶段）。
 
@@ -2107,6 +2122,34 @@ class OpportunityRejection(Base):
     missing = Column(JSON, default=list)
     candidate_score = Column(Float, nullable=True)
     rank_in_strategy = Column(Integer, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class ThemeStrengthSnapshot(Base):
+    """题材强度每日快照：定时计算后落库，页面只读，不做实时计算。"""
+
+    __tablename__ = "theme_strength_snapshots"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "code", name="uq_theme_strength_day_code"),
+        Index("ix_theme_strength_date", "trade_date"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String, nullable=False)
+    code = Column(String, nullable=False)
+    name = Column(String, nullable=False, default="")
+    score = Column(Float, nullable=True)
+    stage = Column(String, default="")
+    action = Column(String, default="")
+    zt_today = Column(Integer, default=0)
+    zt_prev = Column(Integer, default=0)
+    max_days = Column(Integer, default=0)
+    breadth = Column(Float, nullable=True)
+    amount_share = Column(Float, nullable=True)
+    change_pct = Column(Float, nullable=True)
+    members = Column(Integer, default=0)
+    parts = Column(JSON, default=dict)
+    leaders = Column(JSON, default=list)
     created_at = Column(DateTime, server_default=func.now())
 
 

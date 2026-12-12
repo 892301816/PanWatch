@@ -1736,6 +1736,10 @@ async def lifespan(app):
         auction.register_auction_jobs(dataset_scheduler._scheduler)
         auction.register_candidate_jobs(dataset_scheduler._scheduler)
         auction.register_watch_jobs(dataset_scheduler._scheduler)
+        from src.modules.screener import stock_names as screener_stock_names
+        screener_stock_names.register_stock_name_jobs(dataset_scheduler._scheduler)
+        from src.modules.screener import theme_strength as screener_theme_strength
+        screener_theme_strength.register_theme_strength_jobs(dataset_scheduler._scheduler)
         from src.modules.screener.desk_rounds import register as register_desk
         register_desk(dataset_scheduler._scheduler)
         # 机会中心(新版)暂停自动任务:页面已回退到旧的系统候选,不再自动建观察单/推送。
