@@ -66,12 +66,14 @@ describe('strategy center navigation and evidence', () => {
     fireEvent.click(screen.getByRole('button', { name: '返回我的策略' }))
     await screen.findByRole('article', { name: '策略 不追高' })
   })
-  it('copies templates to a new reusable draft without applying a rule', async () => {
+  it('opens a template copy as an unsaved draft and only persists on save', async () => {
     open()
     await screen.findByRole('article', { name: '策略 缩量回踩' })
     fireEvent.click(screen.getByRole('button', { name: '浏览模板' }))
     fireEvent.click(screen.getByRole('button', { name: '复制为我的策略' }))
-    await waitFor(() => expect(mocks.saveDraft).toHaveBeenCalledWith(expect.objectContaining({ scope: 'global', symbol: '', draft_id: undefined })))
+    const workspace = await screen.findByTestId('workspace')
+    expect(workspace.textContent).toContain('缩量回踩 · 我的副本')
+    expect(mocks.saveDraft).not.toHaveBeenCalled()
   })
   it('discards a slow scan when the selected strategy changes', async () => {
     let finish: (value: unknown) => void = () => {}
@@ -101,13 +103,10 @@ describe('strategy center navigation and evidence', () => {
     expect(screen.getByText(/例外：观察仓试验/)).toBeTruthy()
   })
 
-  it('loads original discovery only after opening it and checks its candidate with the selected policy', async () => {
+  it('no longer embeds the old discovery panel in the strategy center', async () => {
     open('/opportunities?view=opportunities&strategy=1')
     await screen.findByLabelText('选择我的策略')
-    expect(screen.queryByText('系统候选检查')).toBeNull()
-    fireEvent.click(screen.getByText('原机会发现 · 系统候选与发现标签'))
-    fireEvent.click(await screen.findByText('系统候选检查'))
-    await waitFor(() => expect(mocks.scanLibrary).toHaveBeenCalledWith(1, expect.objectContaining({ expected_hash: 'a', symbols: [{ symbol: '600000', name: '系统示例', market: 'CN' }] })))
+    expect(screen.queryByText('原机会发现 · 系统候选与发现标签')).toBeNull()
   })
 
   it('offers three creation paths without creating a draft before a path is chosen', async () => {

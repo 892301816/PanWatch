@@ -44,9 +44,12 @@ export default function StrategyCenter() {
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [fieldsOpen, setFieldsOpen] = useState(false)
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    if (new URLSearchParams(window.location.search).get('library') === '1') setLibraryOpen(true)
-  }, [])
+    if (query.get('library') !== '1') return
+    setLibraryOpen(true)
+    const next = new URLSearchParams(query)
+    next.delete('library')
+    setQuery(next, { replace: true })
+  }, [query.get('library')])
   const [templateQuery,setTemplateQuery]=useState('')
   const [compare, setCompare] = useState<number[]>([])
   const [editing, setEditing] = useState(!!query.get('step') || (requested === 'backtest' && !!selectedId && query.get('list') !== '1'))
@@ -55,6 +58,7 @@ export default function StrategyCenter() {
   const [disableBindings, setDisableBindings] = useState(false)
   const [creationOpen, setCreationOpen] = useState(false)
   const [sourceMode, setSourceMode] = useState('')
+  const [newDraft, setNewDraft] = useState<StrategyLibraryItem | null>(null)
   const [search, setSearch] = useState('')
   const [kind, setKind] = useState<'conditions' | 'script'>('conditions')
   const [category, setCategory] = useState('全部')
@@ -96,6 +100,10 @@ export default function StrategyCenter() {
   const routeContext = useRef(query.toString())
   routeContext.current = query.toString()
   const selected = items.find(item => item.id === selectedId)
+  const activeDraft = newDraft ?? selected
+  useEffect(() => {
+    if (selectedId) setNewDraft(null)
+  }, [selectedId])
   const candidateDate = view === 'backtest' ? query.get('candidate_date') : null
   const backtestItems = candidateDate ? items.filter(item => item.market === 'CN' && item.timing !== 'intraday_preview' && (item.scope === 'global' || item.symbol === symbol)) : items
   const pool = stocks.filter(stock => stock.market === selected?.market && (selected.scope !== 'stock' || stock.symbol === selected.symbol))
@@ -156,22 +164,58 @@ export default function StrategyCenter() {
   }, [view, selectedId, editing])
 
   const create = async (source?: StrategyDraftInput, mode = '') => {
-    const origin = routeContext.current
-    setBusy(true); setError('')
-    try {
-      const saved = await strategyApi.saveDraft(source ? { ...source, draft_id: undefined, scope: 'global', symbol: '', name: `${source.name} · 我的副本` } : { scope: 'global', symbol: '', market: 'CN', name: '我的新策略', buy: [], sell: [], avoid: [], note: '', timing: 'completed_daily', config: { mode: mode === 'script' ? 'script' : 'conditions' } })
-      await load()
-      if (!mounted.current || routeContext.current !== origin) return
-      setItems(rows => [{ ...saved, bindings: [], tested: false }, ...rows.filter(row => row.id !== saved.id)]); setQuery(new URLSearchParams({view:'my',strategy:String(saved.id),step:'rules'})); setSymbol(''); setInputSymbol(''); setSourceMode(mode); setEditing(true); setTemplatesOpen(false); setCreationOpen(false)
-    } catch (e) { setError(message(e)) } finally { setBusy(false) }
+    setError('')
+    setTemplatesOpen(false); setCreationOpen(false); setLibraryOpen(false)
+    // 脚本策略：直接进工作台的脚本编辑器，保存时才落库
+    if (mode === 'script') {
+      setNewDraft(null); setEditing(false); setSourceMode('script')
+      const params = new URLSearchParams({ view: 'studio', script: '1', mode: 'script', edit: '1' })
+      if (symbol) params.set('symbol', symbol)
+      setQuery(params)
+      return
+    }
+    // 条件策略：先在内存里建一份未保存草稿，点「保存」才创建
+    const config = { ...((source?.config as Record<string, unknown>) || {}), mode: 'conditions' }
+    const blank = {
+      id: 0,
+      draft_id: 0,
+      status: 'draft',
+      rules_hash: '',
+      questions: [],
+      name: source ? `${source.name} · 我的副本` : '我的新策略',
+      market: 'CN',
+      scope: 'global',
+      symbol: '',
+      buy: source?.buy ?? [],
+      sell: source?.sell ?? [],
+      avoid: source?.avoid ?? [],
+      note: source?.note ?? '',
+      timing: source?.timing ?? 'completed_daily',
+      config,
+      source_text: source?.source_text ?? '',
+      bindings: [],
+      tested: false,
+    } as unknown as StrategyLibraryItem
+    setNewDraft(blank)
+    setSourceMode(mode)
+    setEditing(true)
+    setSymbol(''); setInputSymbol('')
+    setQuery(new URLSearchParams({ view: 'my', step: 'rules' }))
+    setCreationOpen(false)
   }
   useEffect(() => {
     if (editing) { workspaceRef.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }); workspaceRef.current?.focus({ preventScroll: true }) }
   }, [editing, selectedId])
   const draftSaved = (saved: StrategyDraft) => {
-    setItems(rows => rows.map(row => row.id === saved.id ? { ...row, ...saved } : row))
+    setNewDraft(null)
+    setItems(rows => rows.some(row => row.id === saved.id)
+      ? rows.map(row => row.id === saved.id ? { ...row, ...saved } : row)
+      : [{ ...saved, bindings: [], tested: false }, ...rows])
     void load()
-    if (saved.id !== selectedId) { const updated = new URLSearchParams(query); updated.set('strategy', String(saved.id)); setQuery(updated, { replace: true }) }
+    const updated = new URLSearchParams(query)
+    updated.set('strategy', String(saved.id))
+    updated.set('step', 'rules')
+    setQuery(updated, { replace: true })
   }
   const isScriptItem = (item: StrategyLibraryItem) => {
     const cfg = item.config as { mode?: string; chart_script?: string; legacy_script?: string } | undefined
@@ -233,9 +277,9 @@ export default function StrategyCenter() {
     try { await strategyApi.restoreLibrary(id); await load(); setNotice('策略已恢复，原来停用的范围不会自动启用') } catch (e) { setError(message(e)) } finally { setBusy(false) }
   }
   const deleteEnabled = deleteTarget?.bindings.filter(row => row.enabled) || []
-  const work = selected && editing && <section ref={workspaceRef} tabIndex={-1} aria-label="策略编辑与验证">
-    <Button className="mb-4 -ml-3" variant="ghost" onClick={() => candidateDate ? go('backtest') : go('my',0,'')}><ArrowLeft size={16} />{candidateDate ? '返回策略选择' : '返回我的策略'}</Button>
-    <StrategyBacktest key={selected.id} symbol={symbol} fromCandidate={!!candidateDate} watchlist={[...holdings, ...stocks].filter((row, i, all) => all.findIndex(other => other.symbol === row.symbol) === i)} market={selected.market} expanded libraryDraft={selected} libraryBindings={selected.bindings} guided initialStage={query.get('step') === 'apply' ? 'apply' : query.get('step') === 'backtest' || view==='backtest' ? 'backtest' : 'rules'} initialSource={sourceMode} onStageChange={step => { const updated = new URLSearchParams(query); updated.set('step', step); setQuery(updated, { replace: true }) }} onSymbolChange={ticker => { setSymbol(ticker); setInputSymbol(ticker); const updated = new URLSearchParams(query); ticker ? updated.set('symbol', ticker) : updated.delete('symbol'); setQuery(updated, { replace: true }) }} onDraftSaved={draftSaved} />
+  const work = activeDraft && editing && <section ref={workspaceRef} tabIndex={-1} aria-label="策略编辑与验证">
+    <Button className="mb-4 -ml-3" variant="ghost" onClick={() => { setNewDraft(null); candidateDate ? go('backtest') : go('my',0,'') }}><ArrowLeft size={16} />{candidateDate ? '返回策略选择' : '返回我的策略'}</Button>
+    <StrategyBacktest key={activeDraft.id} symbol={symbol} fromCandidate={!!candidateDate} watchlist={[...holdings, ...stocks].filter((row, i, all) => all.findIndex(other => other.symbol === row.symbol) === i)} market={activeDraft.market} expanded libraryDraft={activeDraft} libraryBindings={activeDraft.bindings ?? []} guided initialStage={query.get('step') === 'apply' ? 'apply' : query.get('step') === 'backtest' || view==='backtest' ? 'backtest' : 'rules'} initialSource={sourceMode} onStageChange={step => { const updated = new URLSearchParams(query); updated.set('step', step); setQuery(updated, { replace: true }) }} onSymbolChange={ticker => { setSymbol(ticker); setInputSymbol(ticker); const updated = new URLSearchParams(query); ticker ? updated.set('symbol', ticker) : updated.delete('symbol'); setQuery(updated, { replace: true }) }} onDraftSaved={draftSaved} onOpenScript={() => { const id = activeDraft?.id || 0; if (!id) { setError('先保存这份草稿，再切换到脚本编辑'); return } openWork(activeDraft as StrategyLibraryItem, 'my', symbol, true) }} />
   </section>
 
   const myView = (
@@ -265,7 +309,7 @@ export default function StrategyCenter() {
     {loading ? <p role="status">正在读取策略库…</p> : <>
       {view === 'studio' && <StrategyStudio key={[query.get('symbol'), query.get('market'), selectedId, studioReport?.id].join(':')} stocks={stocks} items={items} initialSymbol={query.get('symbol')||''} market={query.get('market')||selected?.market||'CN'} selected={selected} historical={studioReport?.id===snapshotId ? studioReport?.result||undefined : undefined} gallery={gallery} setGallery={setGallery} onSaved={load} onRules={(item,ticker)=>openWork(item,'my',ticker)} onOpenLibrary={(sym, mkt) => { if (sym) { setSymbol(sym); const next = new URLSearchParams(query); next.set('symbol', sym); if (mkt) next.set('market', mkt); setQuery(next, { replace: true }) } setLibraryOpen(true) }} autoEdit={query.get('edit')==='1'} forceScript={!!selected && isScriptItem(selected)} />}
       {libraryOpen && (
-        <Dialog open onOpenChange={open => { if (!open) setLibraryOpen(false) }}>
+        <Dialog open onOpenChange={open => { if (!open) { setLibraryOpen(false); setNewDraft(null); setEditing(false) } }}>
           <DialogContent className="strategy-dialog max-w-5xl max-h-[88vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{editing ? '编辑策略' : '我的策略'}</DialogTitle>
@@ -285,7 +329,7 @@ export default function StrategyCenter() {
                 </Button>
               </div>
             )}
-            {editing && selected && (
+            {editing && activeDraft && activeDraft.id > 0 && (
               <div className="sc-edit-tabs" role="tablist" aria-label="编辑方式">
                 <button type="button" role="tab" aria-selected="true">
                   表单
@@ -297,10 +341,11 @@ export default function StrategyCenter() {
                   onClick={() => {
                     const next = new URLSearchParams({
                       view: 'studio',
-                      strategy: String(selected.id),
+                      strategy: String(activeDraft.id),
                       edit: '1',
                     })
-                    if (selected.symbol) next.set('symbol', selected.symbol)
+                    if (activeDraft.symbol) next.set('symbol', activeDraft.symbol)
+                    sessionStorage.setItem('pw:returnToLibrary', '1')
                     setLibraryOpen(false)
                     setQuery(next)
                   }}

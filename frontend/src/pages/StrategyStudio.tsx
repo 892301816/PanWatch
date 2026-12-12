@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   fetchAPI,
   strategyApi,
@@ -173,6 +174,7 @@ export default function StrategyStudio({
   autoEdit = false,
   forceScript = false,
 }: Props) {
+  const navigate = useNavigate()
   const [draft, setDraft] = useState<Draft>(() =>
     scriptOnly(selected)
       ? {
@@ -334,11 +336,12 @@ export default function StrategyStudio({
     if (!editorWasOpen.current || typeof window === 'undefined') return
     if (sessionStorage.getItem('pw:returnToLibrary') !== '1') return
     sessionStorage.removeItem('pw:returnToLibrary')
-    const params = new URLSearchParams(window.location.search)
-    params.set('view', 'my')
-    params.set('library', '1')
-    window.location.href = `${window.location.pathname}?${params.toString()}`
-  }, [editorOpen])
+    // 关闭脚本编辑器回到「我的策略」列表；不要再打开条件策略编辑
+    const params = new URLSearchParams({ view: 'my' })
+    const savedId = selected?.id || draft.id
+    if (savedId) params.set('strategy', String(savedId))
+    navigate(`/strategy?${params.toString()}`, { replace: true })
+  }, [editorOpen, selected?.id, draft.id, navigate])
   useEffect(() => {
     if (autoEdit && !structured) setEditorOpen(true)
   }, [autoEdit, structured])

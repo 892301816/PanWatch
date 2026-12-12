@@ -29,7 +29,7 @@ export function validateRuleDraft(value: StrategyDraftInput, fields: StrategyFie
   return errors
 }
 
-export default function StrategyRuleEditor({ value, onChange, fields, presets, busy = false, onAiDraft, initialMode = '', guided = false }: {
+export default function StrategyRuleEditor({ value, onChange, fields, presets, busy = false, onAiDraft, onOpenScript, initialMode = '', guided = false }: {
   value: StrategyDraftInput
   onChange: (value: StrategyDraftInput) => void
   fields: StrategyField[]
@@ -38,6 +38,7 @@ export default function StrategyRuleEditor({ value, onChange, fields, presets, b
   initialMode?: string
   guided?: boolean
   onAiDraft?: (text: string) => Promise<void>
+  onOpenScript?: () => void
 }) {
   const [idea, setIdea] = useState('')
   const [pineOpen, setPine] = useState<{ code: string; unsupported: string[] } | null>(null)
@@ -68,7 +69,7 @@ export default function StrategyRuleEditor({ value, onChange, fields, presets, b
           return <button key={mode} type="button"
             aria-pressed={active}
             className={'px-3 py-1.5 text-xs ' + (active ? 'bg-primary text-primary-foreground' : 'text-muted-foreground')}
-            onClick={() => updateConfig({ mode })}>{mode === 'conditions' ? '条件' : '脚本'}</button>
+            onClick={() => { if (mode === 'script' && onOpenScript) { onOpenScript(); return } updateConfig({ mode }) }}>{mode === 'conditions' ? '条件' : '脚本'}</button>
         })}
       </div>
       <span className="text-xs text-muted-foreground">
