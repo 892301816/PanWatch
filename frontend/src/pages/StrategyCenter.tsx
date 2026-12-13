@@ -1,3 +1,4 @@
+import RotationLab from '@/components/RotationLab'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { fetchAPI, stocksApi, strategyApi, type StrategyDraft, type StrategyDraftInput, type StrategyLibraryItem, type StrategyPlaybook, type StrategyField, type StrategyPreset, type StrategyScanItem, type StrategyReportSummary, type BacktestRecord, type StrategyDecisionCheck } from '@panwatch/api'
@@ -14,8 +15,8 @@ import TemplateCatalog from '@/components/TemplateCatalog'
 import { saveTradeTransfer } from '@/lib/trade-intent-transfer'
 
 type Stock = { symbol: string; market: string; name: string; price?: number }
-type View = 'studio' | 'my' | 'opportunities' | 'backtest' | 'records'
-const views: Array<[View, string]> = [['studio', 'K线工作台'], ['my', '我的策略'], ['opportunities', '机会发现'], ['backtest', '回测报告'], ['records', '复盘记录']]
+type View = 'studio' | 'my' | 'opportunities' | 'backtest' | 'records' | 'rotation'
+const views: Array<[View, string]> = [['studio', 'K线工作台'], ['my', '我的策略'], ['rotation', '轮动研究'], ['opportunities', '机会发现'], ['backtest', '回测报告'], ['records', '复盘记录']]
 const marketName = (market: string) => ({ CN: 'A股', HK: '港股', US: '美股' }[market] || market)
 const message = (error: unknown) => error instanceof Error ? error.message : '请求失败，请重试'
 const pct = (value?: number | null) => value == null ? '--' : `${value.toFixed(2)}%`
@@ -307,6 +308,7 @@ export default function StrategyCenter() {
 
     {error && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 p-3 text-sm"><p>{error}</p><Button variant="ghost" onClick={() => { setError(''); void load() }}>重新读取策略</Button></div>}
     {loading ? <p role="status">正在读取策略库…</p> : <>
+      {view === 'rotation' && <RotationLab />}
       {view === 'studio' && <StrategyStudio key={[query.get('symbol'), query.get('market'), selectedId, studioReport?.id].join(':')} stocks={stocks} items={items} initialSymbol={query.get('symbol')||''} market={query.get('market')||selected?.market||'CN'} selected={selected} historical={studioReport?.id===snapshotId ? studioReport?.result||undefined : undefined} gallery={gallery} setGallery={setGallery} onSaved={load} onRules={(item,ticker)=>openWork(item,'my',ticker)} onOpenLibrary={(sym, mkt) => { if (sym) { setSymbol(sym); const next = new URLSearchParams(query); next.set('symbol', sym); if (mkt) next.set('market', mkt); setQuery(next, { replace: true }) } setLibraryOpen(true) }} autoEdit={query.get('edit')==='1'} forceScript={!!selected && isScriptItem(selected)} />}
       {libraryOpen && (
         <Dialog open onOpenChange={open => { if (!open) { setLibraryOpen(false); setNewDraft(null); setEditing(false) } }}>
@@ -362,7 +364,7 @@ export default function StrategyCenter() {
       {view === 'my' && !editing && <TemplateCatalog onCreated={() => void load()} />}
       {view === 'my' && !editing && myView}
       {candidateDate && <p className="mb-4 text-sm text-muted-foreground">接力候选池 · 入池日 {candidateDate}{symbol && ` · 回测标的 ${symbol}`}</p>}
-      {view !== 'my' && view !== 'studio' && !editing && <div className="mb-4 flex flex-wrap items-center gap-3"><label className="text-sm">我的策略<select aria-label="选择我的策略" className={`${selectClass} ml-2`} value={selectedId || ''} onChange={event => { go(view, Number(event.target.value)); setBatch(0); setResults(null) }}><option value="">{view === 'opportunities' || candidateDate ? '先选择一份策略' : '全部策略记录'}</option>{backtestItems.map(item => <option key={item.id} value={item.id}>{item.name} · {marketName(item.market)}</option>)}</select></label>{selected && !candidateDate && <Button variant="ghost" onClick={() => openWork(selected, view === 'backtest' ? 'backtest' : 'my')}>查看规则与应用范围</Button>}</div>}
+      {view !== 'my' && view !== 'studio' && view !== 'rotation' && !editing && <div className="mb-4 flex flex-wrap items-center gap-3"><label className="text-sm">我的策略<select aria-label="选择我的策略" className={`${selectClass} ml-2`} value={selectedId || ''} onChange={event => { go(view, Number(event.target.value)); setBatch(0); setResults(null) }}><option value="">{view === 'opportunities' || candidateDate ? '先选择一份策略' : '全部策略记录'}</option>{backtestItems.map(item => <option key={item.id} value={item.id}>{item.name} · {marketName(item.market)}</option>)}</select></label>{selected && !candidateDate && <Button variant="ghost" onClick={() => openWork(selected, view === 'backtest' ? 'backtest' : 'my')}>查看规则与应用范围</Button>}</div>}
       {view === 'opportunities' && <>
         <section className="rounded-xl border border-border bg-card p-4 md:p-5" aria-label="按我的策略找机会"><h2 className="text-lg font-semibold">按我的策略检查候选</h2><p className="my-3 text-sm leading-6 text-muted-foreground">候选检查只判断入场条件；操作前检查使用实际启用版本，并核对账户与价量。每批最多30只，按关注列表顺序检查，不代表全市场扫描。</p>
           <div className="flex flex-wrap items-center gap-3"><select aria-label="候选范围" className={selectClass} value={universe} onChange={event => { setUniverse(event.target.value); setResults(null) }}><option value="watchlist">我的关注</option><option value="single">单票检查</option></select>{universe === 'watchlist' && pool.length > 30 && <select aria-label="检查批次" className={selectClass} value={batch} onChange={event => { setBatch(Number(event.target.value)); setResults(null) }}>{Array.from({ length: Math.ceil(pool.length / 30) }, (_, i) => <option key={i} value={i}>{i * 30 + 1}—{Math.min(pool.length, (i + 1) * 30)} / {pool.length}只</option>)}</select>}{universe === 'single' && <input aria-label="候选证券代码" placeholder={intentMarket==='CN'?'6位A股代码':'证券代码'} className={selectClass} value={inputSymbol} onChange={event => { seq.current++; setScanBusy(false); setResults(null); setInputSymbol(event.target.value) }} />}<label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={allowNetwork} onChange={event => setAllowNetwork(event.target.checked)} />缺行情时尝试补数（较慢）</label><Button disabled={!selected || scanBusy} onClick={() => { if (universe === 'single' && !/^\d{6}$/.test(inputSymbol.trim())) { setError('单票检查请填写6位A股代码。'); return } void scan(universe === 'single' ? [{ symbol: inputSymbol.trim(), market: selected?.market || 'CN', name: inputSymbol.trim() }] : pool.slice(batch * 30, batch * 30 + 30)) }}>{scanBusy ? '正在检查候选…' : '检查候选'}</Button></div>

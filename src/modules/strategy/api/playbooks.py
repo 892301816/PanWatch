@@ -483,6 +483,48 @@ def chart_preview(payload: ChartPreviewIn, db: Session = Depends(get_db)):
     }
 
 
+class RotationBacktestIn(BaseModel):
+    symbol_a: str = Field(min_length=1, max_length=16)
+    symbol_b: str = Field(min_length=1, max_length=16)
+    method: Literal["ratio_ma", "momentum"] = "ratio_ma"
+    lookback: int = Field(default=20, ge=2, le=250)
+    rebalance: int = Field(default=5, ge=1, le=60)
+    start: str | None = None
+    end: str | None = None
+    cost_rate: float = Field(default=0.0002, ge=0, le=0.01)
+    days: int = Field(default=1400, ge=60, le=5000)
+
+
+@router.get("/rotation/series")
+def rotation_series(
+    symbol_a: str,
+    symbol_b: str,
+    days: int = 1400,
+    ma1: int = 20,
+    ma2: int = 60,
+):
+    from src.modules.strategy import rotation
+
+    return rotation.rotation_series(symbol_a, symbol_b, days=days, ma_lengths=(ma1, ma2))
+
+
+@router.post("/rotation/backtest")
+def rotation_backtest(payload: RotationBacktestIn):
+    from src.modules.strategy import rotation
+
+    return rotation.rotation_backtest(
+        payload.symbol_a,
+        payload.symbol_b,
+        method=payload.method,
+        lookback=payload.lookback,
+        rebalance=payload.rebalance,
+        start=payload.start,
+        end=payload.end,
+        cost_rate=payload.cost_rate,
+        days=payload.days,
+    )
+
+
 @router.post("/backtest")
 def backtest(payload: BacktestIn, db: Session = Depends(get_db)):
     if payload.chart_script is not None and (payload.draft_id or payload.revision_id or any(
