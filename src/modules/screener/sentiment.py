@@ -425,6 +425,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
         leader_status=leader_info["status"],
         leader_reason=leader_info.get("reason") or "",
         broken_avg=broken_avg,
+        dt_count=dt_n,
     )
 
     reasons: list[str] = []
@@ -471,6 +472,7 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
             zhaban_rate=zhaban_rate,
             premium=premium,
             promotion=promotion,
+            dt_count=dt_n,
         ),
         "reasons": reasons,
     }
@@ -634,7 +636,7 @@ def _fade_signal(premium, zhaban_rate, broken_avg) -> bool:
 
 def _score_and_stage(
     *, zt_count, max_height, zhaban_rate, premium, promotion,
-    leader_status, leader_reason, broken_avg,
+    leader_status, leader_reason, broken_avg, dt_count=0,
 ) -> tuple[int, str, str]:
     relay_strong = _relay_strong(premium, promotion, zhaban_rate)
     stage = "震荡"
@@ -682,10 +684,20 @@ def _score_and_stage(
     score -= max(0, zhaban_rate - 25) * 0.6
     score += min(10, zt_count / 10)
     score += min(8, (max_height or 0) * 1.2)
+    dt_penalty = min(12.0, max(0, dt_count) * 0.6)
+    if dt_count >= 20:
+        dt_penalty += 4.0
+    score -= dt_penalty
+    if dt_count >= 20 and zt_count < 40:
+        stage = "退潮"
+        verdict = "跌停明显放大、亏钱效应扩散，降低仓位"
+    elif dt_count >= 10 and dt_count * 2 >= zt_count and stage in ("高潮", "发酵", "修复"):
+        stage = "分歧"
+        verdict = "跌停家数与涨停数接近，情绪实质转弱，注意分歧"
     return max(0, min(100, round(score))), stage, verdict
 
 
-def _score_breakdown(*, zt_count, max_height, zhaban_rate, premium, promotion) -> list[dict]:
+def _score_breakdown(*, zt_count, max_height, zhaban_rate, premium, promotion, dt_count=0) -> list[dict]:
     """把温度分拆成可解释的加减项（与 _score_and_stage 的权重一一对应）。"""
     parts: list[dict] = [{"label": "基础分", "value": 50.0, "detail": "所有市场从 50 分起算"}]
     score = 50.0
@@ -710,6 +722,13 @@ def _score_breakdown(*, zt_count, max_height, zhaban_rate, premium, promotion) -
     delta = min(8, (max_height or 0) * 1.2)
     score += delta
     parts.append({"label": "最高连板", "value": round(delta, 1), "detail": f"{max_height} 板 × 1.2（上限 8）"})
+    dt_delta = -min(12.0, max(0, dt_count) * 0.6)
+    detail = f"{dt_count} 家，每 1 家 −0.6（上限 −12）"
+    if dt_count >= 20:
+        dt_delta -= 4.0
+        detail += "；≥20 家再 −4"
+    score += dt_delta
+    parts.append({"label": "跌停家数", "value": round(dt_delta, 1), "detail": detail})
     parts.append({"label": "合计", "value": round(max(0, min(100, score)), 1), "detail": "最终温度（0–100）"})
     return parts
 
@@ -777,6 +796,7 @@ def history(days: int = 20, end_date: str | None = None) -> dict:
             leader_status="broken" if broken_leader else "limit_up" if metrics["max_height"] else "unknown",
             leader_reason="abnormal" if room is not None and room <= ABNORMAL_ROOM else "",
             broken_avg=metrics["broken"]["avg_pct"],
+            dt_count=metrics["dt_count"],
         )
         points.append({
             "trade_date": day,

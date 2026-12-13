@@ -968,7 +968,7 @@ export default function ScreenerPage() {
                   </table>
                   <p className="mt-1 text-muted-foreground">
                     阶段：龙一涨停且高度≥6、炸板率&lt;30% → 高潮；高度≥4、炸板率&lt;32%、晋级率≥20% → 发酵；炸板率&gt;35% 或 1→2 晋级率&lt;15% → 分歧；高度≤2 且涨停&lt;40 → 冰点。
-                  </p>
+                  跌停家数按每家 −0.6 扣分（上限 −12，≥20 家再 −4）；跌停 ≥20 且涨停 &lt;40，或跌停家数接近涨停数时，阶段降为退潮/分歧。</p>
                 </div>
               </details>
             </section>
