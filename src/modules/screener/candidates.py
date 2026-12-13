@@ -16,6 +16,7 @@ import time
 from sqlalchemy import bindparam, text
 
 from src.platform.persistence.database import SessionLocal
+from src.modules.screener import limit_up_service
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ def build(today: str | None = None, *, force: bool = False) -> dict:
     from src.modules.screener import limitup_score
     from src.modules.screener.snapshot import latest_trade_date
 
-    trade_date = today or latest_trade_date().isoformat()
+    trade_date = limit_up_service.resolve_trade_date(today or latest_trade_date().isoformat())
     key = trade_date
     cached = _cache.get(key)
     if cached and not force and time.time() - float(cached.get("_ts") or 0) < _CACHE_TTL:

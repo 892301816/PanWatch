@@ -301,6 +301,14 @@ def search_stocks(
     return {"items": items, "total": len(items)}
 
 
+@router.post("/limit-up/backfill")
+def post_limit_up_backfill(days: int = Query(default=10, ge=1, le=20)):
+    """回补最近 N 个交易日涨停池（封单/首封缺失时用东财重刷）。"""
+    from src.modules.screener import limit_up_service
+
+    return limit_up_service.backfill_recent(days)
+
+
 @router.get("/themes/strength")
 def get_theme_strength(
     date: str | None = Query(default=None, description="YYYY-MM-DD"),
@@ -753,6 +761,98 @@ def get_score_samples(
 
 # ── 候选池关注与胜率跟踪 ─────────────────────────────────────────────
 
+
+
+_WATCH_AI_SYSTEM = (
+    "你是 A 股短线打板研究员。基于给定数据，判断这只票明天可能的走势与风险。\n"
+    "只输出 JSON：{\"verdict\":\"看多/中性/看空\",\"thesis\":\"两句话内的核心逻辑\","
+    "\"risks\":[\"风险点\"],\"plan\":\"次日操作建议（竞价/开盘/止损）\",\"confidence\":0-100}\n"
+    "要求：结论必须落到可执行动作，不写空话；数据不足时明确说不确定。"
+)
+
+
+def _watch_ai_text(result: dict) -> str:
+    parts = [
+        str(result.get("verdict") or ""),
+        str(result.get("thesis") or ""),
+    ]
+    risks = result.get("risks") or []
+    if risks:
+        parts.append("风险：" + "、".join(str(item) for item in risks))
+    if result.get("plan"):
+        parts.append("计划：" + str(result.get("plan")))
+    return " | ".join(part for part in parts if part)
+
+
+async def generate_watch_ai(row: dict, model_id: int | None = None) -> dict:
+    """生成个股 AI 研判并写入跟踪表（供手动接口与新增跟踪时自动调用）。"""
+    import asyncio
+    import json
+    import os
+    from datetime import datetime
+
+    from src.platform.ai.ai_failover import get_configured_failover_client
+    from src.platform.persistence.database import SessionLocal
+
+    day = str(row.get("trade_date") or snapshot.latest_trade_date().isoformat())
+    context = {
+        "symbol": row.get("symbol"),
+        "signal_day": day,
+        "name": row.get("name"),
+        "score": row.get("score"),
+    }
+    try:
+        context.update(_stock_context(str(row.get("symbol")), day))
+    except Exception:  # noqa: BLE001
+        logger.warning("[关注] 读取个股上下文失败", exc_info=True)
+
+    db = SessionLocal()
+    try:
+        client = get_configured_failover_client(db, model_id)
+        content = await asyncio.wait_for(
+            client.chat(
+                _WATCH_AI_SYSTEM,
+                json.dumps(context, ensure_ascii=False)[:6000],
+                temperature=0.3,
+            ),
+            timeout=float(os.environ.get("AI_WATCH_TIMEOUT", "60")),
+        )
+    finally:
+        db.close()
+
+    raw = (content or "").strip()
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    try:
+        result = json.loads(raw[start:end + 1]) if start >= 0 and end > start else {"verdict": "", "thesis": raw}
+    except ValueError:
+        result = {"verdict": "", "thesis": raw}
+    text = _watch_ai_text(result)
+
+    from src.modules.screener import watchtrack
+
+    local = SessionLocal()
+    try:
+        record = local.query(watchtrack.CandidateTrack).filter(watchtrack.CandidateTrack.id == row.get("id")).first()
+        if record is not None:
+            record.ai_view = text
+            record.ai_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            local.commit()
+    finally:
+        local.close()
+    return {"analysis": result, "text": text}
+
+
+def _auto_watch_ai_worker(row: dict) -> None:
+    import asyncio
+
+    try:
+        asyncio.run(generate_watch_ai(row))
+    except Exception:  # noqa: BLE001
+        logger.warning("[关注] 自动生成 AI 研判失败 %s", row.get("symbol"), exc_info=True)
+
+
 class WatchIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=16)
     name: str = ""
@@ -797,6 +897,17 @@ def add_watch(payload: WatchIn, db: Session = Depends(get_db)):
                 added = True
         except Exception as exc:  # noqa: BLE001
             logger.warning("[关注] 加入自选失败 %s: %s", payload.symbol, exc)
+    try:
+        import threading
+
+        threading.Thread(
+            target=_auto_watch_ai_worker,
+            args=(dict(row),),
+            daemon=True,
+            name=f"watch-ai-{row.get('symbol')}",
+        ).start()
+    except Exception:  # noqa: BLE001
+        logger.warning("[关注] 启动自动 AI 研判失败 %s", row.get("symbol"))
     return {**row, "watchlist_added": added}
 
 
@@ -968,6 +1079,40 @@ def _stock_context(symbol: str, day: str) -> dict:
             context["recent_pct"] = [round((closes[i] / closes[i - 1] - 1) * 100, 2) for i in range(1, len(closes))]
         if closes:
             context["latest_close"] = closes[-1]
+        bar_rows = db.execute(
+            _text(
+                "SELECT trade_date, open, high, low, close, volume, amount FROM daily_bars "
+                "WHERE symbol = :s AND trade_date <= :day ORDER BY trade_date DESC LIMIT 6"
+            ),
+            {"s": symbol, "day": day},
+        ).fetchall()
+        context["recent_bars"] = [
+            {
+                "date": str(row[0]),
+                "open": round(float(row[1] or 0), 2),
+                "high": round(float(row[2] or 0), 2),
+                "low": round(float(row[3] or 0), 2),
+                "close": round(float(row[4] or 0), 2),
+                "volume": float(row[5] or 0),
+                "amount": float(row[6] or 0),
+            }
+            for row in bar_rows[::-1]
+        ]
+        auction_row = db.execute(
+            _text(
+                "SELECT trade_date, pct, amount, volume FROM auction_snapshot "
+                "WHERE symbol = :s AND trade_date <= :day ORDER BY trade_date DESC LIMIT 1"
+            ),
+            {"s": symbol, "day": day},
+        ).fetchone()
+        if auction_row:
+            context["auction"] = {
+                "date": str(auction_row[0]),
+                "pct": auction_row[1],
+                "amount": auction_row[2],
+                "volume": auction_row[3],
+            }
+        context["intraday_note"] = "历史分时不落库，只能参考日线、竞价与涨停池字段"
         pool_row = db.execute(
             _text(
                 "SELECT trade_date, limit_up_days, first_seal_time, break_count, seal_fund, "

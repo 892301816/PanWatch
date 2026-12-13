@@ -302,12 +302,107 @@ def _persist(db: Session, trade_date: str, rows: list[dict], meta: dict) -> Limi
     return run
 
 
+
+
+def resolve_trade_date(trade_date: str | None = None) -> str:
+    """把非交易日/未来日期归一到最近交易日，避免周末写入错误的涨停池。"""
+    from src.modules.screener.snapshot import latest_trade_date
+    from src.platform.scheduling.trading_calendar import is_trading_day
+
+    latest = latest_trade_date().isoformat()
+    if not trade_date:
+        return latest
+    try:
+        day = date_cls.fromisoformat(str(trade_date)[:10])
+    except ValueError:
+        return latest
+    if trade_date > latest or not is_trading_day("CN", day):
+        return latest
+    return trade_date
+
+
+
+
+def cleanup_non_trading_days() -> int:
+    """删除历史上误写入的非交易日涨停池（例如周末重启后写入的当天）。"""
+    from sqlalchemy import text
+
+    from src.platform.persistence.database import SessionLocal
+    from src.platform.scheduling.trading_calendar import is_trading_day
+
+    removed = 0
+    db = SessionLocal()
+    try:
+        days = [str(row[0]) for row in db.execute(text("SELECT DISTINCT trade_date FROM limit_up_pool")).fetchall()]
+        for day in days:
+            try:
+                parsed = date_cls.fromisoformat(day[:10])
+            except ValueError:
+                continue
+            if is_trading_day("CN", parsed):
+                continue
+            result = db.execute(text("DELETE FROM limit_up_pool WHERE trade_date = :day"), {"day": day})
+            db.execute(text("DELETE FROM limit_up_pool_runs WHERE trade_date = :day"), {"day": day})
+            removed += int(result.rowcount or 0)
+        db.commit()
+    finally:
+        db.close()
+    return removed
+
+
+def backfill_recent(days: int = 10) -> dict:
+    """回补最近 N 个交易日涨停池：缺行或封单/首封字段缺失时用东财重刷。"""
+    from sqlalchemy import text
+
+    from src.platform.persistence.database import SessionLocal
+
+    cleanup_non_trading_days()
+    limit_days = max(1, min(int(days or 10), 20))
+    db = SessionLocal()
+    try:
+        dates = [
+            str(row[0])
+            for row in db.execute(
+                text("SELECT DISTINCT trade_date FROM daily_bars ORDER BY trade_date DESC LIMIT :n"),
+                {"n": limit_days},
+            ).fetchall()
+        ]
+    finally:
+        db.close()
+
+    refreshed: dict[str, int] = {}
+    skipped: list[str] = []
+    for day in sorted(dates):
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                text(
+                    "SELECT COUNT(*), SUM(CASE WHEN seal_fund IS NULL OR seal_fund = 0 "
+                    "OR first_seal_time IS NULL OR first_seal_time = '' THEN 1 ELSE 0 END) "
+                    "FROM limit_up_pool WHERE trade_date = :day"
+                ),
+                {"day": day},
+            ).fetchone()
+        finally:
+            db.close()
+        total = int(rows[0] or 0) if rows else 0
+        incomplete = int(rows[1] or 0) if rows else 0
+        if total > 0 and incomplete == 0:
+            skipped.append(day)
+            continue
+        pool = get_pool(day, refresh=True)
+        if pool.get("items"):
+            refreshed[day] = len(pool["items"])
+    return {"refreshed": refreshed, "skipped": skipped}
+
+
 def get_pool(
     trade_date: str,
     *,
     db: Session | None = None,
     refresh: bool = False,
 ) -> dict:
+    trade_date = resolve_trade_date(trade_date)
     own = db is None
     session = db or SessionLocal()
     try:
