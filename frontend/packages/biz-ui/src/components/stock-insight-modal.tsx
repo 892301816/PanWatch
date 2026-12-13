@@ -1,3 +1,4 @@
+import MiniKlineChart from './mini-kline-chart'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { Copy, Download, ExternalLink, RefreshCw, Share2, Sparkles } from 'lucide-react'
@@ -1693,60 +1694,7 @@ export default function StockInsightModal(props: {
                           <div className="h-32 rounded bg-accent/30 animate-pulse" />
                         ) : miniKlines.length > 0 && miniKlineExtrema ? (
                           <div className="relative">
-                            <svg
-                              viewBox="0 0 320 140"
-                              preserveAspectRatio="none"
-                              className="w-full h-32 cursor-crosshair"
-                              onClick={() => setTab('kline')}
-                              onMouseLeave={() => setMiniHoverIdx(null)}
-                              onMouseMove={(e) => {
-                                const rect = e.currentTarget.getBoundingClientRect()
-                                const x = e.clientX - rect.left
-                                const ratio = rect.width > 0 ? x / rect.width : 0
-                                const idx = Math.floor(ratio * miniKlines.length)
-                                setMiniHoverIdx(Math.max(0, Math.min(miniKlines.length - 1, idx)))
-                              }}
-                            >
-                              <title>悬停看涨跌，点击进入交互式K线</title>
-                              {miniKlines.map((k, idx) => {
-                                const xStep = 320 / miniKlines.length
-                                const x = xStep * idx + xStep / 2
-                                const bodyW = Math.max(2, xStep * 0.5)
-                                const span = Math.max(0.0001, miniKlineExtrema.high - miniKlineExtrema.low)
-                                const toY = (v: number) => 88 - ((v - miniKlineExtrema.low) / span) * 78
-                                const maxVol = Math.max(1, ...miniKlines.map(item => Number(item.volume) || 0))
-                                const yOpen = toY(Number(k.open))
-                                const yClose = toY(Number(k.close))
-                                const yHigh = toY(Number(k.high))
-                                const yLow = toY(Number(k.low))
-                                const up = Number(k.close) >= Number(k.open)
-                                const color = up ? '#ef4444' : '#10b981'
-                                const bodyTop = Math.min(yOpen, yClose)
-                                const bodyH = Math.max(1.4, Math.abs(yOpen - yClose))
-                                const volH = Math.max(0.8, ((Number(k.volume) || 0) / maxVol) * 34)
-                                const active = miniHoverIdx === idx
-                                return (
-                                  <g key={`${k.date}-${idx}`}>
-                                    {active && <rect x={x - xStep / 2} y={4} width={xStep} height={132} fill="rgba(59,130,246,0.10)" />}
-                                    <line x1={x} y1={yHigh} x2={x} y2={yLow} stroke={color} strokeWidth="1" />
-                                    <rect x={x - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH} fill={color} rx="0.6" />
-                                    <rect x={x - bodyW / 2} y={134 - volH} width={bodyW} height={volH} fill={color} opacity="0.55" rx="0.4" />
-                                  </g>
-                                )
-                              })}
-                              <text x={2} y={100} fontSize="7" fill="#94a3b8" opacity="0.75">量</text>
-                              {miniHoverIdx != null && (
-                                <line
-                                  x1={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
-                                  y1={2}
-                                  x2={(320 / miniKlines.length) * miniHoverIdx + (320 / miniKlines.length) / 2}
-                                  y2={136}
-                                  stroke="rgba(148,163,184,0.65)"
-                                  strokeWidth="0.8"
-                                  strokeDasharray="2 2"
-                                />
-                              )}
-                            </svg>
+                            <MiniKlineChart bars={miniKlines} hoverIndex={miniHoverIdx} onHover={setMiniHoverIdx} onClick={() => setTab('kline')} />
                             {miniHovered && (
                               <div
                                 className="pointer-events-none absolute top-0 z-10 min-w-[132px] rounded-md border border-border bg-card/95 px-2 py-1 text-[10.5px] leading-4 shadow-lg backdrop-blur"
