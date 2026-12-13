@@ -47,6 +47,7 @@ import './strategy-studio.css'
 
 /** Pine 脚本是工作台唯一主线：结构化条件区保留代码，但默认不展示。 */
 const SHOW_STRUCTURED = false
+const INSTRUMENT_KEY = 'pw:studio:instrument'
 const STUDIO_INTERVALS = ['1d', '1w', '1m']
 /** 图表区高度：与回测 dock 各自独立记忆 */
 const CHART_HEIGHT_KEY = 'pw:studio:chart-height'
@@ -236,6 +237,17 @@ export default function StrategyStudio({
         market,
         kind: 'stock',
       }
+    try {
+      const stored = JSON.parse(localStorage.getItem(INSTRUMENT_KEY) || 'null')
+      if (stored?.symbol) {
+        return {
+          symbol: String(stored.symbol),
+          name: String(stored.name || stored.symbol),
+          market: stored.market || market,
+          kind: stored.kind === 'index' ? 'index' : 'stock',
+        }
+      }
+    } catch { /* ignore broken memory */ }
     return stocks.length ? { ...stocks[0], kind: 'stock' } : indices[0]
   })
   const options = [
@@ -331,6 +343,23 @@ export default function StrategyStudio({
   const [stockDetailOpen, setStockDetailOpen] = useState(false)
   // 关闭脚本编辑器：若从「我的策略」进来，则返回并重新打开弹窗
   const editorWasOpen = useRef(false)
+  useEffect(() => {
+    try {
+      localStorage.setItem(INSTRUMENT_KEY, JSON.stringify({
+        symbol: instrument.symbol,
+        name: instrument.name,
+        market: instrument.market,
+        kind: instrument.kind,
+      }))
+    } catch { /* storage may be full */ }
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('view') !== 'studio') return
+    params.set('symbol', instrument.symbol)
+    params.set('market', instrument.market)
+    window.history.replaceState(null, '', `${window.location.pathname}?${params.toString()}`)
+  }, [instrument.symbol, instrument.market, instrument.name, instrument.kind])
+
   useEffect(() => {
     if (editorOpen) { editorWasOpen.current = true; return }
     if (!editorWasOpen.current || typeof window === 'undefined') return
@@ -443,7 +472,7 @@ export default function StrategyStudio({
   const plainStock =
     instrument.kind === 'stock' &&
     instrument.market === 'CN' &&
-    /^(000|001|002|003|300|301|600|601|603|605|688|689)\d{3}$/.test(
+    /^(000|001|002|003|300|301|600|601|603|605|688|689|510|511|512|513|514|515|516|517|518|560|561|562|563|588|589|159|161|162|163|164|165|166|167|168|169)\d{3}$/.test(
       instrument.symbol,
     )
   const selectedStrategy = structured || lastSaved
@@ -521,7 +550,7 @@ export default function StrategyStudio({
     (!compatible
       ? '所选策略与当前标的范围不符'
       : !plainStock
-        ? '仅看图研究 · 单票回测支持沪深普通 A 股'
+        ? '仅看图研究 · 单票回测支持沪深 A 股与场内 ETF'
         : dirty
           ? '草稿已修改，尚未应用到图表'
           : useSnapshot
@@ -781,7 +810,7 @@ export default function StrategyStudio({
   function runBacktest() {
     if (busy) return
     if (!plainStock) {
-      setNotice('仅沪深普通 A 股支持单票日线回测')
+      setNotice('支持沪深 A 股与场内 ETF 单票日线回测')
       return
     }
     if (!compatible) {
@@ -1100,7 +1129,7 @@ export default function StrategyStudio({
         canBacktest={plainStock && compatible}
         backtestHint={
           !plainStock
-            ? '仅沪深普通 A 股支持单票日线回测'
+            ? '支持沪深 A 股与场内 ETF 单票日线回测'
             : '所选策略与当前标的范围不符'
         }
         favorite={favorite}
@@ -1352,12 +1381,16 @@ export default function StrategyStudio({
           params.set('view', 'studio')
           params.set('strategy', String(id))
           params.set('mode', kind)
-          window.location.href = `${window.location.pathname}?${params.toString()}`
+          if (instrument.symbol) {
+            params.set('symbol', instrument.symbol)
+            params.set('market', instrument.market)
+          }
+          navigate(`/strategy?${params.toString()}`, { replace: true })
         }}
         canBacktest={plainStock && compatible}
         backtestHint={
           !plainStock
-            ? '仅沪深普通 A 股支持单票日线回测'
+            ? '支持沪深 A 股与场内 ETF 单票日线回测'
             : '所选策略与当前标的范围不符'
         }
       />

@@ -404,8 +404,14 @@ def run_single_backtest(
         }
 
     ordinary_prefixes = ("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689")
-    if market != "CN" or len(symbol) != 6 or not symbol.isdigit() or not symbol.startswith(ordinary_prefixes):
-        return fail("unsupported_instrument", "当前仅支持沪深普通 A 股；ETF、B股、北交所及港美股等场景未适配")
+    etf_prefixes = (
+        "510", "511", "512", "513", "514", "515", "516", "517", "518",
+        "560", "561", "562", "563", "588", "589",
+        "159", "161", "162", "163", "164", "165", "166", "167", "168", "169",
+    )
+    is_etf = symbol.startswith(etf_prefixes)
+    if market != "CN" or len(symbol) != 6 or not symbol.isdigit() or not (symbol.startswith(ordinary_prefixes) or is_etf):
+        return fail("unsupported_instrument", "当前仅支持沪深普通 A 股与场内 ETF；B股、北交所及港美股等场景未适配")
     lot_size = 200 if symbol.startswith(("688", "689")) else 100
     limit_pct = limit_threshold(symbol)
     try:
