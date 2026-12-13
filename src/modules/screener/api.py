@@ -841,6 +841,12 @@ async def generate_watch_ai(row: dict, model_id: int | None = None) -> dict:
             local.commit()
     finally:
         local.close()
+    try:
+        from src.modules.screener import watch_automation
+
+        await watch_automation.generate_plan_for_track(row.get("id"))
+    except Exception:  # noqa: BLE001
+        logger.warning("[关注] 自动生成操作计划失败 %s", row.get("symbol"), exc_info=True)
     return {"analysis": result, "text": text}
 
 
@@ -919,6 +925,31 @@ def list_watch(date: str | None = Query(default=None), days: int = Query(default
     result = watchtrack.listing(date, days)
     if with_context:
         result["items"] = watchtrack.with_desk_context(result["items"])
+    from src.platform.persistence.database import SessionLocal
+    from src.platform.persistence.models import OperationPlan, PriceAlertRule
+
+    local = SessionLocal()
+    try:
+        for item in result["items"]:
+            plan = (
+                local.query(OperationPlan)
+                .filter(OperationPlan.stock_symbol == item["symbol"], OperationPlan.market == "CN")
+                .order_by(OperationPlan.plan_date.desc(), OperationPlan.id.desc())
+                .first()
+            )
+            if plan is None:
+                continue
+            item["plan_id"] = plan.id
+            item["plan_date"] = plan.plan_date
+            item["plan_summary"] = (plan.summary or plan.overall_judgment or "").strip()[:160]
+            item["plan_status"] = plan.status
+            item["plan_alert_count"] = (
+                local.query(PriceAlertRule)
+                .filter(PriceAlertRule.source_plan_id == plan.id)
+                .count()
+            )
+    finally:
+        local.close()
     return result
 
 
@@ -937,6 +968,111 @@ def delete_watch(track_id: int):
     from src.modules.screener import watchtrack
 
     return {"removed": watchtrack.remove(track_id)}
+
+
+class WatchAutomationIn(BaseModel):
+    auto_plan: bool | None = None
+    auto_alert: bool | None = None
+    intraday: bool | None = None
+    plan_mode: str | None = Field(default=None, pattern="^(candidate|operation_plan)$")
+
+
+@router.post("/watch/candidate-test")
+def watch_candidate_test():
+    from src.modules.screener import candidate_alerts
+
+    result = candidate_alerts.send_test_alert()
+    if result is None:
+        raise HTTPException(404, "暂无可测试的跟踪股票")
+    return result
+
+
+@router.get("/watch/candidate-rules")
+def watch_candidate_rules():
+    from src.modules.screener.candidate_alerts import CANDIDATE_RULES
+
+    return {"rules": CANDIDATE_RULES}
+
+
+@router.get("/watch/automation")
+def get_watch_automation():
+    from src.modules.screener import watch_automation
+    from src.platform.persistence.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        return watch_automation.get_automation(db)
+    finally:
+        db.close()
+
+
+@router.put("/watch/automation")
+def update_watch_automation(payload: WatchAutomationIn):
+    from src.modules.screener import watch_automation
+    from src.platform.persistence.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        return watch_automation.set_automation(db, payload.model_dump(exclude_none=True))
+    finally:
+        db.close()
+
+
+@router.post("/watch/{track_id}/plan")
+async def generate_watch_plan(track_id: int):
+    from src.modules.screener import watch_automation
+
+    plan_id = await watch_automation.generate_plan_for_track(track_id, force=True)
+    if plan_id is None:
+        raise HTTPException(502, "操作计划生成失败，请确认已配置 AI 模型")
+    return {"plan_id": plan_id}
+
+
+@router.get("/watch/alerts")
+def watch_alerts(limit: int = Query(default=20, ge=1, le=100)):
+    """跟踪股票的计划提醒（竞价/盘中），用于站内通知。"""
+    from src.modules.screener import watchtrack
+    from src.platform.persistence.database import SessionLocal
+    from src.platform.persistence.models import StockSuggestion
+
+    db = SessionLocal()
+    try:
+        symbols = [
+            row.symbol
+            for row in db.query(watchtrack.CandidateTrack)
+            .filter(watchtrack.CandidateTrack.archived == 0)
+            .all()
+        ]
+        if not symbols:
+            return {"items": []}
+        rows = (
+            db.query(StockSuggestion)
+            .filter(
+                StockSuggestion.stock_symbol.in_(symbols),
+                StockSuggestion.agent_name == "intraday_monitor",
+            )
+            .order_by(StockSuggestion.id.desc())
+            .limit(limit * 3)
+            .all()
+        )
+        items = [
+            {
+                "id": row.id,
+                "symbol": row.stock_symbol,
+                "name": row.stock_name,
+                "label": row.action_label,
+                "signal": row.signal,
+                "reason": row.reason,
+                "created_at": row.created_at.isoformat() if row.created_at else "",
+                "plan_id": (row.meta or {}).get("plan_id"),
+                "phase": (row.meta or {}).get("phase", ""),
+            }
+            for row in rows
+            if (row.meta or {}).get("plan_id") or (row.meta or {}).get("strategy") == "candidate"
+        ][:limit]
+        return {"items": items}
+    finally:
+        db.close()
 
 
 @router.get("/watch/stats")

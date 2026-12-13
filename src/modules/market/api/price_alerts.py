@@ -93,6 +93,9 @@ def _to_response(rule: PriceAlertRule) -> dict:
         "last_trigger_price": rule.last_trigger_price,
         "trigger_count_today": rule.trigger_count_today or 0,
         "trigger_date": rule.trigger_date or "",
+        "source": rule.source or "",
+        "source_plan_id": rule.source_plan_id,
+        "source_label": rule.source_label or "",
         "created_at": _format_datetime(rule.created_at),
         "updated_at": _format_datetime(rule.updated_at),
     }

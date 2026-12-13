@@ -260,6 +260,22 @@ export const screenerApi = {
   removeWatch: (id: number) =>
     fetchAPI<{ removed: boolean }>(`/screener/watch/${id}`, { method: 'DELETE' }),
   watchStats: () => fetchAPI<WatchStats>('/screener/watch/stats', { timeoutMs: 60000 }),
+  watchAutomation: () =>
+    fetchAPI<{ auto_plan: boolean; auto_alert: boolean; intraday: boolean; plan_mode: 'candidate' | 'operation_plan' }>('/screener/watch/automation'),
+  updateWatchAutomation: (payload: { auto_plan?: boolean; auto_alert?: boolean; intraday?: boolean; plan_mode?: 'candidate' | 'operation_plan' }) =>
+    fetchAPI<{ auto_plan: boolean; auto_alert: boolean; intraday: boolean; plan_mode: 'candidate' | 'operation_plan' }>('/screener/watch/automation', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testCandidateAlert: () =>
+    fetchAPI<{ symbol: string; name: string; label: string; signal: string; action: string }>('/screener/watch/candidate-test', { method: 'POST' }),
+  candidateRules: () =>
+    fetchAPI<{ rules: Array<{ id: string; title: string; action: string; detail: string }> }>('/screener/watch/candidate-rules'),
+  watchAlerts: () =>
+    fetchAPI<{ items: Array<{ id: number; symbol: string; name: string; label: string; signal: string; reason: string; created_at: string; plan_id?: number; phase?: string }> }>('/screener/watch/alerts'),
+  generateWatchPlan: (id: number) =>
+    fetchAPI<{ plan_id: number }>(`/screener/watch/${id}/plan`, { method: 'POST', timeoutMs: 180000 }),
+
   analyzeWatch: (id: number, modelId?: number) =>
     fetchAPI<{ analysis: Record<string, unknown>; text: string }>('/screener/watch/ai', {
       method: 'POST',
@@ -477,6 +493,11 @@ export interface WatchTrackItem {
   added_at: string
   ai_view: string
   ai_at: string
+  plan_id?: number
+  plan_date?: string
+  plan_summary?: string
+  plan_status?: string
+  plan_alert_count?: number
   next_limit_up: number | null
   next_pct: number | null
   settled: boolean
