@@ -202,6 +202,14 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
     return () => { alive = false }
   }, [reload, date])
 
+  // 页面停留在题材强度时，每 5 分钟自动读取一次最新快照（16:33 后落库）
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setReload(value => value + 1)
+    }, 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   useEffect(() => {
     if (!data?.trade_date) { setTrendAll(null); setTrendCodes([]); return }
     const codes = (data?.items || []).slice(0, 60).map(item => item.code).filter(Boolean)

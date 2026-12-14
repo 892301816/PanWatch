@@ -818,4 +818,14 @@ def register_theme_strength_jobs(scheduler) -> None:
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    logger.info("[题材强度] 每日 16:33 计算任务已注册")
+    retry_id = "theme_strength_retry"
+    if scheduler.get_job(retry_id):
+        scheduler.remove_job(retry_id)
+    scheduler.add_job(
+        _run,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=19, minute=35, timezone="Asia/Shanghai"),
+        id=retry_id,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    logger.info("[题材强度] 每日 16:33 / 19:35 计算任务已注册")
