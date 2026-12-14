@@ -220,15 +220,24 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
         <button style={{marginLeft:'auto',fontSize:11}} disabled={testingAlert} onClick={() => void testAlert()}>{testingAlert ? '生成中…' : '触发一条测试提醒'}</button>
         <button style={{fontSize:11}} disabled={aiRunning} onClick={() => void runDecisionAi()}>{aiRunning ? 'AI 复核中…' : 'AI 复核一次'}</button>
       </div>
-      {candidateRules.length > 0 && <table style={{width:'100%',borderCollapse:'collapse'}}>
-        <tbody>
-          {candidateRules.map(rule => <tr key={rule.id} style={{borderTop:'1px solid hsl(var(--border))'}}>
-            <td style={{padding:'3px 4px',whiteSpace:'nowrap',fontWeight:600}}>{rule.title}</td>
-            <td style={{padding:'3px 4px'}}>{rule.action}</td>
-            <td style={{padding:'3px 4px',opacity:.7}}>{rule.detail}</td>
-          </tr>)}
-        </tbody>
-      </table>}
+      {candidateRules.length > 0 && <>
+        <table className="hidden md:table" style={{width:'100%',borderCollapse:'collapse'}}>
+          <tbody>
+            {candidateRules.map(rule => <tr key={rule.id} style={{borderTop:'1px solid hsl(var(--border))'}}>
+              <td style={{padding:'3px 4px',whiteSpace:'nowrap',fontWeight:600}}>{rule.title}</td>
+              <td style={{padding:'3px 4px'}}>{rule.action}</td>
+              <td style={{padding:'3px 4px',opacity:.7}}>{rule.detail}</td>
+            </tr>)}
+          </tbody>
+        </table>
+        <div className="md:hidden">
+          {candidateRules.map(rule => <div key={rule.id} style={{borderTop:'1px solid hsl(var(--border))',padding:'5px 0'}}>
+            <div style={{fontWeight:600}}>{rule.title}</div>
+            <div>{rule.action}</div>
+            <div style={{opacity:.65,fontSize:10}}>{rule.detail}</div>
+          </div>)}
+        </div>
+      </>}
 
       {decision && <div style={{marginTop:8,borderTop:'1px solid hsl(var(--border))',paddingTop:6}}>
         <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'baseline'}}>
@@ -239,7 +248,8 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
             <span style={{opacity:.65}}>（{decision.environment.detail}）</span>
           </span>
         </div>
-        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : <div style={{overflowX:'auto',marginTop:6}}>
+        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : <>
+        <div className="hidden md:block" style={{overflowX:'auto',marginTop:6}}>
           <table style={{width:'100%',borderCollapse:'collapse',fontSize:11,minWidth:820}}>
             <thead style={{opacity:.65}}><tr>
               <th style={{textAlign:'left',padding:'2px 6px'}}>股票</th>
@@ -272,7 +282,32 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
               })}
             </tbody>
           </table>
-        </div>}
+        </div>
+        <div className="md:hidden" style={{marginTop:6}}>
+          {decision.items.map(item => {
+            const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
+            const watchItem = items.find(row => row.symbol === item.symbol)
+            return <div key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))',padding:'6px 0'}}>
+              <div style={{display:'flex',alignItems:'baseline',gap:6,flexWrap:'wrap'}}>
+                <button className="cd-stock-link" onClick={() => watchItem && openStock(watchItem)}><b>{item.name}</b></button>
+                {item.pct != null && <span style={{fontWeight:600,color:item.pct > 0 ? '#ef4444' : item.pct < 0 ? '#10b981' : 'inherit'}}>{item.pct > 0 ? '+' : ''}{item.pct.toFixed(2)}%</span>}
+                <span style={{marginLeft:'auto',color:tone,fontWeight:600}}>{item.verdict}{item.action !== item.verdict ? `（${item.action}）` : ''}</span>
+              </div>
+              <div style={{opacity:.65,fontSize:10}}>{item.symbol} · {item.trade_date} 入池</div>
+              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:2,marginTop:3,fontSize:11}}>
+                <span>竞价 {item.auction_pct == null ? '--' : `${item.auction_pct > 0 ? '+' : ''}${item.auction_pct.toFixed(2)}%`}</span>
+                <span>开盘 {(item.open_pct ?? 0).toFixed(2)}%</span>
+                <span>现价 {item.pct == null ? '--' : `${item.pct > 0 ? '+' : ''}${item.pct.toFixed(2)}%`}</span>
+                <span>量能 {item.volume_frac ? `${(item.volume_frac * 100).toFixed(0)}%` : '--'}</span>
+                <span>首封 {fmtSeal(item.first_seal)}</span>
+                <span>开板 {item.break_count}</span>
+              </div>
+              {item.ai_verdict && <div style={{marginTop:3,fontSize:11}}><b>AI：{item.ai_verdict}</b><span style={{opacity:.65}}> {item.ai_reason}</span></div>}
+              <div style={{marginTop:3,fontSize:10.5,opacity:.75}}>{item.hint}</div>
+            </div>
+          })}
+        </div>
+        </>}
       </div>}
 
       <details style={{marginTop:6}}>
