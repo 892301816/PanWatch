@@ -1739,9 +1739,10 @@ async def lifespan(app):
         from src.modules.screener import watch_automation
 
         watch_automation.register_watch_automation_jobs(dataset_scheduler._scheduler)
-        from src.modules.screener import candidate_alerts
+        from src.modules.screener import candidate_alerts, candidate_decision
 
         candidate_alerts.register_candidate_alert_jobs(dataset_scheduler._scheduler)
+        candidate_decision.register_decision_jobs(dataset_scheduler._scheduler)
         from src.modules.screener import stock_names as screener_stock_names
         screener_stock_names.register_stock_name_jobs(dataset_scheduler._scheduler)
         from src.modules.screener import theme_strength as screener_theme_strength

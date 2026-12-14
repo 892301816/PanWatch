@@ -25,6 +25,13 @@ function status(item: WatchTrackItem) {
   return item.status || (item.archived ? 'archived' : item.next_limit_up != null ? 'result' : 'waiting')
 }
 
+function fmtSeal(value?: string) {
+  if (!value) return '--'
+  const digits = value.replace(/[^0-9]/g, '')
+  if (digits.length >= 6) return `${digits.slice(0, 2)}:${digits.slice(2, 4)}:${digits.slice(4, 6)}`
+  return value
+}
+
 function formatTime(value: string) {
   if (value.includes(':')) return value
   return value.match(/.{2}/g)?.join(':') || ''
@@ -37,6 +44,13 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
   const [automation, setAutomation] = useState<{ auto_plan: boolean; auto_alert: boolean; intraday: boolean; plan_mode: 'candidate' | 'operation_plan' } | null>(null)
   const [candidateRules, setCandidateRules] = useState<Array<{ id: string; title: string; action: string; detail: string }>>([])
   const [testingAlert, setTestingAlert] = useState(false)
+  const [aiRunning, setAiRunning] = useState(false)
+  const [decision, setDecision] = useState<{
+    environment: { level: string; label: string; hint: string; detail: string }
+    items: Array<{ symbol: string; name: string; source: string; trade_date: string; score: number | null; auction_pct: number | null; open_pct: number | null; pct: number | null; volume_frac: number; first_seal: string; break_count: number; verdict: string; action: string; tone: 'buy' | 'sell' | 'watch' | 'neutral'; hint: string; phase: string; ai_verdict?: string; ai_reason?: string; ai_at?: string }>
+    phase: string
+    updated_at: string
+  } | null>(null)
   const [automationBusy, setAutomationBusy] = useState(false)
   const [planning, setPlanning] = useState<number | null>(null)
   const [alerts, setAlerts] = useState<Array<{ id: number; symbol: string; name: string; label: string; signal: string; created_at: string }>>([])
@@ -91,6 +105,23 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
     await fetchAPI(`/price-alerts/${ruleId}`, { method: 'DELETE' })
     setPlanAlerts(prev => prev.filter(rule => rule.id !== ruleId))
   }
+  async function runDecisionAi() {
+    if (aiRunning) return
+    setAiRunning(true)
+    try {
+      await screenerApi.watchDecisionAi()
+      await loadDecision()
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : 'AI 复核失败')
+    } finally {
+      setAiRunning(false)
+    }
+  }
+  async function loadDecision() {
+    try {
+      setDecision(await screenerApi.watchDecisionBoard())
+    } catch { /* 非决策时段或接口异常时保持旧数据 */ }
+  }
   async function refreshAlerts() {
     try {
       const res = await screenerApi.watchAlerts()
@@ -113,8 +144,17 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
     screenerApi.watchAutomation().then(setAutomation).catch(() => {})
     screenerApi.candidateRules().then(res => setCandidateRules(res.rules)).catch(() => {})
     void refreshAlerts()
+    void loadDecision()
+    const decisionTimer = window.setInterval(() => {
+      const now = new Date()
+      const minutes = now.getHours() * 60 + now.getMinutes()
+      if (minutes >= 9 * 60 + 15 && minutes <= 10 * 60) void loadDecision()
+    }, 30000)
     const timer = window.setInterval(refreshAlerts, 60000)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearInterval(timer)
+      window.clearInterval(decisionTimer)
+    }
   }, [])
   async function toggleAutomation(key: 'auto_plan' | 'auto_alert' | 'intraday') {
     if (!automation || automationBusy) return
@@ -173,10 +213,14 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
         </select>
       </label>
     </div>}
-    {automation?.plan_mode === 'candidate' && candidateRules.length > 0 && <details style={{fontSize:11,margin:'0 0 8px'}}>
-      <summary style={{cursor:'pointer',opacity:.8}}>候选池竞价打法（9:25 分级）</summary>
-      <button style={{marginLeft:8,fontSize:11}} disabled={testingAlert} onClick={() => void testAlert()}>{testingAlert ? '生成中…' : '触发一条测试提醒'}</button>
-      <table style={{width:'100%',borderCollapse:'collapse',marginTop:4}}>
+    {automation?.plan_mode === 'candidate' && (candidateRules.length > 0 || decision) && <details open style={{fontSize:11,margin:'0 0 8px',border:'1px solid hsl(var(--border))',borderRadius:8,padding:'6px 10px'}}>
+      <summary style={{cursor:'pointer',fontWeight:600}}>候选池竞价打法与竞价决策（9:15–10:00）</summary>
+      <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'center',margin:'4px 0 6px',opacity:.75}}>
+        <span>股票来源：「我的跟踪」里未归档的候选池记录（本月入池），不是全市场扫描。</span>
+        <button style={{marginLeft:'auto',fontSize:11}} disabled={testingAlert} onClick={() => void testAlert()}>{testingAlert ? '生成中…' : '触发一条测试提醒'}</button>
+        <button style={{fontSize:11}} disabled={aiRunning} onClick={() => void runDecisionAi()}>{aiRunning ? 'AI 复核中…' : 'AI 复核一次'}</button>
+      </div>
+      {candidateRules.length > 0 && <table style={{width:'100%',borderCollapse:'collapse'}}>
         <tbody>
           {candidateRules.map(rule => <tr key={rule.id} style={{borderTop:'1px solid hsl(var(--border))'}}>
             <td style={{padding:'3px 4px',whiteSpace:'nowrap',fontWeight:600}}>{rule.title}</td>
@@ -184,7 +228,63 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
             <td style={{padding:'3px 4px',opacity:.7}}>{rule.detail}</td>
           </tr>)}
         </tbody>
-      </table>
+      </table>}
+
+      {decision && <div style={{marginTop:8,borderTop:'1px solid hsl(var(--border))',paddingTop:6}}>
+        <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'baseline'}}>
+          <b style={{fontSize:12}}>竞价决策</b>
+          <span style={{opacity:.7}}>{decision.phase} · {decision.updated_at}</span><span style={{opacity:.55,fontSize:10}}>AI 每 10 分钟复核（9:25/35/45/55）</span>{decision.phase === '决策结束' && <span style={{opacity:.6}}>（已过 10:00，仅作复盘）</span>}
+          <span style={{marginLeft:'auto'}}>环境：
+            <b style={{color: decision.environment.level === 'avoid' ? '#f59e0b' : decision.environment.level === 'normal' ? '#ef4444' : '#38bdf8'}}>{decision.environment.label}</b>
+            <span style={{opacity:.65}}>（{decision.environment.detail}）</span>
+          </span>
+        </div>
+        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : <div style={{overflowX:'auto',marginTop:6}}>
+          <table style={{width:'100%',borderCollapse:'collapse',fontSize:11,minWidth:820}}>
+            <thead style={{opacity:.65}}><tr>
+              <th style={{textAlign:'left',padding:'2px 6px'}}>股票</th>
+              <th style={{textAlign:'right',padding:'2px 6px'}}>竞价</th>
+              <th style={{textAlign:'right',padding:'2px 6px'}}>开盘 / 现价</th>
+              <th style={{textAlign:'right',padding:'2px 6px'}}>量能</th>
+              <th style={{textAlign:'left',padding:'2px 6px'}}>首封 / 开板</th>
+              <th style={{textAlign:'left',padding:'2px 6px'}}>结论</th>
+              <th style={{textAlign:'left',padding:'2px 6px'}}>AI 复核（10 分钟）</th>
+              <th style={{textAlign:'left',padding:'2px 6px'}}>提示</th>
+            </tr></thead>
+            <tbody>
+              {decision.items.map(item => {
+                const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
+                const watchItem = items.find(row => row.symbol === item.symbol)
+                return <tr key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))'}}>
+                  <td style={{padding:'3px 6px',whiteSpace:'nowrap'}}>
+                    <button className="cd-stock-link" onClick={() => watchItem && openStock(watchItem)}><b>{item.name}</b></button>
+                    {item.pct != null && <span style={{marginLeft:6,fontSize:11,fontWeight:600,color:item.pct > 0 ? '#ef4444' : item.pct < 0 ? '#10b981' : 'inherit'}}>{item.pct > 0 ? '+' : ''}{item.pct.toFixed(2)}%</span>}
+                    <div style={{opacity:.55,fontSize:10}}>{item.symbol} · {item.trade_date} 入池</div>
+                  </td>
+                  <td style={{padding:'3px 6px',textAlign:'right'}}>{item.auction_pct == null ? '--' : `${item.auction_pct > 0 ? '+' : ''}${item.auction_pct.toFixed(2)}%`}</td>
+                  <td style={{padding:'3px 6px',textAlign:'right'}}>{(item.open_pct ?? 0).toFixed(2)}% / {item.pct == null ? '--' : `${item.pct > 0 ? '+' : ''}${item.pct.toFixed(2)}%`}</td>
+                  <td style={{padding:'3px 6px',textAlign:'right'}}>{item.volume_frac ? `${(item.volume_frac * 100).toFixed(0)}%` : '--'}</td>
+                  <td style={{padding:'3px 6px'}}>{fmtSeal(item.first_seal)}{item.break_count ? ` · 开板 ${item.break_count}` : ''}</td>
+                  <td style={{padding:'3px 6px',color:tone,fontWeight:600}}>{item.verdict}{item.action !== item.verdict ? `（${item.action}）` : ''}</td>
+                  <td style={{padding:'3px 6px'}}>{item.ai_verdict ? <span><b>{item.ai_verdict}</b><div style={{opacity:.65,fontSize:10}}>{item.ai_reason}</div></span> : <span style={{opacity:.5}}>--</span>}</td>
+                  <td style={{padding:'3px 6px',opacity:.75}}>{item.hint}</td>
+                </tr>
+              })}
+            </tbody>
+          </table>
+        </div>}
+      </div>}
+
+      <details style={{marginTop:6}}>
+        <summary style={{cursor:'pointer',opacity:.8}}>结论怎么判断</summary>
+        <ol style={{margin:'4px 0 0',paddingLeft:18,lineHeight:1.8,opacity:.8}}>
+          <li>先看打板环境：炸板率、断板数、1→2 晋级率；环境为「空仓/观察」时，个股再强也只观察。</li>
+          <li>9:25 竞价定级：2–5% 健康溢价；5–7% 等回封；&gt;7% 一致加速不追；±2% 等弱转强；低开 &gt;2% 放弃。</li>
+          <li>9:30–9:35 看承接：现价站上开盘价、翻红、量能占 5 日均量 6% 以上 → 弱转强买点。</li>
+          <li>9:35–10:00 看封板：已封板为「封板确认」；触板后打开为「炸板」；跌破分时均价且转绿为「放弃」。</li>
+          <li>一字板只能竞价排队；盘中无法买入，单独标为「排队」。</li>
+        </ol>
+      </details>
     </details>}
     <div style={{margin:'4px 0 8px',fontSize:12}}>
       <b>{automation?.plan_mode === 'candidate' ? '候选池打板提醒' : '计划提醒'}{alerts.length > 0 ? `（${alerts.length}）` : ''}</b>

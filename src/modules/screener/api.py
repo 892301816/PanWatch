@@ -987,6 +987,27 @@ def watch_candidate_test():
     return result
 
 
+@router.post("/watch/decision-ai")
+async def watch_decision_ai():
+    from src.modules.screener import candidate_decision
+
+    return await candidate_decision.ai_review()
+
+
+@router.get("/watch/decision-board")
+def watch_decision_board():
+    from src.modules.screener import candidate_decision
+
+    return candidate_decision.build_board()
+
+
+@router.post("/watch/decision-scan")
+def watch_decision_scan(notify: bool = Query(default=False)):
+    from src.modules.screener import candidate_decision
+
+    return candidate_decision.scan_and_notify() if notify else {"board": candidate_decision.build_board(), "fired": 0}
+
+
 @router.get("/watch/candidate-rules")
 def watch_candidate_rules():
     from src.modules.screener.candidate_alerts import CANDIDATE_RULES
@@ -1068,7 +1089,7 @@ def watch_alerts(limit: int = Query(default=20, ge=1, le=100)):
                 "phase": (row.meta or {}).get("phase", ""),
             }
             for row in rows
-            if (row.meta or {}).get("plan_id") or (row.meta or {}).get("strategy") == "candidate"
+            if (row.meta or {}).get("plan_id") or (row.meta or {}).get("strategy") in ("candidate", "decision")
         ][:limit]
         return {"items": items}
     finally:

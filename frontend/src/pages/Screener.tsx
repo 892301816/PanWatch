@@ -941,6 +941,15 @@ export default function ScreenerPage() {
                 <span>晋级 1→2 <b className="text-foreground">{sentiment.promotion?.['1->2'] ?? '--'}%</b> · 2→3 <b className="text-foreground">{sentiment.promotion?.['2->3'] ?? '--'}%</b></span>
                 <span>断板 <b className="text-foreground">{sentiment.broken?.count ?? 0}</b> 只（均 {sentiment.broken?.avg_pct ?? '--'}%）</span>
               </div>
+              {sentiment.board_env && (
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+                  <span className="text-muted-foreground">打板环境</span>
+                  <b className={sentiment.board_env.level === 'avoid' ? 'text-amber-500' : sentiment.board_env.level === 'normal' ? 'text-stock-up' : 'text-primary'}>
+                    {sentiment.board_env.label}
+                  </b>
+                  <span className="text-muted-foreground">· {sentiment.board_env.detail} · {sentiment.board_env.hint}</span>
+                </div>
+              )}
               <SentimentTrend history={sentimentHistory?.points} current={sentiment} />
             {!!sentiment.reasons?.length && (
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">

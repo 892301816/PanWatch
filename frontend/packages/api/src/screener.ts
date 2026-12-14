@@ -271,6 +271,21 @@ export const screenerApi = {
     fetchAPI<{ symbol: string; name: string; label: string; signal: string; action: string }>('/screener/watch/candidate-test', { method: 'POST' }),
   candidateRules: () =>
     fetchAPI<{ rules: Array<{ id: string; title: string; action: string; detail: string }> }>('/screener/watch/candidate-rules'),
+  watchDecisionAi: () =>
+    fetchAPI<{ ok: boolean; reviewed?: number; fired?: number; reason?: string }>('/screener/watch/decision-ai', { method: 'POST', timeoutMs: 120000 }),
+  watchDecisionBoard: () =>
+    fetchAPI<{
+      environment: { level: string; label: string; hint: string; detail: string }
+      items: Array<{
+        symbol: string; name: string; source: string; trade_date: string; score: number | null
+        auction_pct: number | null; auction_amount: number | null; auction_ratio: number | null
+        open_pct: number | null; pct: number | null; high_pct: number | null; vwap: number | null
+        volume_frac: number; first_seal: string; break_count: number; seal_fund: number | null
+        verdict: string; action: string; tone: 'buy' | 'sell' | 'watch' | 'neutral'; hint: string; phase: string
+        ai_verdict?: string; ai_action?: string; ai_reason?: string; ai_at?: string
+      }>
+      phase: string; updated_at: string
+    }>('/screener/watch/decision-board', { timeoutMs: 60000 }),
   watchAlerts: () =>
     fetchAPI<{ items: Array<{ id: number; symbol: string; name: string; label: string; signal: string; reason: string; created_at: string; plan_id?: number; phase?: string }> }>('/screener/watch/alerts'),
   generateWatchPlan: (id: number) =>
@@ -358,6 +373,7 @@ export interface SentimentResponse {
   breakdown?: Array<{ label: string; value: number; detail: string }>
   stage?: string
   verdict?: string
+  board_env?: { level: string; label: string; hint: string; detail: string }
   reasons?: string[]
 }
 

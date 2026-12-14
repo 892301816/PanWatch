@@ -474,6 +474,12 @@ def compute_sentiment(trade_date: str | None = None) -> dict:
             promotion=promotion,
             dt_count=dt_n,
         ),
+        "board_env": _board_environment(
+            zt_count=zt_n,
+            zhaban_rate=zhaban_rate,
+            broken_count=len(broken),
+            promotion=promotion,
+        ),
         "reasons": reasons,
     }
     result["_intraday"] = intraday
@@ -632,6 +638,26 @@ def _fade_signal(premium, zhaban_rate, broken_avg) -> bool:
         and zhaban_rate > ZHABAN_COLD
         and (broken_avg is not None and broken_avg < BROKEN_HARD)
     )
+
+
+def _board_environment(*, zt_count: int, zhaban_rate: float, broken_count: int, promotion: dict) -> dict:
+    """把现有情绪指标派生为「打板环境」结论，不新增评分。"""
+    promo_1_2 = promotion.get("1->2")
+    if zhaban_rate < 30 and broken_count < 20 and promo_1_2 is not None and promo_1_2 > 30:
+        level, label, hint = "normal", "可追", "炸板率与断板都低，晋级率健康，可按规则打板"
+    elif zhaban_rate > 40 or broken_count > 30 or (promo_1_2 is not None and promo_1_2 < 25):
+        level, label, hint = "avoid", "空仓/观察", "炸板率高或断板多，放弃追高，只记录最强票"
+    else:
+        level, label, hint = "strong_only", "只做最强", "环境一般，只打最早封板、板块最强的 1 只"
+    return {
+        "level": level,
+        "label": label,
+        "hint": hint,
+        "zhaban_rate": zhaban_rate,
+        "broken_count": broken_count,
+        "promotion_1_to_2": promo_1_2,
+        "detail": f"炸板率 {zhaban_rate:.1f}%、断板 {broken_count} 只、1→2 {promo_1_2 if promo_1_2 is not None else '--'}%",
+    }
 
 
 def _score_and_stage(
