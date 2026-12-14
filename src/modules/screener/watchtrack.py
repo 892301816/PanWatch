@@ -242,12 +242,23 @@ def with_desk_context(items: list[dict]) -> list[dict]:
             stmt = text("""SELECT a.symbol, a.close, b.close FROM daily_bars a
                            JOIN daily_bars b ON a.symbol=b.symbol AND b.trade_date=:day
                            WHERE a.trade_date=:obs AND a.volume>0 AND a.symbol IN :symbols""")
+            symbols = [i["symbol"] for i in items if i["trade_date"] == day]
             with _db() as db:
                 for symbol, current, prev in db.execute(stmt.bindparams(bindparam("symbols", expanding=True)),
-                        {"day": day, "obs": observation, "symbols": [i["symbol"] for i in items if i["trade_date"] == day]}):
+                        {"day": day, "obs": observation, "symbols": symbols}):
                     if current and prev:
                         closes[symbol] = {"at_limit": _is_limit_up(symbol,current,prev),
                                           "pct":round((current / prev - 1) * 100,2)}
+                missing = [symbol for symbol in symbols if symbol not in closes]
+                if missing:
+                    qfq_stmt = text("""SELECT a.symbol, a.close, b.close FROM daily_bars_qfq a
+                                      JOIN daily_bars_qfq b ON a.symbol=b.symbol AND b.trade_date=:day
+                                      WHERE a.trade_date=:obs AND a.volume>0 AND a.symbol IN :symbols""")
+                    for symbol, current, prev in db.execute(qfq_stmt.bindparams(bindparam("symbols", expanding=True)),
+                            {"day": day, "obs": observation, "symbols": missing}):
+                        if current and prev:
+                            closes[symbol] = {"at_limit": _is_limit_up(symbol,current,prev),
+                                              "pct":round((current / prev - 1) * 100,2)}
         by_date[day] = pool.get("groups", []), observation, rounds, auction.snapshot_map(observation), closes
 
     for item in items:

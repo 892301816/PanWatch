@@ -16,8 +16,9 @@ from src.platform.dataset import sync as sync_service
 logger = logging.getLogger(__name__)
 
 SETTING_KEY = "dataset_sync_schedule"
-DEFAULT_SCHEDULE = {"enabled": True, "hour": 15, "minute": 45}
+DEFAULT_SCHEDULE = {"enabled": True, "hour": 16, "minute": 20}
 _JOB_ID = "dataset_daily_sync"
+_RETRY_JOB_ID = "dataset_daily_retry"
 _scheduler: BackgroundScheduler | None = None
 
 
@@ -95,6 +96,21 @@ def _job() -> None:
         logger.warning("[数据集] 定时同步跳过:已有任务在运行")
 
 
+def _retry_job() -> None:
+    """收盘后补跑：15:45 主同步常遇到数据源还没更新当日 K 线。"""
+    from src.platform.dataset import store, sync as sync_service
+
+    try:
+        latest = store.latest_bar_date()
+        target = sync_service._completed_trade_date().isoformat()
+        if latest >= target:
+            return
+        logger.warning("[数据集] 最新日线 %s < 应收盘日 %s，补跑同步", latest, target)
+        sync_service.start_sync_async(mode="incremental")
+    except Exception:  # noqa: BLE001
+        logger.exception("[数据集] 补跑同步失败")
+
+
 def _apply(config: dict) -> None:
     if _scheduler is None:
         return
@@ -103,6 +119,8 @@ def _apply(config: dict) -> None:
         _scheduler.remove_job(_JOB_ID)
     if _scheduler.get_job(_QFQ_JOB_ID):
         _scheduler.remove_job(_QFQ_JOB_ID)
+    if _scheduler.get_job(_RETRY_JOB_ID):
+        _scheduler.remove_job(_RETRY_JOB_ID)
     if not config.get("enabled"):
         logger.info("[数据集] 定时同步已关闭")
         return
@@ -119,6 +137,13 @@ def _apply(config: dict) -> None:
         misfire_grace_time=3600,
     )
     # 前复权数据在原始日K之后 5 分钟跑,给主同步留出落库时间
+    _scheduler.add_job(
+        _retry_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=19, minute=10, timezone="Asia/Shanghai"),
+        id=_RETRY_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
     _scheduler.add_job(
         _qfq_job,
         trigger=CronTrigger(

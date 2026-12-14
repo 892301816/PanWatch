@@ -117,6 +117,18 @@ def build_context(trade_date: str, pool: list[dict], *, skip_concept_build: bool
         history = {}
         for symbol, day, volume in db.execute(stmt, {"symbols": sorted(zt_codes), "day": trade_date}):
             history.setdefault(symbol, []).append((day, volume))
+        # 原始日线尚未同步到当日（云端收盘后常见）时，退回前复权日线补量能
+        missing = [code for code in zt_codes if not history.get(code) or history[code][0][0] != trade_date]
+        if missing:
+            qfq_stmt = text("""
+                SELECT symbol, trade_date, volume FROM (
+                    SELECT symbol, trade_date, volume,
+                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS n
+                    FROM daily_bars_qfq WHERE symbol IN :symbols AND trade_date <= :day AND volume > 0
+                ) WHERE n <= 6 ORDER BY symbol, trade_date DESC
+            """).bindparams(bindparam("symbols", expanding=True))
+            for symbol, day, volume in db.execute(qfq_stmt, {"symbols": sorted(missing), "day": trade_date}):
+                history.setdefault(symbol, []).append((day, volume))
         context["volume_ratio_map"] = {
             symbol: round(values[0][1] * 5 / sum(v for _, v in values[1:]), 2)
             for symbol, values in history.items() if len(values) == 6 and values[0][0] == trade_date
