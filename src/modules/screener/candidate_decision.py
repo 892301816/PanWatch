@@ -52,6 +52,15 @@ def _environment(db: Session) -> dict:
         env = stored.get("board_env") or {}
         if env:
             return {**env, "source": "today", "gate": True, "detail": env.get("detail", "")}
+    # 收盘后若当日快照未落库，直接补算当日环境（仅收盘后，避免盘中用半截数据）
+    if now.time() >= time(15, 30):
+        try:
+            live = sentiment.compute_sentiment(today)
+            env = live.get("board_env") or {}
+            if env:
+                return {**env, "source": "today", "gate": True, "detail": env.get("detail", "")}
+        except Exception:  # noqa: BLE001
+            pass
 
     # 昨日收盘环境（盘前参考，不直接压今天的决策）
     prev_row = db.execute(_text("SELECT MAX(trade_date) FROM limit_up_pool WHERE trade_date < :d"), {"d": today}).fetchone()
@@ -60,7 +69,7 @@ def _environment(db: Session) -> dict:
     if prev_day:
         try:
             prev_payload = sentiment.stored_snapshot(prev_day)
-            if not prev_payload:
+            if not prev_payload or not prev_payload.get("board_env"):
                 prev_payload = sentiment.compute_sentiment(prev_day)
             prev_env = prev_payload.get("board_env")
         except Exception:  # noqa: BLE001
