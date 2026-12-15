@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "candidate_decision_state"
 
-ACTIONABLE = {"弱转强买点", "封板确认", "炸板", "放弃"}
+ACTIONABLE = {"弱转强买点", "封板确认", "炸板"}
+AI_NOTIFY = {"可打", "等回封", "等弱转强"}
 
 
 def _limit_pct(symbol: str, name: str, pool_pct: float | None) -> float:
@@ -479,7 +480,7 @@ def _ai_prompt(board: dict) -> str:
         f"环境：{board.get('environment', {}).get('label')}（{board.get('environment', {}).get('detail')}）",
         "代码|名称|竞价%|开盘%|现价%|最高%|量能占5日%|首封|开板|规则结论",
     ]
-    for item in board.get("items") or []:
+    for item in (board.get("items") or [])[:15]:
         lines.append(
             f"{item['symbol']}|{item['name']}|{item.get('auction_pct')}|{item.get('open_pct')}|{item.get('pct')}|"
             f"{item.get('high_pct')}|{round((item.get('volume_frac') or 0) * 100)}|{item.get('first_seal') or '-'}|"
@@ -549,6 +550,9 @@ async def ai_review() -> dict:
                 continue
             board_item = next((item for item in board["items"] if item["symbol"] == symbol), None)
             if not board_item:
+                continue
+            # 只有偏买入的 AI 结论才推送；观察/放弃只更新看板，避免刷屏
+            if row["verdict"] not in AI_NOTIFY:
                 continue
             _suggest(board_item, board.get("environment") or {}, ai_verdict=row["verdict"], ai_reason=row["reason"])
             fired += 1

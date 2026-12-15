@@ -309,6 +309,20 @@ def post_limit_up_backfill(days: int = Query(default=10, ge=1, le=20)):
     return limit_up_service.backfill_recent(days)
 
 
+@router.get("/themes/strength/ai")
+def theme_strength_ai(date: str | None = Query(default=None)):
+    from src.modules.screener import theme_ai
+
+    return theme_ai.get_theme_analysis(date)
+
+
+@router.post("/themes/strength/ai")
+async def theme_strength_ai_generate(date: str | None = Query(default=None)):
+    from src.modules.screener import theme_ai
+
+    return await theme_ai.generate_theme_analysis(date, force=True)
+
+
 @router.get("/themes/strength")
 def get_theme_strength(
     date: str | None = Query(default=None, description="YYYY-MM-DD"),

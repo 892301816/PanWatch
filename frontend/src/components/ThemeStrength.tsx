@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchAPI } from '@panwatch/api'
 import ProcessFlow, { FlowRule, type FlowStep } from './ProcessFlow'
-import ThemeTrendChart, { type TrendHistory } from './ThemeTrendChart'
+import ThemeTrendChart, { colorOf, type TrendHistory } from './ThemeTrendChart'
+import { ThemeBumpChart, ThemeHeatmap } from './ThemeAlternateCharts'
 
 type Part = Record<string, number>
 type Leader = {
@@ -171,13 +172,13 @@ const filters = [
 
 type FilterKey = (typeof filters)[number]['key']
 
-export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickTheme: (name: string) => void; onOpenStock?: (symbol: string, name: string) => void }) {
+export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }: { onPickTheme: (name: string) => void; onOpenStock?: (symbol: string, name: string) => void; initialTheme?: string }) {
   const [data, setData] = useState<Response | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState<FilterKey>('all')
   const [query, setQuery] = useState('')
-  const [active, setActive] = useState('')
+  const [active, setActive] = useState(initialTheme || '')
   const [reload, setReload] = useState(0)
   const [date, setDate] = useState('')
   const [dates, setDates] = useState<string[]>([])
@@ -185,6 +186,19 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
   const [trendCodes, setTrendCodes] = useState<string[]>([])
   const [trendLoading, setTrendLoading] = useState(false)
   const [backfilling, setBackfilling] = useState(false)
+  const [ai, setAi] = useState<{
+    available: boolean
+    day?: string
+    at?: string
+    summary?: string
+    catalysts?: Array<{ theme: string; news: string; impact: string }>
+    risks?: string[]
+    focus?: string[]
+    message_count?: number
+  } | null>(null)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiOpen, setAiOpen] = useState(true)
+  const [chartView, setChartView] = useState<'line' | 'bump' | 'heat'>('line')
 
   useEffect(() => {
     let alive = true
@@ -211,6 +225,25 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
   }, [])
 
   useEffect(() => {
+    fetchAPI<{ available: boolean }>(`/screener/themes/strength/ai${date ? `?date=${encodeURIComponent(date)}` : ''}`)
+      .then(res => setAi(res as never))
+      .catch(() => undefined)
+  }, [date, reload])
+
+  async function generateAi() {
+    setAiLoading(true)
+    setError('')
+    try {
+      const res = await fetchAPI<{ available: boolean }>(`/screener/themes/strength/ai${date ? `?date=${encodeURIComponent(date)}` : ''}`, { method: 'POST', timeoutMs: 120000 })
+      setAi(res as never)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI 分析失败')
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  useEffect(() => {
     if (!data?.trade_date) { setTrendAll(null); setTrendCodes([]); return }
     const codes = (data?.items || []).slice(0, 60).map(item => item.code).filter(Boolean)
     if (codes.length === 0) { setTrendAll(null); return }
@@ -220,12 +253,26 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
       .then(res => {
         if (!alive) return
         setTrendAll(res)
-        setTrendCodes((data?.items || []).slice(0, 5).map(item => item.code).filter(code => res.series?.[code]))
+        const ordered = (data?.items || []).map(item => item.code).filter(code => res.series?.[code])
+        const total = res.dates?.length || 0
+        const coverage = (code: string) => (res.series?.[code]?.points || []).filter(p => p.score != null).length
+        const complete = ordered.filter(code => coverage(code) >= Math.max(1, total - 1))
+        const rest = ordered.filter(code => !complete.includes(code))
+        setTrendCodes([...complete, ...rest].slice(0, 5))
       })
       .catch(() => { if (alive) { setTrendAll(null); setTrendCodes([]) } })
       .finally(() => { if (alive) setTrendLoading(false) })
     return () => { alive = false }
   }, [data?.trade_date])
+
+  useEffect(() => {
+    if (!initialTheme || !data) return
+    setActive(initialTheme)
+    const timer = window.setTimeout(() => {
+      document.getElementById(`theme-row-${initialTheme}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [initialTheme, data?.trade_date])
 
   const backfill = async () => {
     setBackfilling(true)
@@ -253,32 +300,84 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
   }, [items, filter, query])
 
   const stages = data?.stages || {}
+  const chartHistory = useMemo<TrendHistory | null>(() => trendAll && trendCodes.length > 0 ? {
+    dates: trendAll.dates,
+    series: Object.fromEntries(
+      trendCodes.map(code => [code, trendAll.series?.[code]] as const).filter(([, series]) => Boolean(series)),
+    ),
+  } : null, [trendAll, trendCodes])
 
   return (
     <section className="space-y-3">
       <ProcessFlow title="题材强度判断流程" note="规则与阈值随榜单一起展示" steps={flowSteps} accentSteps={['6', '7']} />
 
-      {trendAll && trendCodes.length > 0 && !trendLoading && (
-        <ThemeTrendChart
-          history={{
-            dates: trendAll.dates,
-            series: Object.fromEntries(
-              trendCodes
-                .map(code => [code, trendAll.series?.[code]] as const)
-                .filter(([, series]) => Boolean(series)),
-            ),
-          }}
-          available={(data?.items || [])
-            .filter(item => !trendCodes.includes(item.code) && (trendAll.series?.[item.code]?.points || []).some(point => point.score != null))
-            .map(item => ({ code: item.code, name: item.name, score: item.score }))
-            .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))}
-          onAdd={code => {
-            if (!trendAll.series?.[code]) return
+      <section className="card p-3" aria-label="题材 AI 分析">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h3 className="text-[12.5px] font-semibold">题材 AI 分析</h3>
+            <p className="mt-0.5 text-[10px] text-muted-foreground">结合当日题材强度与近 24 小时消息整理；每日 16:45 / 19:45 自动生成。</p>
+          </div>
+          <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
+            {ai?.at && <span>{ai.at} · 消息 {ai.message_count ?? 0} 条</span>}
+            <button type="button" onClick={() => setAiOpen(value => !value)} className="rounded border border-border/60 px-2 py-0.5 text-[11px] hover:bg-muted/40">{aiOpen ? '收起' : '展开'}</button>
+            <button type="button" disabled={aiLoading} onClick={() => void generateAi()} className="rounded border border-border/60 px-2 py-0.5 text-[11px] hover:bg-muted/40 disabled:opacity-50">
+              {aiLoading ? '分析中…' : ai?.available ? '重新分析' : '生成 AI 分析'}
+            </button>
+          </div>
+        </div>
+        {aiOpen && (ai?.available ? <div className="mt-2 space-y-2 text-[11px]">
+          {ai.summary && <p>{ai.summary}</p>}
+          {(ai.catalysts || []).length > 0 && <div>
+            <div className="text-muted-foreground">催化</div>
+            <ul className="mt-1 space-y-1">
+              {(ai.catalysts || []).map((item, index) => <li key={index}>
+                <b>{item.theme}</b>：{item.news}<span className="text-muted-foreground"> {item.impact}</span>
+              </li>)}
+            </ul>
+          </div>}
+          {(ai.risks || []).length > 0 && <div>
+            <div className="text-muted-foreground">风险</div>
+            <p>{ai.risks!.join('；')}</p>
+          </div>}
+          {(ai.focus || []).length > 0 && <div>
+            <span className="text-muted-foreground">重点观察：</span>{ai.focus!.join('、')}
+          </div>}
+        </div> : <p className="mt-2 text-[11px] text-muted-foreground">还没有生成当日分析，点击右上角按钮生成。</p>)}
+      </section>
+
+      {trendAll && trendCodes.length > 0 && !trendLoading && chartHistory && <>
+        <div className="flex items-center gap-1 text-[11px]" role="tablist" aria-label="题材强度图表切换">
+          {([['line', '趋势线'], ['bump', '排名变化'], ['heat', '热力图']] as const).map(([key, label]) => (
+            <button key={key} type="button" role="tab" aria-selected={chartView === key} onClick={() => setChartView(key)} className={`rounded-md border px-2.5 py-1 transition-colors ${chartView === key ? 'border-primary/50 bg-primary/15 font-medium text-foreground' : 'border-border/60 text-muted-foreground hover:bg-accent/40'}`}>{label}</button>
+          ))}
+          <span className="ml-auto text-[10px] text-muted-foreground">已选 {trendCodes.length}/8</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+          {trendCodes.map(code => {
+            const name = (data?.items || []).find(item => item.code === code)?.name || trendAll.series?.[code]?.name || code
+            const latest = [...(trendAll.series?.[code]?.points || [])].reverse().find(point => point.score != null)?.score
+            return <span key={code} className="inline-flex items-center gap-1 rounded border border-border/50 px-1.5 py-0.5">
+              <i className="inline-block h-0.5 w-3 rounded-full" style={{ background: colorOf(code) }} />
+              <span>{name}</span>
+              {latest != null && <b className="tabular-nums">{latest.toFixed(0)}</b>}
+              <button type="button" aria-label={`移除 ${name}`} disabled={trendCodes.length <= 1} onClick={() => setTrendCodes(prev => (prev.length <= 1 ? prev : prev.filter(item => item !== code)))} className="text-muted-foreground hover:text-foreground disabled:opacity-30">×</button>
+            </span>
+          })}
+          <select aria-label="添加题材" value="" disabled={trendCodes.length >= 8} onChange={event => {
+            const code = event.target.value
+            if (!code || !trendAll.series?.[code]) return
             setTrendCodes(prev => (prev.length >= 8 || prev.includes(code) ? prev : [...prev, code]))
-          }}
-          onRemove={code => setTrendCodes(prev => (prev.length <= 1 ? prev : prev.filter(item => item !== code)))}
-        />
-      )}
+          }} className="h-6 rounded border border-border/60 bg-transparent px-1 text-[10.5px] outline-none disabled:opacity-40">
+            <option value="">+ 添加题材</option>
+            {(data?.items || [])
+              .filter(item => !trendCodes.includes(item.code) && (trendAll.series?.[item.code]?.points || []).some(point => point.score != null))
+              .map(item => <option key={item.code} value={item.code}>{item.name} · {item.score.toFixed(0)}</option>)}
+          </select>
+        </div>
+        {chartView === 'line' && <ThemeTrendChart history={chartHistory} hideControls />}
+        {chartView === 'bump' && <ThemeBumpChart history={chartHistory} />}
+        {chartView === 'heat' && <ThemeHeatmap history={chartHistory} />}
+      </>}
 
       <div className="rounded-xl border border-border/60 bg-card/70">
         <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/50 px-3 py-2.5">
@@ -389,7 +488,7 @@ export default function ThemeStrength({ onPickTheme, onOpenStock }: { onPickThem
               {shown.map((item, index) => {
                 const expanded = active === item.name
                 return (
-                  <li key={item.code}>
+                  <li key={item.code} id={`theme-row-${item.name}`}>
                     <button
                       type="button"
                       aria-expanded={expanded}

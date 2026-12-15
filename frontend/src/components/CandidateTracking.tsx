@@ -45,6 +45,7 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
   const [candidateRules, setCandidateRules] = useState<Array<{ id: string; title: string; action: string; detail: string }>>([])
   const [testingAlert, setTestingAlert] = useState(false)
   const [aiRunning, setAiRunning] = useState(false)
+  const [decisionTab, setDecisionTab] = useState<'focus' | 'all'>('focus')
   const [decision, setDecision] = useState<{
     environment: { level: string; label: string; hint: string; detail: string }
     items: Array<{ symbol: string; name: string; source: string; trade_date: string; score: number | null; auction_pct: number | null; open_pct: number | null; pct: number | null; volume_frac: number; first_seal: string; break_count: number; verdict: string; action: string; tone: 'buy' | 'sell' | 'watch' | 'neutral'; hint: string; phase: string; ai_verdict?: string; ai_reason?: string; ai_at?: string }>
@@ -151,7 +152,8 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
       if (minutes >= 9 * 60 + 15 && minutes <= 10 * 60) void loadDecision()
     }, 30000)
     const timer = window.setInterval(refreshAlerts, 60000)
-    return () => {
+
+  return () => {
       window.clearInterval(timer)
       window.clearInterval(decisionTimer)
     }
@@ -192,6 +194,12 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
       setReviewing(null)
     }
   }
+  const decisionFocusItems = decision
+    ? decision.items.filter(item => !['放弃', '等待竞价', '等待竞价中'].includes(item.verdict))
+    : []
+  const decisionVisible = decisionTab === 'all' ? (decision?.items || []) : decisionFocusItems
+  const decisionAbandoned = decision ? decision.items.length - decisionFocusItems.length : 0
+
   return <section className="candidate-desk" aria-label="我的跟踪">
     <header className="cd-heading">
       <div><h2>我的跟踪</h2><p>按入池日期保留每次观察，点「回到对照」继续查看原竞争组。</p></div>
@@ -248,7 +256,12 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
             <span style={{opacity:.65}}>（{decision.environment.detail}）</span>
           </span>
         </div>
-        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : <>
+        <div style={{display:'flex',gap:6,marginTop:4,fontSize:11}}>
+          <button onClick={() => setDecisionTab('focus')} style={{border:'1px solid hsl(var(--border))',borderRadius:6,padding:'2px 8px',fontWeight:decisionTab==='focus'?600:400,opacity:decisionTab==='focus'?1:.65}}>重点关注 {decisionFocusItems.length}</button>
+          <button onClick={() => setDecisionTab('all')} style={{border:'1px solid hsl(var(--border))',borderRadius:6,padding:'2px 8px',fontWeight:decisionTab==='all'?600:400,opacity:decisionTab==='all'?1:.65}}>全部 {decision.items.length}</button>
+          {decisionAbandoned > 0 && <span style={{opacity:.55,alignSelf:'center'}}>已折叠放弃/等待 {decisionAbandoned} 只</span>}
+        </div>
+        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : decisionVisible.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有重点关注票，可切到「全部」查看。</p> : <>
         <div className="hidden md:block" style={{overflowX:'auto',marginTop:6}}>
           <table style={{width:'100%',borderCollapse:'collapse',fontSize:11,minWidth:820}}>
             <thead style={{opacity:.65}}><tr>
@@ -262,7 +275,7 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
               <th style={{textAlign:'left',padding:'2px 6px'}}>提示</th>
             </tr></thead>
             <tbody>
-              {decision.items.map(item => {
+              {decisionVisible.map(item => {
                 const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
                 const watchItem = items.find(row => row.symbol === item.symbol)
                 return <tr key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))'}}>
@@ -284,7 +297,7 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
           </table>
         </div>
         <div className="md:hidden" style={{marginTop:6}}>
-          {decision.items.map(item => {
+          {decisionVisible.map(item => {
             const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
             const watchItem = items.find(row => row.symbol === item.symbol)
             return <div key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))',padding:'6px 0'}}>

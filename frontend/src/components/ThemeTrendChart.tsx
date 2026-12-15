@@ -1,24 +1,15 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 export type TrendPoint = { date: string; score: number | null; zt: number | null; stage: string }
 export type TrendSeries = { code: string; name: string; points: TrendPoint[] }
 export type TrendHistory = { dates: string[]; series: Record<string, TrendSeries> }
 
 const colors = ['#f43f5e', '#f59e0b', '#38bdf8', '#a78bfa', '#34d399', '#fb7185', '#22d3ee', '#f472b6', '#84cc16', '#eab308']
-const colorOf = (code: string) => {
+export const colorOf = (code: string) => {
   let hash = 0
   for (let i = 0; i < code.length; i += 1) hash = (hash * 31 + code.charCodeAt(i)) % 997
   return colors[hash % colors.length]
 }
-const W = 760
-const H = 236
-const M = { left: 38, right: 14, top: 14, bottom: 30 }
-const plotW = W - M.left - M.right
-const plotH = H - M.top - M.bottom
-
-const xOf = (index: number, count: number) =>
-  M.left + (count <= 1 ? plotW / 2 : (plotW * index) / (count - 1))
-const yOf = (score: number) => M.top + ((100 - score) / 100) * plotH
 
 function smooth(points: Array<{ x: number; y: number }>): string {
   if (points.length === 0) return ''
@@ -38,19 +29,37 @@ function smooth(points: Array<{ x: number; y: number }>): string {
   return d
 }
 
-function segments(points: Array<{ x: number; y: number; score: number | null }>) {
-  const out: Array<Array<{ x: number; y: number }>> = []
+type ChartPoint = { x: number; y: number; score: number | null }
+
+function buildSegments(points: ChartPoint[]) {
+  const paths: Array<Array<{ x: number; y: number }>> = []
+  const bridges: Array<[ChartPoint, ChartPoint]> = []
   let current: Array<{ x: number; y: number }> = []
+  let gap: ChartPoint[] = []
+  let previous: ChartPoint | null = null
   for (const point of points) {
     if (point.score == null) {
-      if (current.length) out.push(current)
-      current = []
+      if (current.length) gap.push(point)
       continue
     }
-    current.push({ x: point.x, y: point.y })
+    if (!current.length) {
+      current = [point]
+      gap = []
+      previous = point
+      continue
+    }
+    if (gap.length > 0) {
+      paths.push(current)
+      if (gap.length <= 2 && previous) bridges.push([previous, point])
+      current = [point]
+      gap = []
+    } else {
+      current.push(point)
+    }
+    previous = point
   }
-  if (current.length) out.push(current)
-  return out
+  if (current.length) paths.push(current)
+  return { paths, bridges }
 }
 
 export default function ThemeTrendChart({
@@ -58,11 +67,13 @@ export default function ThemeTrendChart({
   available = [],
   onAdd,
   onRemove,
+  hideControls = false,
 }: {
   history: TrendHistory
   available?: Array<{ code: string; name: string; score?: number | null }>
   onAdd?: (code: string) => void
   onRemove?: (code: string) => void
+  hideControls?: boolean
 }) {
   const series = useMemo(
     () => Object.values(history.series || {}).filter(item => item.points.some(p => p.score != null)),
@@ -70,10 +81,28 @@ export default function ThemeTrendChart({
   )
   const [hidden, setHidden] = useState<Set<string>>(new Set())
   const [hover, setHover] = useState<number | null>(null)
+  const [isMobile, setIsMobile] = useState(false)
   const svgRef = useRef<SVGSVGElement>(null)
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 640px)')
+    const apply = () => setIsMobile(media.matches)
+    apply()
+    media.addEventListener('change', apply)
+    return () => media.removeEventListener('change', apply)
+  }, [])
+
   const visible = series.filter(item => !hidden.has(item.code))
   const dates = history.dates
   const count = dates.length
+
+  const W = isMobile ? 360 : 760
+  const H = isMobile ? 224 : 236
+  const M = isMobile ? { left: 28, right: 8, top: 10, bottom: 26 } : { left: 38, right: 14, top: 14, bottom: 30 }
+  const plotW = W - M.left - M.right
+  const plotH = H - M.top - M.bottom
+  const xOf = (index: number, c: number) => M.left + (c <= 1 ? plotW / 2 : (plotW * index) / (c - 1))
+  const yOf = (score: number) => M.top + ((100 - score) / 100) * plotH
 
   if (!series.length || count < 2) return null
 
@@ -97,16 +126,16 @@ export default function ThemeTrendChart({
 
   const hoverX = hover == null ? null : xOf(hover, count)
   const hoverLabel = hover == null ? '' : dates[hover]
-  const tickIndexes = count <= 6 ? dates.map((_, i) => i) : [0, Math.floor((count - 1) / 3), Math.floor(((count - 1) * 2) / 3), count - 1]
+  const tickIndexes = count <= 6 ? dates.map((_, i) => i) : isMobile ? [0, Math.floor((count - 1) / 2), count - 1] : [0, Math.floor((count - 1) / 3), Math.floor(((count - 1) * 2) / 3), count - 1]
 
   return (
     <section className="rounded-xl border border-border/60 bg-card/70 p-3" aria-label="题材强度变化曲线">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <h3 className="text-[12.5px] font-semibold">题材强度 · 近{count}日变化</h3>
-          <p className="mt-0.5 text-[10px] text-muted-foreground">0–100 分，虚线为 75 分主升线；悬停或左右方向键查看每日</p>
+          <p className="mt-0.5 text-[10px] text-muted-foreground">0–100 分，虚线为 75 分主升线；缺失日以虚线连接；悬停或左右方向键查看每日</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-muted-foreground">
+        {!hideControls && <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-muted-foreground">
           <span className="hidden sm:inline">已选 {series.length}/8</span>
           {onAdd && available.length > 0 && (
             <select
@@ -121,14 +150,14 @@ export default function ThemeTrendChart({
             </select>
           )}
           <span className="text-[10px] text-muted-foreground">数据来自每日 16:33 快照</span>
-        </div>
+        </div>}
       </div>
 
       <div className="relative mt-2 overflow-x-auto">
         <svg
           ref={svgRef}
           viewBox={`0 0 ${W} ${H}`}
-          className="h-auto w-full min-w-[560px] touch-pan-y focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+          className="h-auto w-full touch-pan-y focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
           role="img"
           aria-label={`题材强度近${count}日变化，最新日期 ${dates[count - 1]}`}
           tabIndex={0}
@@ -149,7 +178,7 @@ export default function ThemeTrendChart({
                 strokeDasharray={level === 75 ? '5 4' : undefined}
                 vectorEffect="non-scaling-stroke"
               />
-              <text x={M.left - 6} y={yOf(level) + 3} textAnchor="end" fontSize="9" fill="hsl(var(--muted-foreground))">
+              <text x={M.left - 6} y={yOf(level) + 3} textAnchor="end" fontSize={isMobile ? 10 : 9} fill="hsl(var(--muted-foreground))">
                 {level}
               </text>
             </g>
@@ -165,8 +194,11 @@ export default function ThemeTrendChart({
             }))
             return (
               <g key={item.code}>
-                {segments(raw).map((segment, index) => (
+                {buildSegments(raw).paths.map((segment, index) => (
                   <path key={index} d={smooth(segment)} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+                ))}
+                {buildSegments(raw).bridges.map(([from, to], index) => (
+                  <line key={`gap-${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} stroke={color} strokeWidth="1.6" strokeDasharray="4 3" opacity="0.75" vectorEffect="non-scaling-stroke" />
                 ))}
                 {raw.map((point, index) => point.score == null ? null : (
                   <circle key={index} cx={point.x} cy={point.y} r="2.4" fill="hsl(var(--card))" stroke={color} strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
@@ -176,7 +208,7 @@ export default function ThemeTrendChart({
           })}
 
           {tickIndexes.map(index => (
-            <text key={dates[index]} x={xOf(index, count)} y={H - 8} textAnchor={index === 0 ? 'start' : index === count - 1 ? 'end' : 'middle'} fontSize="9" fill="hsl(var(--muted-foreground))">
+            <text key={dates[index]} x={xOf(index, count)} y={H - 8} textAnchor={index === 0 ? 'start' : index === count - 1 ? 'end' : 'middle'} fontSize={isMobile ? 10 : 9} fill="hsl(var(--muted-foreground))">
               {dates[index].slice(5)}
             </text>
           ))}
@@ -216,7 +248,7 @@ export default function ThemeTrendChart({
         )}
       </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[10.5px]">
+      {!hideControls && <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[10.5px]">
         {series.map(item => {
           const color = colorOf(item.code)
           const active = !hidden.has(item.code)
@@ -258,7 +290,7 @@ export default function ThemeTrendChart({
             </span>
           )
         })}
-      </div>
+      </div>}
     </section>
   )
 }
