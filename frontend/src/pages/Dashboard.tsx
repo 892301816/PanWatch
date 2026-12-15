@@ -559,13 +559,13 @@ export default function DashboardPage() {
             </div>
             <div className="hidden h-9 w-px bg-border/60 sm:block" />
             <div>
-              <div className="text-[11px] text-muted-foreground">累计浮盈</div>
+              <div className="text-[11px] text-muted-foreground">累计浮盈（按成本）</div>
               <div className={`font-mono text-[14px] ${moveColor(diag!.total_unrealized_pnl)}`}>
                 {fmtMoney(diag!.total_unrealized_pnl)} <span className="text-[11px]">{pct(portfolioPnlPct)}</span>
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-muted-foreground">60日超额</div>
+              <div className="text-[11px] text-muted-foreground">60日回算超额</div>
               <div className={`font-mono text-[14px] ${benchReady ? moveColor(bench!.excess_return) : 'text-muted-foreground'}`}>
                 {benchReady ? pct(bench!.excess_return) : '--'}
               </div>
@@ -626,23 +626,24 @@ export default function DashboardPage() {
                 <div className="flex items-center gap-3">
                   <span className="flex items-center gap-1.5">
                     <span className="h-[3px] w-3.5 rounded-full bg-primary" />
-                    <span className="text-muted-foreground">我的组合 {benchReady ? pct(bench!.portfolio_return) : ''}</span>
+                    <span className="text-muted-foreground" title="近60日按当前持仓价格回算，不含成本与历史交易">我的组合（近60日回算）{benchReady ? ` ${pct(bench!.portfolio_return)}` : ''}</span>
                   </span>
                   <span className="flex items-center gap-1.5">
                     <span className="h-0 w-3.5 border-t-[1.5px] border-dashed border-muted-foreground/70" />
                     <span className="text-muted-foreground">
-                      {bench?.benchmark_label || '沪深300'} {benchReady ? pct(bench!.benchmark_return) : ''}
+                      {bench?.benchmark_label || '沪深300'}（同期）{benchReady ? ` ${pct(bench!.benchmark_return)}` : ''}
                     </span>
                   </span>
                 </div>
                 {benchReady && (
                   <span className={`rounded px-1.5 py-0.5 font-mono ${pctChipCls(bench!.excess_return)}`}>
-                    超额 {pct(bench!.excess_return)}
+                    60日回算超额 {pct(bench!.excess_return)}
                   </span>
                 )}
               </div>
 
               {/* 净值 vs 基准双线图:loading/ready/empty/error 四态,不再永远"计算中" */}
+              <p className="rounded-md border border-border/50 bg-muted/20 px-2 py-1.5 text-[10px] leading-relaxed text-muted-foreground">口径说明：今日盈亏按昨收；累计浮盈按持仓成本；下方曲线与超额为近 60 日按当前持仓价格回算，不含成本价与历史交易。</p>
               {benchState === 'ready' && bench?.curve && bench.curve.length >= 2 ? (
                 <BenchChart curve={bench.curve} />
               ) : (
