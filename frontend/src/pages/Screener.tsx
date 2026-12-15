@@ -212,6 +212,7 @@ export default function ScreenerPage() {
   const [candidatesData, setCandidatesData] = useState<CandidatesResponse | null>(null)
   const [watchItems, setWatchItems] = useState<WatchTrackItem[]>([])
   const [candidateTab, setCandidateTab] = useState<'pool' | 'tracking' | 'validation'>('pool')
+  const [themeFocus] = useState(() => entry.get('theme') || '')
   const [candidateTarget, setCandidateTarget] = useState<CandidateTarget | undefined>(() => {
     const symbol = entry.get('symbol')
     return candidateDay && symbol && /^\d{6}$/.test(symbol) ? { day: candidateDay, symbol } : undefined
@@ -1903,6 +1904,7 @@ export default function ScreenerPage() {
 
       {view === 'boards' && (
         <ThemeStrength
+          initialTheme={themeFocus}
           onPickTheme={(name) => { setSectorFilter(name); setView('screen'); void run(conditions, { code: activeCode, sector: name, offset: 0 }) }}
           onOpenStock={(symbol, name) => setDirectStock({ symbol, name })}
         />

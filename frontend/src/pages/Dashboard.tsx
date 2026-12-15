@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
-import { RefreshCw, AlertTriangle, Sparkles, Activity, ShieldAlert, ShieldCheck, Newspaper, Share2 } from 'lucide-react'
+import { RefreshCw, AlertTriangle, Sparkles, Activity, ShieldAlert, ShieldCheck, Newspaper, Share2, Wallet } from 'lucide-react'
 import {
   dashboardApi,
   portfolioApi,
@@ -33,7 +33,7 @@ import { Onboarding } from '@panwatch/biz-ui/components/onboarding'
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import StrategySettings from '@panwatch/biz-ui/components/StrategySettings'
 import DiscoveryPanel from '@/components/DiscoveryPanel'
-import ThemePanel from '@/components/ThemePanel'
+import HomeThemeStrength from '@/components/HomeThemeStrength'
 import Sparkline from '@/components/Sparkline'
 import BenchChart from '@/components/BenchChart'
 import BenchmarkShareCard from '@/components/BenchmarkShareCard'
@@ -451,11 +451,6 @@ export default function DashboardPage() {
       .sort((a, b) => b.pct - a.pct)
   }, [diag])
 
-  // 领涨/拖累双向条的归一基准(取全量 attribution 里最大贡献绝对值,双向对称)
-  const attributionMaxAbs = useMemo(() => {
-    if (attribution.length === 0) return 0
-    return Math.max(...attribution.map((a) => Math.abs(a.contribution_pct)), 0.01)
-  }, [attribution])
 
   const briefSummary = useMemo(() => {
     if (!brief?.content) return ''
@@ -546,6 +541,11 @@ export default function DashboardPage() {
 
       {/* 组合速览条:今日盈亏 hero + 累计浮盈 + 60日超额 + 仓位% + mini 净值走势 */}
       <div className="card mb-3 p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <Wallet className="h-4 w-4 shrink-0 text-primary" />
+          <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">组合总览</h2>
+          <span className="hidden min-w-0 truncate text-[11px] text-muted-foreground sm:inline">今日盈亏 · 累计浮盈 · 组合体检</span>
+        </div>
         {!hasHoldings ? (
           <div className="py-4 text-center text-[12px] text-muted-foreground">
             {summaryLoading ? '加载中…' : '暂无持仓,添加持仓后这里展示今日盈亏与组合走势'}
@@ -588,6 +588,148 @@ export default function DashboardPage() {
             </div>
           </div>
         )}
+          {hasHoldings && <div className="mt-4 border-t border-border/60 pt-4">
+          <div className="mb-2 flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-primary" />
+            <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">组合体检</h2>
+            {benchReady && (
+              <button
+                type="button"
+                onClick={() => setShareBench(true)}
+                className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground transition-colors hover:text-primary"
+                title="生成模拟盘成绩单分享图"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">成绩单</span>
+              </button>
+            )}
+            {hasHoldings && (
+              <button
+                type="button"
+                onClick={() => setShareDiag(true)}
+                className={`${benchReady ? '' : 'ml-auto'} inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground transition-colors hover:text-primary`}
+                title="生成组合体检分享图"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">体检图</span>
+              </button>
+            )}
+          </div>
+          {!hasHoldings ? (
+            <div className="py-6 text-center text-[12px] text-muted-foreground">
+              {diagLoading ? '加载中…' : '暂无持仓,添加持仓后这里给风险与相对大盘表现'}
+            </div>
+          ) : (
+            <div className="space-y-3 text-[12px]">
+              {/* 图例行:色块 + 我的组合/基准收益 + 超额 chip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-3">
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-[3px] w-3.5 rounded-full bg-primary" />
+                    <span className="text-muted-foreground">我的组合 {benchReady ? pct(bench!.portfolio_return) : ''}</span>
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-0 w-3.5 border-t-[1.5px] border-dashed border-muted-foreground/70" />
+                    <span className="text-muted-foreground">
+                      {bench?.benchmark_label || '沪深300'} {benchReady ? pct(bench!.benchmark_return) : ''}
+                    </span>
+                  </span>
+                </div>
+                {benchReady && (
+                  <span className={`rounded px-1.5 py-0.5 font-mono ${pctChipCls(bench!.excess_return)}`}>
+                    超额 {pct(bench!.excess_return)}
+                  </span>
+                )}
+              </div>
+
+              {/* 净值 vs 基准双线图:loading/ready/empty/error 四态,不再永远"计算中" */}
+              {benchState === 'ready' && bench?.curve && bench.curve.length >= 2 ? (
+                <BenchChart curve={bench.curve} />
+              ) : (
+                <div className="flex h-[150px] flex-col items-center justify-center gap-2 rounded-lg bg-accent/10 text-[11px] text-muted-foreground">
+                  {benchState === 'loading' && <span>基准对比计算中…(需拉全部持仓 K 线,约 1 分钟)</span>}
+                  {benchState === 'empty' && <span>{bench?.reason || '数据不足,暂无法计算基准对比'}</span>}
+                  {benchState === 'error' && (
+                    <>
+                      <span>基准对比加载失败(超时或网络异常)</span>
+                      <button
+                        type="button"
+                        onClick={loadBench}
+                        className="rounded border border-border/60 px-2.5 py-1 text-[11px] text-primary hover:bg-accent/30"
+                      >
+                        重试
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">持仓 {diag!.position_count} 只 · 最大单仓</span>
+                <span className={`font-mono ${diag!.max_weight >= 0.4 ? 'text-amber-600' : ''}`}>
+                  {(diag!.max_weight * 100).toFixed(0)}%
+                </span>
+              </div>
+
+              {/* 市场分布：文字标签，不用堆叠柱 */}
+              {marketSegs.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                  <span className="text-muted-foreground">市场分布</span>
+                  {marketSegs.map(seg => (
+                    <span key={seg.market} className="inline-flex items-center gap-1 rounded-full border border-border/50 px-2 py-0.5">
+                      <i className={`inline-block h-1.5 w-1.5 rounded-full ${MARKET_BAR_CLS[seg.market] || 'bg-muted-foreground/50'}`} />
+                      {seg.market} {seg.pct.toFixed(0)}%
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* 领涨/拖累：文字卡片，不用双向柱 */}
+              {attribution.length > 1 && (
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { label: '领涨', item: attribution[0] },
+                    { label: '拖累', item: attribution[attribution.length - 1] },
+                  ].map(({ label, item }) => (
+                    <div key={label} className="min-w-0 rounded-md border border-border/50 bg-muted/20 px-2 py-1.5">
+                      <div className="text-[10px] text-muted-foreground">{label}</div>
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="min-w-0 truncate" title={item.name}>{item.name}</span>
+                        <b className={`shrink-0 font-mono ${moveColor(item.contribution_pct)}`}>{pct(item.contribution_pct)}</b>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {diag!.alerts.length > 0 ? (
+                <div className="space-y-1 pt-1">
+                  {diag!.alerts.map((a, i) => (
+                    <div key={i} className="flex items-start gap-1 text-[11px] text-amber-600">
+                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                      <span>{a}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="pt-1 text-[11px] text-emerald-500">✓ 集中度/分布未见明显风险</div>
+              )}
+              <button
+                type="button"
+                onClick={runAiReview}
+                disabled={aiReviewLoading}
+                className="mt-1 w-full rounded border border-border/60 py-1 text-[11px] text-primary hover:bg-accent/30 disabled:opacity-60"
+              >
+                {aiReviewLoading ? 'AI 体检中…' : 'AI 体检报告'}
+              </button>
+              {aiReview?.content && (
+                <div className="prose prose-sm dark:prose-invert mt-1 max-w-none break-words text-[12px] [&_p]:my-1 [&_ul]:my-1">
+                  <ReactMarkdown>{aiReview.content}</ReactMarkdown>
+                </div>
+              )}
+            </div>
+          )}
+          </div>}
       </div>
 
       {/* 指数走势 pills */}
@@ -768,166 +910,6 @@ export default function DashboardPage() {
           )}
         </div>
 
-        {/* 组合体检(并入首页) */}
-        <div className="card p-4 lg:col-span-5">
-          <div className="mb-2 flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-primary" />
-            <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">组合体检</h2>
-            {benchReady && (
-              <button
-                type="button"
-                onClick={() => setShareBench(true)}
-                className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground transition-colors hover:text-primary"
-                title="生成模拟盘成绩单分享图"
-              >
-                <Share2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">成绩单</span>
-              </button>
-            )}
-            {hasHoldings && (
-              <button
-                type="button"
-                onClick={() => setShareDiag(true)}
-                className={`${benchReady ? '' : 'ml-auto'} inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground transition-colors hover:text-primary`}
-                title="生成组合体检分享图"
-              >
-                <Share2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">体检图</span>
-              </button>
-            )}
-          </div>
-          {!hasHoldings ? (
-            <div className="py-6 text-center text-[12px] text-muted-foreground">
-              {diagLoading ? '加载中…' : '暂无持仓,添加持仓后这里给风险与相对大盘表现'}
-            </div>
-          ) : (
-            <div className="space-y-3 text-[12px]">
-              {/* 图例行:色块 + 我的组合/基准收益 + 超额 chip */}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="flex items-center gap-3">
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-[3px] w-3.5 rounded-full bg-primary" />
-                    <span className="text-muted-foreground">我的组合 {benchReady ? pct(bench!.portfolio_return) : ''}</span>
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-0 w-3.5 border-t-[1.5px] border-dashed border-muted-foreground/70" />
-                    <span className="text-muted-foreground">
-                      {bench?.benchmark_label || '沪深300'} {benchReady ? pct(bench!.benchmark_return) : ''}
-                    </span>
-                  </span>
-                </div>
-                {benchReady && (
-                  <span className={`rounded px-1.5 py-0.5 font-mono ${pctChipCls(bench!.excess_return)}`}>
-                    超额 {pct(bench!.excess_return)}
-                  </span>
-                )}
-              </div>
-
-              {/* 净值 vs 基准双线图:loading/ready/empty/error 四态,不再永远"计算中" */}
-              {benchState === 'ready' && bench?.curve && bench.curve.length >= 2 ? (
-                <BenchChart curve={bench.curve} />
-              ) : (
-                <div className="flex h-[150px] flex-col items-center justify-center gap-2 rounded-lg bg-accent/10 text-[11px] text-muted-foreground">
-                  {benchState === 'loading' && <span>基准对比计算中…(需拉全部持仓 K 线,约 1 分钟)</span>}
-                  {benchState === 'empty' && <span>{bench?.reason || '数据不足,暂无法计算基准对比'}</span>}
-                  {benchState === 'error' && (
-                    <>
-                      <span>基准对比加载失败(超时或网络异常)</span>
-                      <button
-                        type="button"
-                        onClick={loadBench}
-                        className="rounded border border-border/60 px-2.5 py-1 text-[11px] text-primary hover:bg-accent/30"
-                      >
-                        重试
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">持仓 {diag!.position_count} 只 · 最大单仓</span>
-                <span className={`font-mono ${diag!.max_weight >= 0.4 ? 'text-amber-600' : ''}`}>
-                  {(diag!.max_weight * 100).toFixed(0)}%
-                </span>
-              </div>
-
-              {/* 市场分布:stacked 单条 */}
-              {marketSegs.length > 0 && (
-                <div>
-                  <div className="flex h-2 overflow-hidden rounded-full bg-accent/30">
-                    {marketSegs.map((seg, i) => (
-                      <div
-                        key={seg.market}
-                        className={`h-full ${MARKET_BAR_CLS[seg.market] || 'bg-muted-foreground/50'}`}
-                        style={{ width: `${seg.pct}%`, marginRight: i < marketSegs.length - 1 ? 2 : 0 }}
-                      />
-                    ))}
-                  </div>
-                  <div className="mt-1 text-[10.5px] text-muted-foreground">
-                    {marketSegs.map((seg) => `${seg.market} ${seg.pct.toFixed(0)}%`).join(' · ')}
-                  </div>
-                </div>
-              )}
-
-              {/* 领涨/拖累:双向条 */}
-              {attribution.length > 1 &&
-                [
-                  { label: '领涨', item: attribution[0] },
-                  { label: '拖累', item: attribution[attribution.length - 1] },
-                ].map(({ label, item }) => {
-                  const w = Math.min(50, (Math.abs(item.contribution_pct) / attributionMaxAbs) * 50)
-                  const positive = item.contribution_pct >= 0
-                  return (
-                    <div key={label} className="flex items-center gap-2">
-                      <span className="w-8 shrink-0 text-[10px] text-muted-foreground">{label}</span>
-                      <div className="relative h-1.5 flex-1 rounded-full bg-accent/30">
-                        <div className="absolute inset-y-0 left-1/2 w-px bg-border" />
-                        <div
-                          className={`absolute inset-y-0 rounded-full ${positive ? 'bg-rose-500' : 'bg-emerald-500'}`}
-                          style={
-                            positive
-                              ? { left: '50%', width: `${w}%` }
-                              : { right: '50%', width: `${w}%` }
-                          }
-                        />
-                      </div>
-                      <span className="w-28 shrink-0 truncate text-right text-[11px]">
-                        {item.name} <span className={`font-mono ${moveColor(item.contribution_pct)}`}>{pct(item.contribution_pct)}</span>
-                      </span>
-                    </div>
-                  )
-                })}
-
-              {diag!.alerts.length > 0 ? (
-                <div className="space-y-1 pt-1">
-                  {diag!.alerts.map((a, i) => (
-                    <div key={i} className="flex items-start gap-1 text-[11px] text-amber-600">
-                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-                      <span>{a}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="pt-1 text-[11px] text-emerald-500">✓ 集中度/分布未见明显风险</div>
-              )}
-              <button
-                type="button"
-                onClick={runAiReview}
-                disabled={aiReviewLoading}
-                className="mt-1 w-full rounded border border-border/60 py-1 text-[11px] text-primary hover:bg-accent/30 disabled:opacity-60"
-              >
-                {aiReviewLoading ? 'AI 体检中…' : 'AI 体检报告'}
-              </button>
-              {aiReview?.content && (
-                <div className="prose prose-sm dark:prose-invert mt-1 max-w-none break-words text-[12px] [&_p]:my-1 [&_ul]:my-1">
-                  <ReactMarkdown>{aiReview.content}</ReactMarkdown>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
         {/* 机会精选 */}
         <div className="card p-4 lg:col-span-5">
           <div className="mb-2 flex items-center justify-between">
@@ -1008,7 +990,7 @@ export default function DashboardPage() {
             )}
           </div>
         )}
-        <ThemePanel />
+        <HomeThemeStrength />
       </div>
 
       <DiscoveryPanel monitorStocks={scan} onOpenStock={openStock} />
