@@ -497,6 +497,14 @@ def build_concept_index(trade_date: str, *, board_limit: int = _DEFAULT_BOARDS) 
             f"[选股] 概念索引不完整: 仅 {ok_boards}/{len(boards)} 个板块取到成分股"
         )
     if out:
+        existing = _count_rows(trade_date)
+        if existing > 0 and len(out) < existing * 0.98:
+            logger.warning(
+                "[选股] 概念索引抓取偏少(%s < 已有 %s)，跳过覆盖，保留完整数据",
+                len(out),
+                existing,
+            )
+            return existing
         _store(trade_date, out)
         _MEM.update(trade_date=trade_date, map=None)
         _write_index_source(
