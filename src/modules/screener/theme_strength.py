@@ -703,8 +703,46 @@ def history(*, days: int = 10, codes: list[str] | None = None) -> dict:
     return {"dates": ordered, "series": series}
 
 
+def _ensure_concept_completeness(day: str) -> bool:
+    """题材强度依赖概念归属；概念抓取偏少时先重试，仍不完整则跳过，避免落错误快照。"""
+    from sqlalchemy import text as _text
+
+    from src.modules.screener import concepts
+
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            _text(
+                "SELECT trade_date, COUNT(*) FROM screener_concept_members "
+                "WHERE trade_date <= :day GROUP BY trade_date ORDER BY trade_date DESC LIMIT 12"
+            ),
+            {"day": day},
+        ).fetchall()
+    finally:
+        db.close()
+    counts = {str(row[0]): int(row[1]) for row in rows}
+    current = counts.get(day, 0)
+    previous = [value for date_key, value in counts.items() if date_key != day]
+    expected = max(previous, default=0)
+    if expected <= 0 or current >= expected * 0.9:
+        return True
+    logger.warning("[题材强度] %s 概念归属偏少(%s < 近期 %s)，尝试重建", day, current, expected)
+    for _ in range(2):
+        try:
+            concepts.build_concept_index(day)
+        except Exception:  # noqa: BLE001
+            logger.exception("[题材强度] 概念归属重建失败 %s", day)
+        current = concepts._count_rows(day)
+        if current >= expected * 0.9:
+            return True
+    logger.warning("[题材强度] %s 概念归属仍不完整(%s < %s)，跳过本次快照", day, current, expected)
+    return False
+
+
 def persist_day(day: str, *, limit: int = 60) -> int:
     """计算某日并落库（覆盖同日旧数据）。"""
+    if not _ensure_concept_completeness(day):
+        return 0
     data = build(day, limit=limit)
     items = data.get("items") or []
     if not items:
