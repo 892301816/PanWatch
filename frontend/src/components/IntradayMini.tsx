@@ -8,6 +8,7 @@ type Props = {
   /** 观察日 YYYY-MM-DD；等于今天时走实时分时，否则读分钟线历史 */
   date?: string
   auctionPrice?: number | null
+  auctionPct?: number | null
   sealTime?: string | null
   pct?: number | null
   showPattern?: boolean
@@ -47,7 +48,7 @@ function patternOf(points: Point[], prevClose: number | null, symbol: string) {
   return '横盘震荡'
 }
 
-export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct, showPattern, compact }: Props) {
+export default function IntradayMini({ symbol, date, auctionPrice, auctionPct, sealTime, pct, showPattern, compact }: Props) {
   const [points, setPoints] = useState<Point[]>([])
   const [prevClose, setPrevClose] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
@@ -161,7 +162,9 @@ export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct
   return <div className={`cd-intraday ${compact ? 'is-compact' : ''}`}>
     <div className="cd-intraday-badges">
       {displayDate !== today && <span>{displayDate.slice(5)}</span>}
-      {auctionPrice != null && <span className="cd-badge-auction">竞价 {auctionPrice.toFixed(2)}</span>}
+      {(auctionPrice != null || auctionPct != null) && <span className="cd-badge-auction">
+        竞价{auctionPrice != null ? ` ${auctionPrice.toFixed(2)}` : ''}{auctionPct != null ? ` ${auctionPct > 0 ? '+' : ''}${auctionPct.toFixed(2)}%` : ''}
+      </span>}
       {chart.sealX != null && chart.sealClock && <span className="cd-badge-seal">封板 {chart.sealClock}</span>}
       {livePct != null && <span className={livePct >= 0 ? 'text-stock-up' : 'text-stock-down'}>{livePct > 0 ? '+' : ''}{livePct.toFixed(2)}%</span>}
       {pattern && <span className="cd-badge-pattern">{pattern}</span>}

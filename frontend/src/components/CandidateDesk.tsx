@@ -83,7 +83,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   const group = sym ? groupsByStock.get(sym) : undefined
   const key = group?.key
   const [capturing, setCapturing] = useState(false)
-  const [baseAuctionOpen, setBaseAuctionOpen] = useState<Record<string, number | null>>({})
+  const [baseAuctionOpen, setBaseAuctionOpen] = useState<Record<string, { open: number | null; pct: number | null }>>({})
   useEffect(() => {
     const symbols = (group?.members || []).map(member => member.symbol).slice(0, 24)
     if (!symbols.length) {
@@ -91,15 +91,15 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
       return
     }
     let alive = true
-    fetchAPI<{ items: Record<string, Array<{ trade_date: string; open_price?: number | null }>> }>(
+    fetchAPI<{ items: Record<string, Array<{ trade_date: string; open_price?: number | null; pct?: number | null }>> }>(
       '/screener/auction/history?' + new URLSearchParams({ symbols: symbols.join(','), days: '2', date: data.trade_date }),
     )
       .then(res => {
         if (!alive) return
-        const next: Record<string, number | null> = {}
+        const next: Record<string, { open: number | null; pct: number | null }> = {}
         for (const [symbol, rows] of Object.entries(res.items || {})) {
           const row = (rows || []).find(item => item.trade_date === data.trade_date)
-          next[symbol] = row?.open_price ?? null
+          next[symbol] = { open: row?.open_price ?? null, pct: row?.pct ?? null }
         }
         setBaseAuctionOpen(next)
       })
@@ -335,7 +335,8 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                 || (q?.seal_events || []).find(event => /封|板/.test(event.event))?.at
                 || (q?.events || []).find(event => /封|板/.test(event.event))?.at)
               : base?.first_seal
-            const auctionPrice = showObservation ? (a?.open_price ?? null) : (baseAuctionOpen[m.symbol] ?? null)
+            const auctionPrice = showObservation ? (a?.open_price ?? null) : (baseAuctionOpen[m.symbol]?.open ?? null)
+            const auctionPct = showObservation ? (a?.pct ?? null) : (baseAuctionOpen[m.symbol]?.pct ?? null)
             const shownPct = showObservation ? (q?.pct ?? a?.pct ?? null) : (a?.pct ?? null)
             return <tr key={m.symbol} className={m.symbol === sym ? 'cd-current' : ''}>
               <th scope="row">
@@ -345,7 +346,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                 </span>
                 <small>{m.symbol}{m.symbol === sym ? ' · 所选票' : ''}</small>
               </th>
-              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} sealTime={sealTime} pct={shownPct} /></td>
+              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} auctionPct={auctionPct} sealTime={sealTime} pct={shownPct} showPattern /></td>
               {showObservation ? <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}</small></td> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
               <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[m.symbol]} pending={!sparkTried[m.symbol]} /></div></td>
             </tr>
@@ -359,17 +360,32 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         {peers === null && <p>正在加载…</p>}
         {peers !== null && peers.length === 0 && <p>该题材今日没有可比的上涨票。</p>}
         {peers !== null && peers.length > 0 && (
-          <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">入池日涨跌</th><th scope="col">入池日成交额</th><th scope="col">观察日涨跌</th><th scope="col">观察日成交额</th><th scope="col">近20日K线</th></tr></thead>
-            <tbody>{peers.map(peer => (
-              <tr key={peer.symbol}>
-                <th scope="row"><button className="cd-stock-link" onClick={() => openStock({ symbol: peer.symbol, name: peer.name } as CandidateItem)}>{peer.name}</button><small>{peer.symbol}</small></th>
-                <td data-label="入池日涨跌"><span className={peer.change_pct >= 0 ? 'cd-up' : 'cd-down'}>{peer.change_pct > 0 ? '+' : ''}{peer.change_pct.toFixed(2)}%</span></td>
-                <td data-label="入池日成交额">{money(peer.amount ?? undefined)}</td>
-                <td data-label="观察日涨跌"><span className={peer.observe_pct == null ? '' : peer.observe_pct >= 0 ? 'cd-up' : 'cd-down'}>{peer.observe_pct == null ? '暂无对应行情' : `${peer.observe_pct > 0 ? '+' : ''}${peer.observe_pct.toFixed(2)}%`}</span></td>
-                <td data-label="观察日成交额">{money(peer.observe_amount ?? undefined)}</td>
+          <table className="cd-table"><thead><tr><th scope="col">股票</th><th scope="col">分时图</th><th scope="col">成交额</th><th scope="col">近20日K线</th></tr></thead>
+            <tbody>{peers.map(peer => {
+              const peerAuction = showObservation ? group.auctions?.[peer.symbol] : undefined
+              const peerPct = showObservation ? (peer.observe_pct ?? null) : null
+              return <tr key={peer.symbol}>
+                <th scope="row">
+                  <span className="cd-compare-name">
+                    <button className="cd-stock-link" onClick={() => openStock({ symbol: peer.symbol, name: peer.name } as CandidateItem)}>{peer.name}</button>
+                    {peerPct != null && <span className={`tabular-nums ${color(peerPct)}`}>{pct(peerPct)}</span>}
+                  </span>
+                  <small>{peer.symbol}</small>
+                </th>
+                <td data-label="分时图">
+                  <IntradayMini
+                    symbol={peer.symbol}
+                    date={showObservation ? data.observation_date : data.trade_date}
+                    auctionPrice={peerAuction?.open_price ?? null}
+                    auctionPct={peerAuction?.pct ?? null}
+                    pct={peerPct}
+                    showPattern
+                  />
+                </td>
+                <td data-label="成交额">{money(showObservation ? (peer.observe_amount ?? undefined) : (peer.amount ?? undefined))}</td>
                 <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[peer.symbol]} pending={!sparkTried[peer.symbol]} /></div></td>
               </tr>
-            ))}</tbody></table>
+            })}</tbody></table>
         )}
       </details>
     </>:<>
