@@ -420,6 +420,7 @@ def history(symbols: list[str], *, days: int = 10, end: str | None = None) -> di
                 "amount": row.amount,
                 "pct": row.pct,
                 "open_price": row.open_price,
+                "open_price": row.open_price,
                 "fetched_at": row.fetched_at,
             }
         )

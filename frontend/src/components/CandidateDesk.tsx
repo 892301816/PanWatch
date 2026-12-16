@@ -83,6 +83,30 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   const group = sym ? groupsByStock.get(sym) : undefined
   const key = group?.key
   const [capturing, setCapturing] = useState(false)
+  const [baseAuctionOpen, setBaseAuctionOpen] = useState<Record<string, number | null>>({})
+  useEffect(() => {
+    const symbols = (group?.members || []).map(member => member.symbol).slice(0, 24)
+    if (!symbols.length) {
+      setBaseAuctionOpen({})
+      return
+    }
+    let alive = true
+    fetchAPI<{ items: Record<string, Array<{ trade_date: string; open_price?: number | null }>> }>(
+      '/screener/auction/history?' + new URLSearchParams({ symbols: symbols.join(','), days: '2', date: data.trade_date }),
+    )
+      .then(res => {
+        if (!alive) return
+        const next: Record<string, number | null> = {}
+        for (const [symbol, rows] of Object.entries(res.items || {})) {
+          const row = (rows || []).find(item => item.trade_date === data.trade_date)
+          next[symbol] = row?.open_price ?? null
+        }
+        setBaseAuctionOpen(next)
+      })
+      .catch(() => { if (alive) setBaseAuctionOpen({}) })
+    return () => { alive = false }
+  }, [key, data.trade_date])
+
   const backfillAuction = async () => {
     setCapturing(true)
     try {
@@ -306,9 +330,12 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             const base = history?.baseline?.[m.symbol]
             const close = isClose ? history?.closing?.[m.symbol] : undefined
             const chartDate = showObservation ? data.observation_date : data.trade_date
-            const sealTime = close?.first_seal
-              || (q?.seal_events || []).find(event => /封|板/.test(event.event))?.at
-              || (q?.events || []).find(event => /封|板/.test(event.event))?.at
+            const sealTime = showObservation
+              ? (close?.first_seal
+                || (q?.seal_events || []).find(event => /封|板/.test(event.event))?.at
+                || (q?.events || []).find(event => /封|板/.test(event.event))?.at)
+              : base?.first_seal
+            const auctionPrice = showObservation ? (a?.open_price ?? null) : (baseAuctionOpen[m.symbol] ?? null)
             const shownPct = showObservation ? (q?.pct ?? a?.pct ?? null) : (a?.pct ?? null)
             return <tr key={m.symbol} className={m.symbol === sym ? 'cd-current' : ''}>
               <th scope="row">
@@ -318,7 +345,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                 </span>
                 <small>{m.symbol}{m.symbol === sym ? ' · 所选票' : ''}</small>
               </th>
-              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={a?.open_price ?? null} sealTime={sealTime} pct={shownPct} /></td>
+              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} sealTime={sealTime} pct={shownPct} /></td>
               {showObservation ? <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}</small></td> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
               <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[m.symbol]} pending={!sparkTried[m.symbol]} /></div></td>
             </tr>

@@ -21,8 +21,15 @@ const clock = (value?: string | null) => {
   return digits.length >= 4 ? `${digits.slice(0, 2)}:${digits.slice(2, 4)}` : (value || '')
 }
 
-function patternOf(points: Point[], prevClose: number | null) {
+function limitPct(symbol: string) {
+  if (['300', '301', '688', '689'].some(prefix => symbol.startsWith(prefix))) return 19.7
+  if (['4', '8'].some(prefix => symbol.startsWith(prefix))) return 29.7
+  return 9.7
+}
+
+function patternOf(points: Point[], prevClose: number | null, symbol: string) {
   if (points.length < 2 || !prevClose || prevClose <= 0) return ''
+  const limit = limitPct(symbol)
   const first = points[0].price
   const last = points[points.length - 1].price
   const high = Math.max(...points.map(point => point.price))
@@ -30,8 +37,8 @@ function patternOf(points: Point[], prevClose: number | null) {
   const pct = (last / prevClose - 1) * 100
   const openPct = (first / prevClose - 1) * 100
   const highPct = (high / prevClose - 1) * 100
-  if (pct >= 9.7) return '封板'
-  if (highPct >= 9.7 && pct < 9) return '炸板'
+  if (pct >= limit) return '封板'
+  if (highPct >= limit && pct < limit - 0.7) return '炸板'
   if (pct > 0 && openPct < 0) return '低开翻红'
   if (pct < 0 && openPct > 0) return '高开走弱'
   if (highPct - pct >= 2.2) return '冲高回落'
@@ -45,6 +52,7 @@ export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct
   const [prevClose, setPrevClose] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [displayDate, setDisplayDate] = useState(date || todayStr())
   const alive = useRef(true)
   const today = todayStr()
   const targetDate = date || today
@@ -60,17 +68,39 @@ export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct
         if (isLive) {
           const res = await insightApi.intraday<{ prev_close?: number | null; points?: Array<{ time: string; price: number; avg_price?: number | null }> }>(symbol, 'CN')
           if (!alive.current) return
-          setPrevClose(res.prev_close ?? null)
-          setPoints((res.points || []).map(p => ({ time: p.time, price: p.price, avg: p.avg_price ?? null })))
-          setError('')
-        } else {
-          const res = await insightApi.minuteKlines<{ klines?: Array<{ date: string; close: number }> }>(symbol, { market: 'CN', period: 'm1', count: 500 })
+          const livePoints = (res.points || []).map(p => ({ time: p.time, price: p.price, avg: p.avg_price ?? null }))
+          if (livePoints.length >= 2) {
+            setPrevClose(res.prev_close ?? null)
+            setPoints(livePoints)
+            setDisplayDate(today)
+            setError('')
+            return
+          }
+          // 盘前/尚未开盘：回退到最近一个有数据的交易日，避免图表空着
+          const fallback = await insightApi.minuteKlines<{ klines?: Array<{ date: string; close: number }> }>(symbol, { market: 'CN', period: 'm1', count: 800 })
           if (!alive.current) return
-          const rows = (res.klines || [])
-            .filter(k => String(k.date || '').startsWith(targetDate))
-            .map(k => ({ time: String(k.date || '').slice(11, 16), price: k.close }))
-          setPrevClose(null)
+          const all = (fallback.klines || []).map(k => ({ date: String(k.date || '').slice(0, 10), time: String(k.date || '').slice(11, 16), price: k.close }))
+          const days = Array.from(new Set(all.map(k => k.date))).sort()
+          const lastDay = days[days.length - 1] || today
+          const rows = all.filter(k => k.date === lastDay).map(k => ({ time: k.time, price: k.price }))
+          const prevRows = all.filter(k => k.date < lastDay)
+          const prevDay = prevRows.length ? prevRows[prevRows.length - 1].date : ''
+          const prevCloseValue = prevDay ? (all.filter(k => k.date === prevDay).slice(-1)[0]?.price ?? null) : null
+          setPrevClose(prevCloseValue)
           setPoints(rows)
+          setDisplayDate(lastDay)
+          setError(rows.length ? '' : '该日分时暂不可用')
+        } else {
+          const res = await insightApi.minuteKlines<{ klines?: Array<{ date: string; close: number }> }>(symbol, { market: 'CN', period: 'm1', count: 800 })
+          if (!alive.current) return
+          const all = (res.klines || []).map(k => ({ date: String(k.date || '').slice(0, 10), time: String(k.date || '').slice(11, 16), price: k.close }))
+          const rows = all.filter(k => k.date === targetDate).map(k => ({ time: k.time, price: k.price }))
+          const prevRows = all.filter(k => k.date < targetDate)
+          const prevDay = prevRows.length ? prevRows[prevRows.length - 1].date : ''
+          const prevCloseValue = prevDay ? (all.filter(k => k.date === prevDay).slice(-1)[0]?.price ?? null) : null
+          setPrevClose(prevCloseValue)
+          setPoints(rows)
+          setDisplayDate(targetDate)
           setError(rows.length ? '' : '该日分时暂不可用')
         }
       } catch (err) {
@@ -122,7 +152,7 @@ export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct
 
   const latest = points[points.length - 1]
   const livePct = latest && prevClose ? (latest.price / prevClose - 1) * 100 : (pct ?? null)
-  const pattern = showPattern && isLive ? patternOf(points, prevClose) : ''
+  const pattern = showPattern ? patternOf(points, prevClose, symbol) : ''
 
   if (isFuture) return <div className="cd-intraday-placeholder">观察日 {targetDate.slice(5)} 开盘后显示分时</div>
   if (loading) return <div className="cd-intraday-placeholder">分时加载中…</div>
@@ -130,6 +160,7 @@ export default function IntradayMini({ symbol, date, auctionPrice, sealTime, pct
 
   return <div className={`cd-intraday ${compact ? 'is-compact' : ''}`}>
     <div className="cd-intraday-badges">
+      {displayDate !== today && <span>{displayDate.slice(5)}</span>}
       {auctionPrice != null && <span className="cd-badge-auction">竞价 {auctionPrice.toFixed(2)}</span>}
       {chart.sealX != null && chart.sealClock && <span className="cd-badge-seal">封板 {chart.sealClock}</span>}
       {livePct != null && <span className={livePct >= 0 ? 'text-stock-up' : 'text-stock-down'}>{livePct > 0 ? '+' : ''}{livePct.toFixed(2)}%</span>}
