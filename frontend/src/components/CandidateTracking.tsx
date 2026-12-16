@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchAPI, operationPlansApi, screenerApi, type OperationPlan, type WatchTrackItem } from '@panwatch/api'
+import IntradayMini from './IntradayMini'
 import './candidate-desk.css'
 
 type Props = {
@@ -363,6 +364,9 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
             <div><b>{item.latest?.label || (item.archived ? '已归档' : '待同步观察结果')}</b>
               {item.latest?.time && <small className="ml-2">{formatTime(item.latest.time)}</small>}
               {pct != null && <span className={'ml-2 tabular-nums '+(pct>0?'text-stock-up':pct<0?'text-stock-down':'')}>{pct > 0 ? '+' : ''}{pct.toFixed(2)}%</span>}
+              {status(item) === 'waiting' && <div style={{marginTop:4,maxWidth:280}}>
+                <IntradayMini symbol={item.symbol} date={item.observation_date || item.trade_date} showPattern compact />
+              </div>}
               {(item.ai_view || !item.archived) && <details><summary>个股 AI 研判</summary>
                 {item.ai_view ? <p>{item.ai_view}</p> : <button disabled={reviewing !== null} onClick={() => void review(item.id)}>
                   {reviewing === item.id ? '研判中…' : '开始研判'}</button>}
