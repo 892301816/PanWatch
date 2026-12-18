@@ -155,12 +155,17 @@ def register_theme_ai_jobs(scheduler) -> None:
         if not is_trading_day("CN", now.date()):
             return
         try:
-            result = asyncio.run(generate_theme_analysis(force=True))
-            logger.info("[题材AI] 定时分析完成: %s", result.get("available"))
+            from src.platform.scheduling.job_gate import heavy_job
+
+            with heavy_job("theme_ai", wait_dataset=True) as acquired:
+                if not acquired:
+                    return
+                result = asyncio.run(generate_theme_analysis(force=True))
+                logger.info("[题材AI] 定时分析完成: %s", result.get("available"))
         except Exception:  # noqa: BLE001
             logger.exception("[题材AI] 定时分析失败")
 
-    for job_id, (hour, minute) in (("theme_ai_1645", (16, 45)), ("theme_ai_1945", (19, 45))):
+    for job_id, (hour, minute) in (("theme_ai_1645", (17, 10)), ("theme_ai_1945", (19, 45))):
         if scheduler.get_job(job_id):
             scheduler.remove_job(job_id)
         scheduler.add_job(
@@ -170,4 +175,4 @@ def register_theme_ai_jobs(scheduler) -> None:
             replace_existing=True,
             misfire_grace_time=3600,
         )
-    logger.info("[题材AI] 每日 16:45 / 19:45 分析任务已注册")
+    logger.info("[题材AI] 每日 17:10 / 19:45 分析任务已注册")

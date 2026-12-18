@@ -119,7 +119,7 @@ def start() -> None:
         "cron",
         day_of_week="mon-fri",
         hour=16,
-        minute=40,
+        minute=36,
         id="wealth_dividend",
         replace_existing=True,
         max_instances=1,

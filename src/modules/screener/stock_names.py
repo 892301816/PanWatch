@@ -78,9 +78,9 @@ def register_stock_name_jobs(scheduler) -> None:
         scheduler.remove_job(job_id)
     scheduler.add_job(
         _run,
-        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=32, timezone="Asia/Shanghai"),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=34, timezone="Asia/Shanghai"),
         id=job_id,
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    logger.info("[名称缓存] 每日 16:32 刷新任务已注册")
+    logger.info("[名称缓存] 每日 16:34 刷新任务已注册")

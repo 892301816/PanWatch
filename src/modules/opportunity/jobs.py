@@ -32,8 +32,12 @@ def _close_job() -> None:
     if not is_trading_day("CN", _shanghai_now().date()):
         return
     from src.modules.opportunity import pipeline
+    from src.platform.scheduling.job_gate import heavy_job
 
-    result = pipeline.run_close()
+    with heavy_job("opportunity_close", wait_dataset=True) as acquired:
+        if not acquired:
+            return
+        result = pipeline.run_close()
     logger.info(
         "[机会中心] 收盘选股 %s / status=%s / 扫描 %s 检查 %s 缺 %s 命中 %s 新建 %s 落选 %s 推送 %s",
         result.get("trade_date"),
@@ -95,7 +99,7 @@ def register_opportunity_jobs(scheduler) -> None:
     from apscheduler.triggers.cron import CronTrigger
 
     jobs = (
-        (CLOSE_JOB_ID, _close_job, {"hour": 16, "minute": 45}),
+        (CLOSE_JOB_ID, _close_job, {"hour": 16, "minute": 52}),
         (SETTLE_JOB_ID, _settle_job, {"hour": 15, "minute": 5}),
     )
     for job_id, func, cron in jobs:

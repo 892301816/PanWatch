@@ -841,8 +841,13 @@ def register_theme_strength_jobs(scheduler) -> None:
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
             if not is_trading_day("CN", now.date()):
                 return
-            result = persist_recent(days=10)
-            logger.info("[题材强度] 落库完成 %s", result.get("persisted"))
+            from src.platform.scheduling.job_gate import heavy_job
+
+            with heavy_job("theme_strength", wait_dataset=True) as acquired:
+                if not acquired:
+                    return
+                result = persist_recent(days=10)
+                logger.info("[题材强度] 落库完成 %s", result.get("persisted"))
         except Exception:  # noqa: BLE001
             logger.exception("[题材强度] 定时落库失败")
 
@@ -851,7 +856,7 @@ def register_theme_strength_jobs(scheduler) -> None:
         scheduler.remove_job(job_id)
     scheduler.add_job(
         _run,
-        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=33, timezone="Asia/Shanghai"),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=38, timezone="Asia/Shanghai"),
         id=job_id,
         replace_existing=True,
         misfire_grace_time=3600,
@@ -866,4 +871,4 @@ def register_theme_strength_jobs(scheduler) -> None:
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    logger.info("[题材强度] 每日 16:33 / 19:35 计算任务已注册")
+    logger.info("[题材强度] 每日 16:38 / 19:35 计算任务已注册")

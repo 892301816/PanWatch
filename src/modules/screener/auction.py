@@ -491,9 +491,12 @@ def register_candidate_jobs(scheduler) -> None:
     def _refresh() -> None:
         try:
             from src.modules.screener.desk import freeze, local_now
+            from src.platform.scheduling.job_gate import heavy_job
             now = local_now()
             if is_trading_day("CN", now.date()):
-                freeze(now.date().isoformat())
+                with heavy_job("candidate_pool_refresh", wait_dataset=True) as acquired:
+                    if acquired:
+                        freeze(now.date().isoformat())
         except Exception:  # noqa: BLE001
             logger.exception("[候选池] 收盘刷新失败")
 
@@ -527,9 +530,9 @@ def register_watch_jobs(scheduler) -> None:
         scheduler.remove_job(job_id)
     scheduler.add_job(
         _settle,
-        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=35, timezone="Asia/Shanghai"),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=48, timezone="Asia/Shanghai"),
         id=job_id,
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    logger.info("[关注] 收盘回填任务已注册 16:35")
+    logger.info("[关注] 收盘回填任务已注册 16:48")
