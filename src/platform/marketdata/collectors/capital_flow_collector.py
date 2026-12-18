@@ -5,7 +5,7 @@ from src.platform.marketdata.collectors.market_http import TTLCache
 from src.platform.marketdata.models import MarketCode
 
 # 资金流为日级数据、变动慢:中等 TTL 缓存,避免每轮重复拉。
-_FLOW_CACHE = TTLCache(default_ttl_sec=600.0)
+_FLOW_CACHE = TTLCache(default_ttl_sec=600.0, max_size=128)
 
 
 @dataclass

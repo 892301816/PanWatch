@@ -29,7 +29,7 @@ import time
 logger = logging.getLogger(__name__)
 
 # 公告解读缓存(公告不变,长 TTL)
-_ANN_CACHE = TTLCache(default_ttl_sec=21600)  # 6h
+_ANN_CACHE = TTLCache(default_ttl_sec=21600, max_size=256)  # 6h
 
 router = APIRouter()
 

@@ -740,6 +740,8 @@ def _spark_for(symbol: str, trade_date: str) -> list[float]:
     except Exception:  # noqa: BLE001 — 迷你图失败不影响选股本身
         closes = []
     with _SPARK_LOCK:
+        if len(_SPARK_CACHE) >= 6000:
+            _SPARK_CACHE.clear()
         _SPARK_CACHE[key] = closes
     return closes
 

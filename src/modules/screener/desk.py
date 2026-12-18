@@ -41,6 +41,8 @@ WHERE a.trade_date = :day AND b.trade_date = (
             data = {str(symbol): float(pct) for symbol, pct in db.execute(sql, {"day": day}).fetchall()}
     except Exception:  # noqa: BLE001
         data = {}
+    if len(_CHANGES_CACHE) >= 15:
+        _CHANGES_CACHE.pop(next(iter(_CHANGES_CACHE)))
     _CHANGES_CACHE[day] = (_time.time(), data)
     return data
 

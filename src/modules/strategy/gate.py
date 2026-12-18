@@ -33,7 +33,7 @@ _RANK_VERDICT = {0: "不建议", 1: "接近", 2: "可操作"}
 
 SIDE_LABEL = {"buy": "买入", "sell": "卖出"}
 
-_GATE_CACHE = TTLCache(default_ttl_sec=180, max_size=512)
+_GATE_CACHE = TTLCache(default_ttl_sec=180, max_size=256)
 GATE_TTL_SEC = 180
 AI_TIMEOUT_SEC = 25.0
 

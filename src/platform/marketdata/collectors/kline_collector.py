@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -29,7 +30,9 @@ kline_source = fetch_source
 # ── K线按市场状态缓存 ──────────────────────────────────────────────────────
 # 日K一天只定稿一次(收盘后),但调度任务每轮都逐只重新联网拉 → 批量突发触发限流。
 # 交易时段用短 TTL(末根K线盘中会动),收盘后用长 TTL(数据已定稿,无需重复拉)。
-_KLINE_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
+_KLINE_CACHE: OrderedDict[str, tuple[float, int, list["KlineData"]]] = OrderedDict()
+_KLINE_CACHE_LOCK = threading.Lock()
+_KLINE_CACHE_MAX = 384  # 最多缓存 384 个标的，防止全市场扫描无限占用内存
 _KLINE_TTL_TRADING_S = 180
 _KLINE_TTL_CLOSED_S = 1800
 
@@ -79,8 +82,30 @@ def _kline_cache_ttl(market: MarketCode) -> float:
 
 def clear_kline_cache() -> None:
     """清空 K线内存缓存与失败冷却标记(测试隔离用)。"""
-    _KLINE_CACHE.clear()
+    with _KLINE_CACHE_LOCK:
+        _KLINE_CACHE.clear()
     _FAIL_UNTIL.clear()
+
+
+def _cache_get(cache_key: str, *, touch: bool = True):
+    with _KLINE_CACHE_LOCK:
+        entry = _KLINE_CACHE.get(cache_key)
+        if entry is not None and touch:
+            _KLINE_CACHE.move_to_end(cache_key)
+        return entry
+
+
+def _cache_set(cache_key: str, entry) -> None:
+    with _KLINE_CACHE_LOCK:
+        _KLINE_CACHE[cache_key] = entry
+        _KLINE_CACHE.move_to_end(cache_key)
+        while len(_KLINE_CACHE) > _KLINE_CACHE_MAX:
+            _KLINE_CACHE.popitem(last=False)
+
+
+def kline_cache_stats() -> dict:
+    with _KLINE_CACHE_LOCK:
+        return {"entries": len(_KLINE_CACHE), "max": _KLINE_CACHE_MAX}
 
 
 def get_index_klines(index_code: str, market: MarketCode, days: int = 120) -> list[KlineData]:
@@ -423,32 +448,34 @@ class KlineCollector:
             now = time.time()
             # 3) 负缓存:刚失败过的标的,冷却窗口内返回陈旧/空,不再联网
             if now < _FAIL_UNTIL.get(cache_key, 0.0):
-                stale = _KLINE_CACHE.get(cache_key)
+                stale = _cache_get(cache_key, touch=False)
                 bars = stale[2] if stale else []
                 return bars[-need:] if len(bars) > need else bars
 
             klines = self._fetch_all_sources(symbol, days)
             if klines and len(klines) >= need:
                 # 成功且条数足够:固化正缓存并清除冷却标记
-                _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
+                _cache_set(cache_key, (now, len(klines), list(klines)))
                 _FAIL_UNTIL.pop(cache_key, None)
             else:
                 # 空 或 拿到部分但不足 need(常见:HK 腾讯不足 + eastmoney 补全失败,
                 # 正缓存因 count<need 永不命中 → 每轮重打补全源刷屏)→ 固化冷却。
                 # 部分结果仍缓存下来,冷却窗口内直接服务,避免反复联网。
                 if klines:
-                    _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
+                    _cache_set(cache_key, (now, len(klines), list(klines)))
                 _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
             return klines[-need:] if len(klines) > need else klines
 
     def _cache_hit(self, cache_key: str, need: int) -> list[KlineData] | None:
         """命中新鲜正缓存(TTL 内且条数足够)则返回切片,否则 None。"""
-        cached = _KLINE_CACHE.get(cache_key)
-        if (
-            cached
-            and (time.time() - cached[0]) < _kline_cache_ttl(self.market)
-            and cached[1] >= need
-        ):
+        cached = _cache_get(cache_key)
+        if cached is None:
+            return None
+        if (time.time() - cached[0]) >= _kline_cache_ttl(self.market):
+            with _KLINE_CACHE_LOCK:
+                _KLINE_CACHE.pop(cache_key, None)
+            return None
+        if cached[1] >= need:
             bars = cached[2]
             return bars[-need:] if len(bars) > need else bars
         return None

@@ -146,6 +146,8 @@ def fetch_business(symbol: str, market: str = "CN") -> dict:
         "error": "",
     }
     with _LOCK:
+        if len(_CACHE) >= 256:
+            _CACHE.clear()
         _CACHE[key] = (now, out)
     return out
 

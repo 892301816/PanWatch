@@ -690,7 +690,7 @@ def _fetch_quotes_for_stocks(stocks: list[Stock]) -> dict:
 
 # 组合基准/归因结果缓存:重建全持仓 NAV 很贵(逐只拉 K 线),按持仓指纹缓存结果。
 # 持仓变动即失效(指纹变);失败/空结果不缓存,避免把瞬时故障冻住 10 分钟。
-_PORTFOLIO_RESULT_CACHE = TTLCache(default_ttl_sec=600.0)
+_PORTFOLIO_RESULT_CACHE = TTLCache(default_ttl_sec=600.0, max_size=128)
 
 
 def _holdings_signature(db: Session) -> str:
