@@ -141,16 +141,18 @@ export default function RotationLab() {
         if (req.method === 'ratio_ma' || req.method === 'momentum') setMethod(req.method)
         if (typeof req.lookback === 'number') setLookback(req.lookback)
         if (typeof req.rebalance === 'number') setRebalance(req.rebalance)
-        if (req.start) setStart(req.start)
-        if (req.end) setEnd(req.end)
+        const startValue = req.start || res.result!.start || ''
+        const endValue = req.end || res.result!.end || ''
+        if (startValue) setStart(startValue)
+        if (endValue) setEnd(endValue)
         setSavedRequest({
           symbol_a: req.symbol_a || res.result!.symbol_a || symbolA,
           symbol_b: req.symbol_b || res.result!.symbol_b || symbolB,
           method: req.method || 'ratio_ma',
           lookback: req.lookback ?? 60,
           rebalance: req.rebalance ?? 5,
-          start: req.start || res.result!.start || '',
-          end: req.end || res.result!.end || '',
+          start: startValue,
+          end: endValue,
           cost_rate: req.cost_rate ?? 0.0002,
           days: req.days ?? 1400,
         })

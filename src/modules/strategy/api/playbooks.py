@@ -513,25 +513,7 @@ def rotation_series(
 _ROTATION_LAST_KEY = "rotation_last_backtest"
 
 
-@router.get("/rotation/last")
-def rotation_last(db: Session = Depends(get_db)):
-    """最近一次轮动回测结果（自动保存，打开页面直接展示）。"""
-    row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
-    if not row or not row.value:
-        return {"result": None, "request": None, "saved_at": ""}
-    try:
-        saved = json.loads(row.value)
-    except Exception:  # noqa: BLE001
-        return {"result": None, "request": None, "saved_at": ""}
-    return {
-        "result": saved.get("result"),
-        "request": saved.get("request"),
-        "saved_at": saved.get("saved_at") or "",
-    }
-
-
-@router.post("/rotation/backtest")
-def rotation_backtest(payload: RotationBacktestIn, db: Session = Depends(get_db)):
+def _run_rotation_backtest(payload: RotationBacktestIn, db: Session) -> tuple[dict, dict | None]:
     from src.modules.strategy import rotation
 
     result = rotation.rotation_backtest(
@@ -545,23 +527,60 @@ def rotation_backtest(payload: RotationBacktestIn, db: Session = Depends(get_db)
         cost_rate=payload.cost_rate,
         days=payload.days,
     )
-    if not result.get("error"):
-        saved_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        body = json.dumps(
-            {
-                "request": payload.model_dump(mode="json"),
-                "result": result,
-                "saved_at": saved_at,
-            },
-            ensure_ascii=False,
-        )
-        row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
-        if row is None:
-            db.add(AppSettings(key=_ROTATION_LAST_KEY, value=body, description="最近一次轮动回测结果"))
-        else:
-            row.value = body
-        db.commit()
-        result["saved_at"] = saved_at
+    if result.get("error"):
+        return result, None
+    request = payload.model_dump(mode="json")
+    if not request.get("start"):
+        request["start"] = result.get("start") or ""
+    if not request.get("end"):
+        request["end"] = result.get("end") or ""
+    saved_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    body = json.dumps(
+        {"request": request, "result": result, "saved_at": saved_at},
+        ensure_ascii=False,
+    )
+    row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
+    if row is None:
+        db.add(AppSettings(key=_ROTATION_LAST_KEY, value=body, description="最近一次轮动回测结果"))
+    else:
+        row.value = body
+    db.commit()
+    result["saved_at"] = saved_at
+    return result, {"result": result, "request": request, "saved_at": saved_at}
+
+
+@router.get("/rotation/last")
+def rotation_last(db: Session = Depends(get_db)):
+    """最近一次轮动回测结果；首次没有记录时自动按默认参数回测并保存。"""
+    row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
+    if row and row.value:
+        try:
+            saved = json.loads(row.value)
+            if saved.get("result") and not saved["result"].get("error"):
+                return {
+                    "result": saved.get("result"),
+                    "request": saved.get("request"),
+                    "saved_at": saved.get("saved_at") or "",
+                }
+        except Exception:  # noqa: BLE001
+            pass
+    default = RotationBacktestIn(
+        symbol_a="510880",
+        symbol_b="159915",
+        method="ratio_ma",
+        lookback=60,
+        rebalance=5,
+        start="2024-01-02",
+        cost_rate=0.0002,
+        days=1400,
+    )
+    _result, saved = _run_rotation_backtest(default, db)
+    return saved or {"result": None, "request": None, "saved_at": ""}
+
+
+@router.post("/rotation/backtest")
+def rotation_backtest(payload: RotationBacktestIn, db: Session = Depends(get_db)):
+    result, _saved = _run_rotation_backtest(payload, db)
     return result
 
 
