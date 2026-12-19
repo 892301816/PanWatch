@@ -67,12 +67,16 @@ export default function ThemeTrendChart({
   available = [],
   onAdd,
   onRemove,
+  hiddenCodes = [],
+  onToggleTopic,
   hideControls = false,
 }: {
   history: TrendHistory
   available?: Array<{ code: string; name: string; score?: number | null }>
   onAdd?: (code: string) => void
   onRemove?: (code: string) => void
+  hiddenCodes?: string[]
+  onToggleTopic?: (code: string) => void
   hideControls?: boolean
 }) {
   const series = useMemo(
@@ -92,7 +96,7 @@ export default function ThemeTrendChart({
     return () => media.removeEventListener('change', apply)
   }, [])
 
-  const visible = series.filter(item => !hidden.has(item.code))
+  const visible = series.filter(item => !hidden.has(item.code) && !hiddenCodes.includes(item.code))
   const dates = history.dates
   const count = dates.length
 
@@ -193,7 +197,8 @@ export default function ThemeTrendChart({
               score: point.score,
             }))
             return (
-              <g key={item.code}>
+              <g key={item.code} onClick={onToggleTopic ? () => onToggleTopic(item.code) : undefined} style={onToggleTopic ? { cursor: 'pointer' } : undefined}>
+                {onToggleTopic && <title>点击隐藏 {item.name} 趋势线</title>}
                 {buildSegments(raw).paths.map((segment, index) => (
                   <path key={index} d={smooth(segment)} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
                 ))}

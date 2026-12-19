@@ -199,6 +199,7 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
   const [aiLoading, setAiLoading] = useState(false)
   const [aiOpen, setAiOpen] = useState(true)
   const [chartView, setChartView] = useState<'line' | 'bump' | 'heat'>('line')
+  const [hiddenCodes, setHiddenCodes] = useState<Set<string>>(new Set())
 
   useEffect(() => {
     let alive = true
@@ -306,6 +307,12 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
       trendCodes.map(code => [code, trendAll.series?.[code]] as const).filter(([, series]) => Boolean(series)),
     ),
   } : null, [trendAll, trendCodes])
+  const toggleHidden = (code: string) => setHiddenCodes(prev => {
+    const next = new Set(prev)
+    if (next.has(code)) next.delete(code)
+    else next.add(code)
+    return next
+  })
 
   return (
     <section className="space-y-3">
@@ -356,16 +363,20 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
           {trendCodes.map(code => {
             const name = (data?.items || []).find(item => item.code === code)?.name || trendAll.series?.[code]?.name || code
             const latest = [...(trendAll.series?.[code]?.points || [])].reverse().find(point => point.score != null)?.score
-            return <span key={code} className="inline-flex items-center gap-1 rounded border border-border/50 px-1.5 py-0.5">
-              <i className="inline-block h-0.5 w-3 rounded-full" style={{ background: colorOf(code) }} />
-              <span>{name}</span>
-              {latest != null && <b className="tabular-nums">{latest.toFixed(0)}</b>}
+            const isHidden = hiddenCodes.has(code)
+            return <span key={code} className={`inline-flex items-center gap-1 rounded border border-border/50 px-1.5 py-0.5 transition-opacity ${isHidden ? 'opacity-40' : ''}`}>
+              <button type="button" aria-pressed={!isHidden} title={isHidden ? '点击显示该题材趋势线' : '点击隐藏该题材趋势线'} onClick={() => toggleHidden(code)} className="inline-flex items-center gap-1 hover:text-foreground">
+                <i className="inline-block h-0.5 w-3 rounded-full" style={{ background: colorOf(code) }} />
+                <span>{name}</span>
+                {latest != null && <b className="tabular-nums">{latest.toFixed(0)}</b>}
+              </button>
               <button type="button" aria-label={`移除 ${name}`} disabled={trendCodes.length <= 1} onClick={() => setTrendCodes(prev => (prev.length <= 1 ? prev : prev.filter(item => item !== code)))} className="text-muted-foreground hover:text-foreground disabled:opacity-30">×</button>
             </span>
           })}
           <select aria-label="添加题材" value="" disabled={trendCodes.length >= 8} onChange={event => {
             const code = event.target.value
             if (!code || !trendAll.series?.[code]) return
+            setHiddenCodes(prev => { if (!prev.has(code)) return prev; const next = new Set(prev); next.delete(code); return next })
             setTrendCodes(prev => (prev.length >= 8 || prev.includes(code) ? prev : [...prev, code]))
           }} className="h-6 rounded border border-border/60 bg-transparent px-1 text-[10.5px] outline-none disabled:opacity-40">
             <option value="">+ 添加题材</option>
@@ -374,7 +385,7 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
               .map(item => <option key={item.code} value={item.code}>{item.name} · {item.score.toFixed(0)}</option>)}
           </select>
         </div>
-        {chartView === 'line' && <ThemeTrendChart history={chartHistory} hideControls />}
+        {chartView === 'line' && <ThemeTrendChart history={chartHistory} hideControls hiddenCodes={Array.from(hiddenCodes)} onToggleTopic={toggleHidden} />}
         {chartView === 'bump' && <ThemeBumpChart history={chartHistory} />}
         {chartView === 'heat' && <ThemeHeatmap history={chartHistory} />}
       </>}
@@ -503,7 +514,7 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
                           <span className="truncate text-[12.5px] font-medium">{item.name}</span>
                           <span className={`rounded border px-1 py-0.5 text-[10px] leading-none md:hidden ${stageTone[item.stage]}`}>{item.stage}</span>
                         </span>
-                        <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">
+                        <span className="mt-0.5 block truncate text-[10px] text-muted-foreground" title="首封：当日该题材涨停成分中最早的首次封板时间；越早代表抢筹和发酵越快。涨停池未取到首封字段时显示 —">
                           {item.members} 只成分 · 均涨 {fmt(item.change_pct)}% · 首封 {sealText(item.first_seal)}
                         </span>
                         <span className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground md:hidden">
@@ -567,7 +578,7 @@ export default function ThemeStrength({ onPickTheme, onOpenStock, initialTheme }
                             <div><dt className="text-muted-foreground">今日涨停</dt><dd>{item.zt_today} 家</dd></div>
                             <div><dt className="text-muted-foreground">昨日涨停</dt><dd>{item.zt_prev} 家</dd></div>
                             <div><dt className="text-muted-foreground">梯队</dt><dd>{item.ladder} 家</dd></div>
-                            <div><dt className="text-muted-foreground">首封</dt><dd>{sealText(item.first_seal)}</dd></div>
+                            <div><dt className="text-muted-foreground" title="当日该题材涨停成分中最早的首次封板时间；未取到涨停池首封时为 —">首封</dt><dd>{sealText(item.first_seal)}</dd></div>
                             <div><dt className="text-muted-foreground">均涨</dt><dd>{fmt(item.change_pct)}%</dd></div>
                             <div><dt className="text-muted-foreground">额占比</dt><dd>{fmt(item.amount_share, 2)}%</dd></div>
                           </dl>
