@@ -26,6 +26,11 @@ function status(item: WatchTrackItem) {
   return item.status || (item.archived ? 'archived' : item.next_limit_up != null ? 'result' : 'waiting')
 }
 
+function fmtPct(value?: number | null) {
+  if (value == null) return '--'
+  return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`
+}
+
 function fmtSeal(value?: string) {
   if (!value) return '--'
   const digits = value.replace(/[^0-9]/g, '')
@@ -43,10 +48,8 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
   const [reviewing, setReviewing] = useState<number | null>(null)
   const [reviewError, setReviewError] = useState('')
   const [automation, setAutomation] = useState<{ auto_plan: boolean; auto_alert: boolean; intraday: boolean; plan_mode: 'candidate' | 'operation_plan' } | null>(null)
-  const [candidateRules, setCandidateRules] = useState<Array<{ id: string; title: string; action: string; detail: string }>>([])
   const [testingAlert, setTestingAlert] = useState(false)
   const [aiRunning, setAiRunning] = useState(false)
-  const [decisionTab, setDecisionTab] = useState<'focus' | 'all'>('focus')
   const [decision, setDecision] = useState<{
     environment: { level: string; label: string; hint: string; detail: string }
     items: Array<{ symbol: string; name: string; source: string; trade_date: string; score: number | null; auction_pct: number | null; open_pct: number | null; pct: number | null; volume_frac: number; first_seal: string; break_count: number; verdict: string; action: string; tone: 'buy' | 'sell' | 'watch' | 'neutral'; hint: string; phase: string; ai_verdict?: string; ai_reason?: string; ai_at?: string }>
@@ -144,7 +147,6 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
   }
   useEffect(() => {
     screenerApi.watchAutomation().then(setAutomation).catch(() => {})
-    screenerApi.candidateRules().then(res => setCandidateRules(res.rules)).catch(() => {})
     void refreshAlerts()
     void loadDecision()
     const decisionTimer = window.setInterval(() => {
@@ -195,11 +197,6 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
       setReviewing(null)
     }
   }
-  const decisionFocusItems = decision
-    ? decision.items.filter(item => !['放弃', '等待竞价', '等待竞价中'].includes(item.verdict))
-    : []
-  const decisionVisible = decisionTab === 'all' ? (decision?.items || []) : decisionFocusItems
-  const decisionAbandoned = decision ? decision.items.length - decisionFocusItems.length : 0
 
   return <section className="candidate-desk" aria-label="我的跟踪">
     <header className="cd-heading">
@@ -222,119 +219,6 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
         </select>
       </label>
     </div>}
-    {automation?.plan_mode === 'candidate' && (candidateRules.length > 0 || decision) && <details open style={{fontSize:11,margin:'0 0 8px',border:'1px solid hsl(var(--border))',borderRadius:8,padding:'6px 10px'}}>
-      <summary style={{cursor:'pointer',fontWeight:600}}>候选池竞价打法与竞价决策（9:15–10:00）</summary>
-      <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'center',margin:'4px 0 6px',opacity:.75}}>
-        <span>股票来源：「我的跟踪」里未归档的候选池记录（本月入池），不是全市场扫描。</span>
-        <button style={{marginLeft:'auto',fontSize:11}} disabled={testingAlert} onClick={() => void testAlert()}>{testingAlert ? '生成中…' : '触发一条测试提醒'}</button>
-        <button style={{fontSize:11}} disabled={aiRunning} onClick={() => void runDecisionAi()}>{aiRunning ? 'AI 复核中…' : 'AI 复核一次'}</button>
-      </div>
-      {candidateRules.length > 0 && <>
-        <table className="hidden md:table" style={{width:'100%',borderCollapse:'collapse'}}>
-          <tbody>
-            {candidateRules.map(rule => <tr key={rule.id} style={{borderTop:'1px solid hsl(var(--border))'}}>
-              <td style={{padding:'3px 4px',whiteSpace:'nowrap',fontWeight:600}}>{rule.title}</td>
-              <td style={{padding:'3px 4px'}}>{rule.action}</td>
-              <td style={{padding:'3px 4px',opacity:.7}}>{rule.detail}</td>
-            </tr>)}
-          </tbody>
-        </table>
-        <div className="md:hidden">
-          {candidateRules.map(rule => <div key={rule.id} style={{borderTop:'1px solid hsl(var(--border))',padding:'5px 0'}}>
-            <div style={{fontWeight:600}}>{rule.title}</div>
-            <div>{rule.action}</div>
-            <div style={{opacity:.65,fontSize:10}}>{rule.detail}</div>
-          </div>)}
-        </div>
-      </>}
-
-      {decision && <div style={{marginTop:8,borderTop:'1px solid hsl(var(--border))',paddingTop:6}}>
-        <div style={{display:'flex',flexWrap:'wrap',gap:8,alignItems:'baseline'}}>
-          <b style={{fontSize:12}}>竞价决策</b>
-          <span style={{opacity:.7}}>{decision.phase} · {decision.updated_at}</span><span style={{opacity:.55,fontSize:10}}>AI 每 10 分钟复核（9:25/35/45/55）</span>{decision.phase === '决策结束' && <span style={{opacity:.6}}>（已过 10:00，仅作复盘）</span>}
-          <span style={{marginLeft:'auto'}}>环境：
-            <b style={{color: decision.environment.level === 'avoid' ? '#f59e0b' : decision.environment.level === 'normal' ? '#ef4444' : '#38bdf8'}}>{decision.environment.label}</b>
-            <span style={{opacity:.65}}>（{decision.environment.detail}）</span>
-          </span>
-        </div>
-        <div style={{display:'flex',gap:6,marginTop:4,fontSize:11}}>
-          <button onClick={() => setDecisionTab('focus')} style={{border:'1px solid hsl(var(--border))',borderRadius:6,padding:'2px 8px',fontWeight:decisionTab==='focus'?600:400,opacity:decisionTab==='focus'?1:.65}}>重点关注 {decisionFocusItems.length}</button>
-          <button onClick={() => setDecisionTab('all')} style={{border:'1px solid hsl(var(--border))',borderRadius:6,padding:'2px 8px',fontWeight:decisionTab==='all'?600:400,opacity:decisionTab==='all'?1:.65}}>全部 {decision.items.length}</button>
-          {decisionAbandoned > 0 && <span style={{opacity:.55,alignSelf:'center'}}>已折叠放弃/等待 {decisionAbandoned} 只</span>}
-        </div>
-        {decision.items.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有跟踪股票</p> : decisionVisible.length === 0 ? <p style={{opacity:.7,margin:'4px 0 0'}}>当前没有重点关注票，可切到「全部」查看。</p> : <>
-        <div className="hidden md:block" style={{overflowX:'auto',marginTop:6}}>
-          <table style={{width:'100%',borderCollapse:'collapse',fontSize:11,minWidth:820}}>
-            <thead style={{opacity:.65}}><tr>
-              <th style={{textAlign:'left',padding:'2px 6px'}}>股票</th>
-              <th style={{textAlign:'right',padding:'2px 6px'}}>竞价</th>
-              <th style={{textAlign:'right',padding:'2px 6px'}}>开盘 / 现价</th>
-              <th style={{textAlign:'right',padding:'2px 6px'}}>量能</th>
-              <th style={{textAlign:'left',padding:'2px 6px'}}>首封 / 开板</th>
-              <th style={{textAlign:'left',padding:'2px 6px'}}>结论</th>
-              <th style={{textAlign:'left',padding:'2px 6px'}}>AI 复核（10 分钟）</th>
-              <th style={{textAlign:'left',padding:'2px 6px'}}>提示</th>
-            </tr></thead>
-            <tbody>
-              {decisionVisible.map(item => {
-                const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
-                const watchItem = items.find(row => row.symbol === item.symbol)
-                return <tr key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))'}}>
-                  <td style={{padding:'3px 6px',whiteSpace:'nowrap'}}>
-                    <button className="cd-stock-link" onClick={() => watchItem && openStock(watchItem)}><b>{item.name}</b></button>
-                    {item.pct != null && <span style={{marginLeft:6,fontSize:11,fontWeight:600,color:item.pct > 0 ? '#ef4444' : item.pct < 0 ? '#10b981' : 'inherit'}}>{item.pct > 0 ? '+' : ''}{item.pct.toFixed(2)}%</span>}
-                    <div style={{opacity:.55,fontSize:10}}>{item.symbol} · {item.trade_date} 入池</div>
-                  </td>
-                  <td style={{padding:'3px 6px',textAlign:'right'}}>{item.auction_pct == null ? '--' : `${item.auction_pct > 0 ? '+' : ''}${item.auction_pct.toFixed(2)}%`}</td>
-                  <td style={{padding:'3px 6px',textAlign:'right'}}>{(item.open_pct ?? 0).toFixed(2)}% / {item.pct == null ? '--' : `${item.pct > 0 ? '+' : ''}${item.pct.toFixed(2)}%`}</td>
-                  <td style={{padding:'3px 6px',textAlign:'right'}}>{item.volume_frac ? `${(item.volume_frac * 100).toFixed(0)}%` : '--'}</td>
-                  <td style={{padding:'3px 6px'}}>{fmtSeal(item.first_seal)}{item.break_count ? ` · 开板 ${item.break_count}` : ''}</td>
-                  <td style={{padding:'3px 6px',color:tone,fontWeight:600}}>{item.verdict}{item.action !== item.verdict ? `（${item.action}）` : ''}</td>
-                  <td style={{padding:'3px 6px'}}>{item.ai_verdict ? <span><b>{item.ai_verdict}</b><div style={{opacity:.65,fontSize:10}}>{item.ai_reason}</div></span> : <span style={{opacity:.5}}>--</span>}</td>
-                  <td style={{padding:'3px 6px',opacity:.75}}>{item.hint}</td>
-                </tr>
-              })}
-            </tbody>
-          </table>
-        </div>
-        <div className="md:hidden" style={{marginTop:6}}>
-          {decisionVisible.map(item => {
-            const tone = item.tone === 'buy' ? '#ef4444' : item.tone === 'sell' ? '#10b981' : item.tone === 'watch' ? '#f59e0b' : '#94a3b8'
-            const watchItem = items.find(row => row.symbol === item.symbol)
-            return <div key={item.symbol} style={{borderTop:'1px solid hsl(var(--border))',padding:'6px 0'}}>
-              <div style={{display:'flex',alignItems:'baseline',gap:6,flexWrap:'wrap'}}>
-                <button className="cd-stock-link" onClick={() => watchItem && openStock(watchItem)}><b>{item.name}</b></button>
-                {item.pct != null && <span style={{fontWeight:600,color:item.pct > 0 ? '#ef4444' : item.pct < 0 ? '#10b981' : 'inherit'}}>{item.pct > 0 ? '+' : ''}{item.pct.toFixed(2)}%</span>}
-                <span style={{marginLeft:'auto',color:tone,fontWeight:600}}>{item.verdict}{item.action !== item.verdict ? `（${item.action}）` : ''}</span>
-              </div>
-              <div style={{opacity:.65,fontSize:10}}>{item.symbol} · {item.trade_date} 入池</div>
-              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:2,marginTop:3,fontSize:11}}>
-                <span>竞价 {item.auction_pct == null ? '--' : `${item.auction_pct > 0 ? '+' : ''}${item.auction_pct.toFixed(2)}%`}</span>
-                <span>开盘 {(item.open_pct ?? 0).toFixed(2)}%</span>
-                <span>现价 {item.pct == null ? '--' : `${item.pct > 0 ? '+' : ''}${item.pct.toFixed(2)}%`}</span>
-                <span>量能 {item.volume_frac ? `${(item.volume_frac * 100).toFixed(0)}%` : '--'}</span>
-                <span>首封 {fmtSeal(item.first_seal)}</span>
-                <span>开板 {item.break_count}</span>
-              </div>
-              {item.ai_verdict && <div style={{marginTop:3,fontSize:11}}><b>AI：{item.ai_verdict}</b><span style={{opacity:.65}}> {item.ai_reason}</span></div>}
-              <div style={{marginTop:3,fontSize:10.5,opacity:.75}}>{item.hint}</div>
-            </div>
-          })}
-        </div>
-        </>}
-      </div>}
-
-      <details style={{marginTop:6}}>
-        <summary style={{cursor:'pointer',opacity:.8}}>结论怎么判断</summary>
-        <ol style={{margin:'4px 0 0',paddingLeft:18,lineHeight:1.8,opacity:.8}}>
-          <li>先看打板环境：炸板率、断板数、1→2 晋级率；环境为「空仓/观察」时，个股再强也只观察。</li>
-          <li>9:25 竞价定级：2–5% 健康溢价；5–7% 等回封；&gt;7% 一致加速不追；±2% 等弱转强；低开 &gt;2% 放弃。</li>
-          <li>9:30–9:35 看承接：现价站上开盘价、翻红、量能占 5 日均量 6% 以上 → 弱转强买点。</li>
-          <li>9:35–10:00 看封板：已封板为「封板确认」；触板后打开为「炸板」；跌破分时均价且转绿为「放弃」。</li>
-          <li>一字板只能竞价排队；盘中无法买入，单独标为「排队」。</li>
-        </ol>
-      </details>
-    </details>}
     <div style={{margin:'4px 0 8px',fontSize:12}}>
       <b>{automation?.plan_mode === 'candidate' ? '候选池打板提醒' : '计划提醒'}{alerts.length > 0 ? `（${alerts.length}）` : ''}</b>
       {alerts.length > 0 ? <ul style={{margin:'2px 0 0',paddingLeft:18}}>
@@ -355,8 +239,15 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
       if (!rows.length) return null
       return <section className="cd-track-group" key={section.id} aria-label={section.name}>
         <h3>{section.name} <small>{rows.length} 条</small></h3>
+        {section.id === 'waiting' && automation?.plan_mode === 'candidate' && <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',gap:6,margin:'2px 0 4px',fontSize:11,opacity:.85}}>
+          <span>竞价阶段自动判定（9:25–10:00）· 环境：{decision ? `${decision.environment.label} · ${decision.phase}` : '待更新'}</span>
+          <button type="button" disabled={testingAlert} onClick={() => void testAlert()}>{testingAlert ? '生成中…' : '触发一条测试提醒'}</button>
+          <button type="button" disabled={aiRunning} onClick={() => void runDecisionAi()}>{aiRunning ? 'AI 复核中…' : 'AI 复核一次'}</button>
+        </div>}
         {rows.map(item => {
           const pct = item.latest?.pct
+          const decisionItem = decision?.items.find(row => row.symbol === item.symbol)
+          const decisionTone = decisionItem?.tone === 'buy' ? '#ef4444' : decisionItem?.tone === 'sell' ? '#10b981' : decisionItem?.tone === 'watch' ? '#f59e0b' : '#94a3b8'
           return <article key={item.id} className="cd-track-row">
             <div><button className="cd-stock-link" onClick={() => openStock(item)}>{item.name} <small>{item.symbol}</small></button>
               <p>{item.trade_date} 入池{item.observation_date && ` → ${item.observation_date} 观察`}</p>
@@ -371,6 +262,21 @@ export default function CandidateTracking({items, busy, loading, failed, watchli
                   showPattern
                   compact
                 />
+              </div>}
+              {status(item) === 'waiting' && <div style={{marginTop:4,padding:'4px 6px',border:'1px solid hsl(var(--border))',borderRadius:6,fontSize:11,lineHeight:1.55,maxWidth:360}}>
+                {decisionItem ? <>
+                  <div>
+                    <b style={{color:decisionTone}}>{decisionItem.verdict}</b>{decisionItem.action !== decisionItem.verdict ? `（${decisionItem.action}）` : ''}
+                    {decisionItem.auction_pct != null && <span> · 竞价 {fmtPct(decisionItem.auction_pct)}</span>}
+                    {decisionItem.pct != null && <span> · 现 {fmtPct(decisionItem.pct)}</span>}
+                    {decisionItem.volume_frac ? <span> · 量能 {(decisionItem.volume_frac * 100).toFixed(0)}%</span> : null}
+                  </div>
+                  <div style={{opacity:.72}}>
+                    开盘 {fmtPct(decisionItem.open_pct)} · 首封 {fmtSeal(decisionItem.first_seal)}{decisionItem.break_count ? ` · 开板 ${decisionItem.break_count}` : ''} · 环境 {decision?.environment.label || '--'}
+                  </div>
+                  {decisionItem.ai_verdict && <div>AI：<b>{decisionItem.ai_verdict}</b>{decisionItem.ai_reason ? ` ${decisionItem.ai_reason}` : ''}</div>}
+                  {decisionItem.hint && <div style={{opacity:.7}}>{decisionItem.hint}</div>}
+                </> : <span style={{opacity:.65}}>竞价决策：{decision ? '当前未进入重点观察' : '等待盘中更新'}</span>}
               </div>}
               {(item.ai_view || !item.archived) && <details><summary>个股 AI 研判</summary>
                 {item.ai_view ? <p>{item.ai_view}</p> : <button disabled={reviewing !== null} onClick={() => void review(item.id)}>
