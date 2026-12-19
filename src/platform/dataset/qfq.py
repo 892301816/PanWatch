@@ -48,9 +48,9 @@ def tencent_code(symbol: str) -> str:
     code = str(symbol or "").strip()
     if not code:
         return ""
-    if code.startswith("6"):
+    if code.startswith(("5", "6")):
         return "sh" + code
-    if code.startswith(("0", "3")):
+    if code.startswith(("0", "3", "1")):
         return "sz" + code
     if code.startswith(("4", "8", "92")):
         return "bj" + code
@@ -310,6 +310,27 @@ def sync_incremental(
                 f_prev = raw_prev / qfq_prev
                 if f_prev > 0 and abs(f_now / f_prev - 1) > factor_tolerance:
                     full.append(symbol)
+    # 仅存在于前复权表的标的（如 ETF/LOF）不在 daily_bars，原逻辑永远不会更新。
+    # 以原始日线的最新交易日为基准，把落后的基金/其它标的也纳入增量同步。
+    raw_latest_days = [raws[0][0] for raws in latest["raw"].values() if raws]
+    raw_latest_day = max(raw_latest_days) if raw_latest_days else ""
+    extra_window: list[str] = []
+    if raw_latest_day:
+        for symbol, qfqs in latest["qfq"].items():
+            if symbol in latest["raw"] or not qfqs:
+                continue
+            qfq_day = qfqs[0][0]
+            if qfq_day >= raw_latest_day:
+                continue
+            try:
+                stale_days = (date.fromisoformat(raw_latest_day) - date.fromisoformat(qfq_day)).days
+            except ValueError:
+                stale_days = 0
+            if stale_days > 14:
+                full.append(symbol)
+            else:
+                extra_window.append(symbol)
+    window = extra_window + window
     result = {"full": 0, "window": 0, "rows": 0, "failed": 0}
     if full:
         done = sync_symbols(full, days=history_days, workers=workers)
