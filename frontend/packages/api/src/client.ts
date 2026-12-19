@@ -60,6 +60,7 @@ export async function fetchAPI<T>(path: string, options?: ApiRequestOptions): Pr
     const { timeoutMs: _timeoutMs, ...requestOptions } = options || {}
     const res = await fetch(`${API_BASE}${path}`, {
       ...requestOptions,
+      cache: 'no-store',
       headers: {
         ...headers,
         ...(requestOptions.headers as Record<string, string> | undefined),

@@ -120,7 +120,7 @@ export default function RotationLab() {
   const [lookback, setLookback] = useState(60)
   const [rebalance, setRebalance] = useState(5)
   const [start, setStart] = useState('2024-01-02')
-  const [end, setEnd] = useState('2026-12-11')
+  const [end, setEnd] = useState(() => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }))
   const [loading, setLoading] = useState(false)
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
@@ -132,7 +132,7 @@ export default function RotationLab() {
 
   useEffect(() => {
     let alive = true
-    fetchAPI<RotationLastResponse>('/strategy/rotation/last')
+    fetchAPI<RotationLastResponse>('/strategy/rotation/last', { cache: 'no-store' })
       .then(res => {
         if (!alive || !res.result || res.result.error) return
         const req = res.request || {}
