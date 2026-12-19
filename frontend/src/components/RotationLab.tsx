@@ -14,6 +14,9 @@ type SeriesResponse = {
 }
 
 type RotationResult = {
+  symbol_a?: string
+  symbol_b?: string
+  saved_at?: string
   label: string
   dates: string[]
   equity: number[]
@@ -32,6 +35,24 @@ type RotationResult = {
   start: string
   end: string
   error?: string
+}
+
+type RotationRequest = {
+  symbol_a: string
+  symbol_b: string
+  method: 'ratio_ma' | 'momentum'
+  lookback: number
+  rebalance: number
+  start: string
+  end: string
+  cost_rate: number
+  days: number
+}
+
+type RotationLastResponse = {
+  result: RotationResult | null
+  request: Partial<RotationRequest> | null
+  saved_at: string
 }
 
 const SYMBOL_GROUPS = [
@@ -106,6 +127,39 @@ export default function RotationLab() {
   const [hover, setHover] = useState<RotationHover>(null)
   const [range, setRange] = useState<RotationTimeRange>(null)
   const [resetToken, setResetToken] = useState(0)
+  const [savedAt, setSavedAt] = useState('')
+  const [savedRequest, setSavedRequest] = useState<RotationRequest | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    fetchAPI<RotationLastResponse>('/strategy/rotation/last')
+      .then(res => {
+        if (!alive || !res.result || res.result.error) return
+        const req = res.request || {}
+        if (req.symbol_a) setSymbolA(req.symbol_a)
+        if (req.symbol_b) setSymbolB(req.symbol_b)
+        if (req.method === 'ratio_ma' || req.method === 'momentum') setMethod(req.method)
+        if (typeof req.lookback === 'number') setLookback(req.lookback)
+        if (typeof req.rebalance === 'number') setRebalance(req.rebalance)
+        if (req.start) setStart(req.start)
+        if (req.end) setEnd(req.end)
+        setSavedRequest({
+          symbol_a: req.symbol_a || res.result!.symbol_a || symbolA,
+          symbol_b: req.symbol_b || res.result!.symbol_b || symbolB,
+          method: req.method || 'ratio_ma',
+          lookback: req.lookback ?? 60,
+          rebalance: req.rebalance ?? 5,
+          start: req.start || res.result!.start || '',
+          end: req.end || res.result!.end || '',
+          cost_rate: req.cost_rate ?? 0.0002,
+          days: req.days ?? 1400,
+        })
+        setResult(res.result)
+        setSavedAt(res.saved_at || res.result.saved_at || '')
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -121,19 +175,33 @@ export default function RotationLab() {
   const run = async () => {
     setRunning(true)
     setError('')
+    const payload: RotationRequest = { symbol_a: symbolA, symbol_b: symbolB, method, lookback, rebalance, start, end, cost_rate: 0.0002, days: 1400 }
     try {
       const res = await fetchAPI<RotationResult>('/strategy/rotation/backtest', {
         method: 'POST',
-        body: JSON.stringify({ symbol_a: symbolA, symbol_b: symbolB, method, lookback, rebalance, start, end, cost_rate: 0.0002, days: 1400 }),
+        body: JSON.stringify(payload),
       })
       setResult(res)
-      if (res.error) setError(res.error)
+      if (res.error) {
+        setError(res.error)
+      } else {
+        setSavedRequest(payload)
+        setSavedAt(res.saved_at || new Date().toISOString())
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '回测失败')
     } finally {
       setRunning(false)
     }
   }
+
+  const dirty = !!savedRequest && (
+    savedRequest.symbol_a !== symbolA || savedRequest.symbol_b !== symbolB ||
+    savedRequest.method !== method || savedRequest.lookback !== lookback ||
+    savedRequest.rebalance !== rebalance || savedRequest.start !== start || savedRequest.end !== end
+  )
+  const resultSymbolA = savedRequest?.symbol_a || symbolA
+  const resultSymbolB = savedRequest?.symbol_b || symbolB
 
   const priceSeries = useMemo(() => series ? [
     { name: `A · ${nameOf(symbolA)}`, values: series.a, color: COLORS.a },
@@ -146,17 +214,17 @@ export default function RotationLab() {
     ...(series.ma?.['60'] ? [{ name: 'MA60', values: series.ma['60'], color: COLORS.ma60 }] : []),
   ] : [], [series])
 
-  const switchMarkers = useMemo(() => (result?.switches || []).map(item => ({
+  const switchMarkers = useMemo(() => (dirty ? [] : (result?.switches || []).map(item => ({
     date: item.date,
     label: item.to === 'A' ? '→A' : '→B',
     tone: item.to === 'A' ? 'buy' as const : 'sell' as const,
-  })), [result])
+  }))), [result, dirty])
 
   const equitySeries = useMemo(() => result ? [
     { name: '轮动净值', values: result.equity.map(value => value * 100), color: COLORS.strategy },
-    { name: `持有 ${symbolA}`, values: result.hold_a.map(value => value * 100), color: COLORS.holdA },
-    { name: `持有 ${symbolB}`, values: result.hold_b.map(value => value * 100), color: COLORS.holdB },
-  ] : [], [result, symbolA, symbolB])
+    { name: `持有 ${nameOf(resultSymbolA)}`, values: result.hold_a.map(value => value * 100), color: COLORS.holdA },
+    { name: `持有 ${nameOf(resultSymbolB)}`, values: result.hold_b.map(value => value * 100), color: COLORS.holdB },
+  ] : [], [result, resultSymbolA, resultSymbolB])
 
   const currentSignal = useMemo(() => {
     if (!series?.dates.length) return null
@@ -296,8 +364,9 @@ export default function RotationLab() {
                 <input type="number" min={1} max={60} className="h-8 w-20 rounded-md border border-border/60 bg-background px-2" value={rebalance} onChange={e => setRebalance(Number(e.target.value) || 5)} />
               </label>
             )}
+            {savedAt && <span className="self-end pb-1 text-[10px] text-muted-foreground" title={`保存于 ${savedAt}`}>{dirty ? '参数已改，点击运行更新' : '已加载上次回测'}</span>}
             <button type="button" disabled={running || loading} onClick={() => void run()} className="h-8 rounded-md bg-primary px-3 text-[11.5px] font-medium text-primary-foreground disabled:opacity-50">
-              {running ? '回测中…' : '运行轮动回测'}
+              {running ? '回测中…' : savedRequest ? '重新运行回测' : '运行轮动回测'}
             </button>
           </div>
         </div>
@@ -321,10 +390,11 @@ export default function RotationLab() {
             </div>
 
             <p className="mt-2 text-[10.5px] text-muted-foreground">
+              {savedAt && <span className="mr-2 rounded bg-muted/40 px-1.5 py-0.5 text-[10px]">保存于 {savedAt.replace('T', ' ').slice(0, 19)}{dirty ? ' · 参数已修改' : ''}</span>}
               区间 {result.start} → {result.end} · {result.label} · 当前持有：
-              <b className="text-foreground">{holding === 'A' ? nameOf(symbolA) : holding === 'B' ? nameOf(symbolB) : '—'}</b>
+              <b className="text-foreground">{holding === 'A' ? nameOf(resultSymbolA) : holding === 'B' ? nameOf(resultSymbolB) : '—'}</b>
               {result.switches.length > 0 && (
-                <span className="ml-2">最近切换 {result.switches[result.switches.length - 1].date}：{result.switches[result.switches.length - 1].from === 'A' ? 'A' : 'B'} → {result.switches[result.switches.length - 1].to}</span>
+                <span className="ml-2">最近切换 {result.switches[result.switches.length - 1].date}：{result.switches[result.switches.length - 1].from === 'A' ? nameOf(resultSymbolA) : nameOf(resultSymbolB)} → {result.switches[result.switches.length - 1].to === 'A' ? nameOf(resultSymbolA) : nameOf(resultSymbolB)}</span>
               )}
             </p>
 
@@ -364,8 +434,8 @@ export default function RotationLab() {
                           tabIndex={0}
                         >
                           <td className="px-2 py-1 tabular-nums">{row.date}</td>
-                          <td className="px-2 py-1">{row.from === 'A' ? nameOf(symbolA) : nameOf(symbolB)}</td>
-                          <td className="px-2 py-1">{row.to === 'A' ? nameOf(symbolA) : nameOf(symbolB)}</td>
+                          <td className="px-2 py-1">{row.from === 'A' ? nameOf(resultSymbolA) : nameOf(resultSymbolB)}</td>
+                          <td className="px-2 py-1">{row.to === 'A' ? nameOf(resultSymbolA) : nameOf(resultSymbolB)}</td>
                         </tr>
                       ))}
                     </tbody>

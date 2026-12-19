@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,7 +17,7 @@ from src.modules.strategy import workflow
 from src.modules.strategy.backtest.single import FEATURES, DEFAULT_BUY, DEFAULT_SELL, run_single_backtest
 from src.modules.strategy.backtest.cost_model import CostConfig, CostModel
 from src.platform.persistence.database import get_db
-from src.platform.persistence.models import BacktestRun, StrategyDraft, StrategyRevision, StrategyDecision
+from src.platform.persistence.models import AppSettings, BacktestRun, StrategyDraft, StrategyRevision, StrategyDecision
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -508,11 +510,31 @@ def rotation_series(
     return rotation.rotation_series(symbol_a, symbol_b, days=days, ma_lengths=(ma1, ma2))
 
 
+_ROTATION_LAST_KEY = "rotation_last_backtest"
+
+
+@router.get("/rotation/last")
+def rotation_last(db: Session = Depends(get_db)):
+    """最近一次轮动回测结果（自动保存，打开页面直接展示）。"""
+    row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
+    if not row or not row.value:
+        return {"result": None, "request": None, "saved_at": ""}
+    try:
+        saved = json.loads(row.value)
+    except Exception:  # noqa: BLE001
+        return {"result": None, "request": None, "saved_at": ""}
+    return {
+        "result": saved.get("result"),
+        "request": saved.get("request"),
+        "saved_at": saved.get("saved_at") or "",
+    }
+
+
 @router.post("/rotation/backtest")
-def rotation_backtest(payload: RotationBacktestIn):
+def rotation_backtest(payload: RotationBacktestIn, db: Session = Depends(get_db)):
     from src.modules.strategy import rotation
 
-    return rotation.rotation_backtest(
+    result = rotation.rotation_backtest(
         payload.symbol_a,
         payload.symbol_b,
         method=payload.method,
@@ -523,6 +545,24 @@ def rotation_backtest(payload: RotationBacktestIn):
         cost_rate=payload.cost_rate,
         days=payload.days,
     )
+    if not result.get("error"):
+        saved_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        body = json.dumps(
+            {
+                "request": payload.model_dump(mode="json"),
+                "result": result,
+                "saved_at": saved_at,
+            },
+            ensure_ascii=False,
+        )
+        row = db.query(AppSettings).filter(AppSettings.key == _ROTATION_LAST_KEY).first()
+        if row is None:
+            db.add(AppSettings(key=_ROTATION_LAST_KEY, value=body, description="最近一次轮动回测结果"))
+        else:
+            row.value = body
+        db.commit()
+        result["saved_at"] = saved_at
+    return result
 
 
 @router.post("/backtest")
