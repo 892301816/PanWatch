@@ -299,14 +299,16 @@ def fetch_concept_boards() -> list[dict]:
     if _BOARDS_MEM["items"] and time.monotonic() - _BOARDS_MEM["ts"] <= _BOARDS_TTL_S:
         return _BOARDS_MEM["items"]
 
-    source = "eastmoney"
-    boards = _fetch_boards_bkzj()
+    # 概念成分统一以通达信板块文件为主：同一份板块文件在本地与云端完全一致，
+    # 不会像东财逐板块接口那样因分页/限流出现随机差异。东财仅作兜底。
+    source = "tdx"
+    boards = _fetch_boards_tdx()
+    if not boards:
+        source = "eastmoney"
+        boards = _fetch_boards_bkzj()
     if not boards:
         source = "push2"
         boards = _fetch_boards_push2()
-    if not boards:
-        source = "tdx"
-        boards = _fetch_boards_tdx()
     if not boards:
         logger.warning("[选股] 概念板块获取失败(东财与通达信均不可用)")
         return []
@@ -316,9 +318,6 @@ def fetch_concept_boards() -> list[dict]:
     else:
         boards.sort(key=lambda b: (b.get("main_net_inflow") or 0.0), reverse=True)
     _BOARDS_MEM.update(ts=time.monotonic(), items=boards, source=source)
-    if source != "tdx":
-        # 东财正常时也悄悄预热通达信板块名,给「风格/主题」判定多一份判据
-        tdx_blocks.warm_async()
     return boards
 
 
@@ -383,6 +382,10 @@ def select_boards(boards: list[dict]) -> list[dict]:
             themes.append(b)
         elif kind == "style":
             styles.append(b)
+    if _BOARDS_MEM.get("source") == "tdx":
+        themes.sort(key=lambda b: str(b.get("name") or ""))
+        styles.sort(key=lambda b: str(b.get("name") or ""))
+        return themes + styles[:STYLE_BOARD_LIMIT]
     themes.sort(key=lambda b: (b.get("turnover") or 0.0), reverse=True)
     styles.sort(key=lambda b: (b.get("main_net_inflow") or 0.0), reverse=True)
     return themes[:THEME_BOARD_LIMIT] + styles[:STYLE_BOARD_LIMIT]
@@ -431,7 +434,7 @@ def build_concept_index(trade_date: str, *, board_limit: int = _DEFAULT_BOARDS) 
         b for b in (_BOARDS_MEM.get("items") or []) if not is_excluded_concept(b["name"])
     ]
     boards = select_boards(boards)
-    if board_limit:
+    if board_limit and source != "tdx":
         boards = boards[: max(1, min(int(board_limit), _MAX_BOARDS))]
     if not boards:
         return 0
@@ -498,13 +501,20 @@ def build_concept_index(trade_date: str, *, board_limit: int = _DEFAULT_BOARDS) 
         )
     if out:
         existing = _count_rows(trade_date)
-        if existing > 0 and len(out) < existing * 0.98:
+        old_source = _read_index_source(trade_date)
+        same_source = (not old_source) or old_source == source
+        if existing > 0 and same_source and len(out) < existing * 0.98:
             logger.warning(
                 "[选股] 概念索引抓取偏少(%s < 已有 %s)，跳过覆盖，保留完整数据",
                 len(out),
                 existing,
             )
             return existing
+        if existing > 0 and not same_source:
+            logger.info(
+                "[选股] 概念索引切换数据源 %s -> %s (%s -> %s 条)，允许覆盖重建",
+                old_source, source, existing, len(out),
+            )
         _store(trade_date, out)
         _MEM.update(trade_date=trade_date, map=None)
         _write_index_source(

@@ -304,12 +304,16 @@ def _intraday_state(trade_date: str, prev_day: str, series: dict, prev_state: di
 
 
 def compute_sentiment(trade_date: str | None = None) -> dict:
+    from src.modules.screener import snapshot
+
+    latest_trade_day = snapshot.latest_trade_date().isoformat()
+    if trade_date and str(trade_date) > latest_trade_day:
+        # 周末/节假日/未来日期没有交易数据，不能当成盘中交易日生成快照
+        trade_date = None
     if trade_date:
         key = trade_date
     else:
-        from src.modules.screener import snapshot
-
-        cutoff = snapshot.latest_trade_date().isoformat()
+        cutoff = latest_trade_day
         with SessionLocal() as db:
             latest = db.scalar(text("""
                 SELECT MAX(day) FROM (

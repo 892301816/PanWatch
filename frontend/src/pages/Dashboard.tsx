@@ -8,8 +8,6 @@ import {
   recommendationsApi,
   homeApi,
   strategyApi,
-  sentimentApi,
-  type MarketSentimentResponse,
   type StrategyCheck,
   type StrategyPlaybook,
   type DashboardMarketIndex,
@@ -39,8 +37,6 @@ import BenchChart from '@/components/BenchChart'
 import BenchmarkShareCard from '@/components/BenchmarkShareCard'
 import DiagnosticsShareCard from '@/components/DiagnosticsShareCard'
 import DigestShareCard from '@/components/DigestShareCard'
-import MarketSentimentCard from '@/components/MarketSentimentCard'
-import MarketSentimentDialog from '@/components/MarketSentimentDialog'
 import HomeScreenerOverview from '@/components/HomeScreenerOverview'
 
 function pct(v?: number | null, digits = 2): string {
@@ -120,12 +116,6 @@ export default function DashboardPage() {
   const [strategyHits, setStrategyHits] = useState<StrategyCheck[]>([])
   // 首页「交易策略」条：展示全局策略摘要，并提供设置入口
   const [strategyOpen, setStrategyOpen] = useState(false)
-  const [sentiment, setSentiment] = useState<MarketSentimentResponse | null>(null)
-  const [sentimentLoading, setSentimentLoading] = useState(true)
-  const [sentimentError, setSentimentError] = useState('')
-  const [sentimentOpen, setSentimentOpen] = useState(false)
-  const [sentimentHelp, setSentimentHelp] = useState(false)
-  const [sentimentBusy, setSentimentBusy] = useState(false)
   const [globalStrategy, setGlobalStrategy] = useState<StrategyPlaybook | null>(null)
   const [stockOverrideCount, setStockOverrideCount] = useState(0)
   const [scan, setScan] = useState<DashboardMonitorStock[]>([])
@@ -162,31 +152,6 @@ export default function DashboardPage() {
     hasPosition: false,
   })
 
-  const loadSentiment = useCallback(() => {
-    setSentimentLoading(true)
-    sentimentApi
-      .get(60)
-      .then((value) => {
-        setSentiment(value)
-        setSentimentError('')
-      })
-      .catch((error) => setSentimentError(error instanceof Error ? error.message : '加载失败'))
-      .finally(() => setSentimentLoading(false))
-  }, [])
-
-  const refreshSentiment = useCallback(async () => {
-    setSentimentBusy(true)
-    try {
-      await sentimentApi.refresh()
-      loadSentiment()
-    } catch (error) {
-      setSentimentError(error instanceof Error ? error.message : '生成失败')
-    } finally {
-      setSentimentBusy(false)
-    }
-  }, [loadSentiment])
-
-  // 慢车道:基准/归因(拉全持仓 K 线,分钟级);独立可重试,失败/为空各有明确状态
   const loadBench = useCallback(() => {
     setBenchState('loading')
     Promise.allSettled([portfolioApi.benchmark({ days: 60 }), portfolioApi.attribution(60)]).then(([bn, at]) => {
@@ -516,27 +481,6 @@ export default function DashboardPage() {
           </button>
         </div>
         </div>
-        <details className="card min-w-0 px-3 lg:max-w-[35rem]" onToggle={event => {
-          if (event.currentTarget.open && !sentiment) loadSentiment()
-        }}>
-          <summary className="min-h-11 cursor-pointer py-3 text-xs text-muted-foreground">收盘市场周期分析</summary>
-          <MarketSentimentCard
-            data={sentiment}
-            loading={sentimentLoading}
-            error={sentimentError}
-            busy={sentimentBusy}
-            onOpen={() => {
-              setSentimentHelp(false)
-              setSentimentOpen(true)
-            }}
-            onOpenHelp={() => {
-              setSentimentHelp(true)
-              setSentimentOpen(true)
-            }}
-            onRefresh={() => void refreshSentiment()}
-            className="mb-3"
-          />
-        </details>
       </div>
 
       {/* 组合速览条:今日盈亏 hero + 累计浮盈 + 60日超额 + 仓位% + mini 净值走势 */}
@@ -1037,15 +981,6 @@ export default function DashboardPage() {
 
       <Onboarding open={showOnboarding} onComplete={handleOnboardingComplete} hasStocks={hasWatchlist} />
 
-      <MarketSentimentDialog
-        open={sentimentOpen}
-        onOpenChange={(open) => {
-          setSentimentOpen(open)
-          if (!open) setSentimentHelp(false)
-        }}
-        data={sentiment}
-        focusHelp={sentimentHelp}
-      />
 
       {/* 全局交易策略设置（首页入口；个股覆盖仍在个股详情里配） */}
       <StrategySettings

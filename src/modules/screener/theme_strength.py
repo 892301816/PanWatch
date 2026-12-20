@@ -792,8 +792,8 @@ VALUES (:trade_date, :code, :name, :score, :stage, :action, :zt_today, :zt_prev,
     return len(items)
 
 
-def persist_recent(*, days: int = 10) -> dict:
-    """补齐最近 N 个交易日的快照（已有则跳过）。"""
+def persist_recent(*, days: int = 10, force: bool = False) -> dict:
+    """补齐最近 N 个交易日的快照；概念源切换时自动按新源重建近 N 日。"""
     limit_days = max(1, min(int(days or 10), 20))
     db = SessionLocal()
     try:
@@ -817,14 +817,37 @@ def persist_recent(*, days: int = 10) -> dict:
     finally:
         db.close()
 
+    from src.modules.screener import concepts
+
+    cur_source = ""
+    try:
+        concepts.fetch_concept_boards()
+        cur_source = concepts.board_source()
+    except Exception:  # noqa: BLE001
+        cur_source = ""
+
     persisted: dict[str, int] = {}
+    rebuilt: list[str] = []
     for day in dates:
-        if day in existing:
+        stored_source = concepts._read_index_source(day)
+        # 通达信为主源；旧东财索引没有 code 连续性，必须连同概念索引一起重建，
+        # 否则新旧 code（BKxxxx vs tdx:名称）不一致，历史趋势线只剩当天一个点。
+        need_rebuild = bool(
+            force
+            or (cur_source == "tdx" and stored_source != "tdx")
+        )
+        if day in existing and not need_rebuild:
             continue
+        if need_rebuild and cur_source == "tdx":
+            try:
+                concepts.build_concept_index(day)
+                rebuilt.append(day)
+            except Exception:  # noqa: BLE001
+                logger.exception("[题材强度] 重建概念索引失败 %s", day)
         count = persist_day(day)
         if count:
             persisted[day] = count
-    return {"days": dates, "persisted": persisted}
+    return {"days": dates, "persisted": persisted, "rebuilt_concepts": rebuilt}
 
 
 def register_theme_strength_jobs(scheduler) -> None:
