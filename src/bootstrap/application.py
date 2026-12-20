@@ -29,6 +29,7 @@ from src.modules.market.api import (
     discovery,
     klines,
     market,
+    market_review,
     messages,
     news,
     price_alerts,
@@ -87,6 +88,12 @@ app.include_router(
 )
 app.include_router(
     themes.router, prefix="/api/themes", tags=["themes"], dependencies=protected
+)
+app.include_router(
+    market_review.router,
+    prefix="/api/market-review",
+    tags=["market-review"],
+    dependencies=protected,
 )
 app.include_router(
     messages.router, prefix="/api/messages", tags=["messages"], dependencies=protected

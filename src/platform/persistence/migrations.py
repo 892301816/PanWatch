@@ -2769,6 +2769,35 @@ CREATE TABLE theme_strength_snapshots (
         text("CREATE INDEX IF NOT EXISTS ix_theme_strength_date ON theme_strength_snapshots(trade_date)")
     )
 
+def _m148_market_review_reports(conn: Connection) -> None:
+    """市场全景 AI 复盘报告历史：结构化结果 + 证据包。"""
+    if _has_table(conn, "market_review_reports"):
+        return
+    conn.execute(
+        text(
+            """
+CREATE TABLE market_review_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL DEFAULT 'daily',
+    trade_date TEXT NOT NULL DEFAULT '',
+    news_cutoff TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    one_line TEXT NOT NULL DEFAULT '',
+    report_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    evidence_hash TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_version TEXT NOT NULL DEFAULT '',
+    source_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_market_review_mode_created ON market_review_reports(mode, created_at)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_market_review_trade_date ON market_review_reports(trade_date)"))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2817,6 +2846,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(145, "watch_candidate_evidence", _m145_watch_candidate_evidence),
     Migration(146, "stock_names", _m146_stock_names),
     Migration(147, "theme_strength_snapshots", _m147_theme_strength_snapshots),
+    Migration(148, "market_review_reports", _m148_market_review_reports),
 )
 
 

@@ -1,6 +1,6 @@
 import { Suspense, useState, useEffect, useRef } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate } from 'react-router-dom'
-import { TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, Github, BellRing, Sparkles, Activity, ClipboardCheck, MessageCircle, Newspaper, ListFilter } from 'lucide-react'
+import { TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, Github, BellRing, Sparkles, Activity, ClipboardCheck, MessageCircle, Newspaper, ListFilter, Brain } from 'lucide-react'
 import { useTheme } from '@/hooks/use-theme'
 import { appApi } from '@panwatch/api/app'
 import { fetchAPI, isAuthenticated } from '@panwatch/api/client'
@@ -17,6 +17,7 @@ import { Button } from '@panwatch/base-ui/components/ui/button'
 const {
   LoginPage,
   DashboardPage,
+  MarketReviewPage,
   OpportunitiesPage,
   StrategyCenterPage,
   ScreenerPage,
@@ -45,6 +46,7 @@ const navItems = [
   { to: '/alerts', icon: BellRing, label: '提醒' },
   { to: '/agents', icon: Bot, label: 'Agent' },
   { to: '/evaluations', icon: ClipboardCheck, label: '验证中心' },
+  { to: '/review', icon: Brain, label: 'AI复盘' },
   { to: '/history', icon: Clock, label: '历史' },
   { to: '/datasources', icon: Database, label: '数据源' },
   { to: '/settings', icon: Settings, label: '设置' },
@@ -292,6 +294,7 @@ function App() {
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>
               <Route path="/" element={<DashboardPage />} />
+              <Route path="/review" element={<MarketReviewPage />} />
               <Route path="/opportunities" element={<OpportunitiesPage />} />
               <Route path="/strategy" element={<StrategyCenterPage />} />
               <Route path="/screener" element={<ScreenerPage />} />

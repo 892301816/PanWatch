@@ -319,6 +319,30 @@ class AnalysisHistory(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class MarketReviewReport(Base):
+    """市场全景 AI 复盘报告历史。"""
+
+    __tablename__ = "market_review_reports"
+    __table_args__ = (
+        Index("ix_market_review_mode_created", "mode", "created_at"),
+        Index("ix_market_review_trade_date", "trade_date"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    mode = Column(String, nullable=False, default="daily")  # daily / weekend
+    trade_date = Column(String, nullable=False, default="")
+    news_cutoff = Column(String, nullable=False, default="")
+    title = Column(String, nullable=False, default="")
+    one_line = Column(String, nullable=False, default="")
+    report_json = Column(Text, nullable=False, default="{}")
+    evidence_json = Column(Text, nullable=False, default="{}")
+    evidence_hash = Column(String, nullable=False, default="")
+    model = Column(String, nullable=False, default="")
+    prompt_version = Column(String, nullable=False, default="")
+    source_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class StockContextSnapshot(Base):
     """按股票/日期保存结构化上下文快照（用于跨天记忆）"""
 
