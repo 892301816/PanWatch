@@ -242,6 +242,10 @@ export const screenerApi = {
     }),
   auction: (date?: string) =>
     fetchAPI<AuctionResponse>(`/screener/auction${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  pullbackReversal: (date?: string) =>
+    fetchAPI<PullbackReversalResponse>(`/screener/pullback-reversal${date ? `?date=${encodeURIComponent(date)}` : ''}`, {
+      timeoutMs: 120000,
+    }),
   scoreBacktest: (days = 120) =>
     fetchAPI<ScoreBacktestResponse>(`/screener/score/backtest?days=${days}`, { timeoutMs: 400000 }),
   scoreSamples: (days = 120, scoreMin?: number, level?: number) =>
@@ -403,7 +407,7 @@ export interface ScreenerHomeSummary {
     trade_date: string
     observation_date: string
     count: number
-    items: Array<{ symbol: string; name: string; mode: 'yijiner' | 'erjinsan' | 'weak_to_strong'; score: number | null }>
+    items: Array<{ symbol: string; name: string; mode: 'yijiner' | 'erjinsan' | 'weak_to_strong' | 'weak_pullback'; score: number | null }>
   } | null
   ladder: {
     trade_date: string
@@ -411,6 +415,29 @@ export interface ScreenerHomeSummary {
     max_days: number
     levels: Array<{ days: number; count: number; names: string[] }>
   } | null
+}
+
+export interface CandidatePullbackEvidence {
+  zt_date: string
+  zt_days: number
+  board_label: string
+  days: number
+  pct: number
+  vol_ratio: number
+  support_price: number
+  zt_low: number
+  ma5: number
+  ma10: number
+  t_close: number
+  t_change: number
+  t_vol_ratio5: number | null
+  theme_name: string
+  theme_rank: number | null
+  reasons: string[]
+  actionable: boolean
+  next_pct: number | null
+  next_open_pct: number | null
+  next_limit_up: boolean | null
 }
 
 export interface CandidateItem {
@@ -428,6 +455,8 @@ export interface CandidateItem {
   auction_pct?: number | null
   auction_volume?: number | null
   auction_fetched_at?: string
+  auction_status?: string
+  pullback?: CandidatePullbackEvidence
 }
 
 export interface CandidatesResponse {
@@ -444,6 +473,69 @@ export interface CandidatesResponse {
   erjinsan: CandidateItem[]
   weak_to_strong: CandidateItem[]
   weak_to_strong_confirmed: CandidateItem[]
+  weak_pullback: CandidateItem[]
+  auction_count: number
+}
+
+export interface PullbackReversalItem {
+  rank: number
+  symbol: string
+  name: string
+  zt_date: string
+  zt_days: number
+  board_label: string
+  pullback_days: number
+  pullback_pct: number
+  vol_ratio: number
+  zt_close: number
+  t_close: number
+  t_open: number
+  t_high: number
+  t_low: number
+  t_change: number
+  prev_change: number
+  t_vol_ratio5: number | null
+  above_ma5: boolean
+  above_ma10: boolean
+  holds_zt_low: boolean
+  ma5: number
+  ma10: number
+  zt_low: number
+  support_price: number
+  amount: number
+  turnover_rate: number | null
+  first_seal_time: string
+  break_count: number
+  seal_fund: number
+  limit_pct: number
+  industry: string
+  theme_name: string
+  theme_rank: number | null
+  score: number
+  base_score: number
+  parts: Record<string, number>
+  reasons: string[]
+  actionable: boolean
+  next_open_pct: number | null
+  next_pct: number | null
+  next_limit_up: boolean | null
+  auction_pct: number | null
+  auction_volume: number | null
+  auction_fetched_at?: string
+  auction_status: string
+}
+
+export interface PullbackReversalResponse {
+  trade_date: string
+  observation_date: string
+  count: number
+  items: PullbackReversalItem[]
+  actionable: string[]
+  max_positions: number
+  min_score: number
+  market: { score: number | null; stage: string; tradable: boolean; reason: string }
+  params: Record<string, number>
+  dates: string[]
   auction_count: number
 }
 

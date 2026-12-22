@@ -182,6 +182,9 @@ def auction_check() -> int:
                 keys.append(("zhaban_weak2strong", "watch", f"昨日炸板/烂板 {breaks} 次 + 今日高开 {pct:+.2f}%", "弱转强经典信号，优先看回封"))
             if track.source == "weak" and pct >= 2:
                 keys.append(("duanban_reversal", "watch", f"断板反包：竞价高开 {pct:+.2f}%", "断板反包候选，自动列出"))
+            if track.source == "weak_pullback" and pct >= 2:
+                keys.append(("pullback_reversal_auction", "watch", f"回调弱转强：竞价高开 {pct:+.2f}%",
+                             "回调结束后的转强确认，开盘看承接；回踩不破开盘价可试仓"))
             for key, action, signal, reason in keys:
                 full_key = f"{track.id}-{key}"
                 if _recent_same_alert(db, track.symbol, full_key):
@@ -231,10 +234,16 @@ def intraday_scan() -> int:
             if time(9, 30) <= now.time() <= time(9, 35) and -2 < pct and price > prev_close and float(volume_ratio or 0) >= 1.5:
                 key = f"{track.id}-weak2strong"
                 if not _recent_same_alert(db, track.symbol, key):
+                    label = "回调弱转强买点" if track.source == "weak_pullback" else "弱转强买点"
+                    reason = (
+                        "回调结束后的弱转强，按计划最多 2 只、持有 1–3 天，跌破开盘价止损"
+                        if track.source == "weak_pullback"
+                        else "分歧转强，按候选池打法可小仓试错，跌破开盘价止损"
+                    )
                     _suggest(
-                        track, "buy", "弱转强买点",
+                        track, "buy", label,
                         f"9:35 前翻红 {pct:+.2f}%，量比 {float(volume_ratio):.1f}",
-                        "分歧转强，按候选池打法可小仓试错，跌破开盘价止损",
+                        reason,
                         key, "intraday",
                     )
                     fired += 1

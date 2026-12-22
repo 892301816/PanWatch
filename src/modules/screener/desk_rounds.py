@@ -243,8 +243,11 @@ def reconstruct(pool, group):
     quotes = daily_close_quotes(pool["trade_date"], day, {member["symbol"] for member in group["members"]})
     if not quotes:
         return None
+    status = ("断板后观察" if group["mode"] == "weak_to_strong"
+              else "回调弱转强观察" if group["mode"] == "weak_pullback"
+              else desk.group_result(group["members"], quotes, True))
     data = {"date":day,"time":"15:00","theme":group["theme"],"members":group["members"],"quotes":quotes,
-            "status":desk.group_result(group["members"],quotes,True) if group["mode"]!="weak_to_strong" else "断板后观察",
+            "status":status,
             "cycle":closing_themes(day,[group]).get(group["theme_code"],"资料不足"),"reconstructed":True,"follow":{}}
     if len(quotes)==len(group["members"]):
         desk.save(pool["trade_date"],"eod",group["key"],"15:00",data)
@@ -398,7 +401,9 @@ def collect(now=None):
             continue
         companions = pool["companions"].get(group["theme_code"], [])
         peers = {s: quotes[s] for s in companions if s in quotes}
-        status = desk.group_result(members, found, slot == "15:00") if group["mode"] != "weak_to_strong" else "断板后观察"
+        status = ("断板后观察" if group["mode"] == "weak_to_strong"
+                  else "回调弱转强观察" if group["mode"] == "weak_pullback"
+                  else desk.group_result(members, found, slot == "15:00"))
         for sym,q in found.items():
             q["seal_events"] = seals.get(sym, [])
         evidence = {"market":market,"date": day, "time": slot, "status": status, "members": members, "quotes": found,

@@ -4,7 +4,7 @@ import { Activity, ChevronRight, Flame, Layers } from 'lucide-react'
 import { screenerApi, type ScreenerHomeSummary } from '@panwatch/api'
 import { useScreenerSentiment } from '@/hooks/use-screener-sentiment'
 
-const candidateModes: Record<string, string> = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强' }
+const candidateModes: Record<string, string> = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强', weak_pullback: '回调弱转强' }
 const readError = '暂时读取失败'
 const formatChange = (value?: number | null) => value == null ? '--' : `${value > 0 ? '+' : ''}${value.toFixed(2)}%`
 const linkClass = 'inline-flex min-h-10 items-center gap-0.5 rounded text-xs text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring sm:min-h-7'

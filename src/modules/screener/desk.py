@@ -14,7 +14,7 @@ from src.platform.persistence.models import Base
 from src.platform.scheduling.trading_calendar import next_trading_day
 
 VERSION = "relay-v2.1"
-GROUPS = ("yijiner", "erjinsan", "weak_to_strong")
+GROUPS = ("yijiner", "erjinsan", "weak_to_strong", "weak_pullback")
 
 _CHANGES_CACHE: dict[str, tuple[float, dict]] = {}
 
@@ -252,13 +252,42 @@ def cohort_groups(pool, baseline, concept_map):
             group["candidates"].append(symbol)
     for g in grouped.values():
         peers = set(g["candidates"])
-        if g["theme_code"] and g["mode"] != "weak_to_strong":
+        if g["theme_code"] and g["mode"] not in ("weak_to_strong", "weak_pullback"):
             peers.update(s for s, item in listing.items() if item["limit_up_days"] == g["level"]
                          and any(c.get("code") == g["theme_code"] for c in concept_map.get(s, [])))
         for symbol in sorted(peers):
-            row = listing.get(symbol) or next((r for r in baseline["weak_to_strong"] if r["symbol"] == symbol), {})
+            row = listing.get(symbol) or next((r for r in baseline.get("weak_to_strong", []) if r["symbol"] == symbol), None) \
+                or next((r for r in baseline.get("weak_pullback", []) if r["symbol"] == symbol), {})
             g["members"].append({"symbol": symbol, "name": row.get("name") or symbol})
     return list(grouped.values())
+
+
+def _attach_weak_pullback(day, data):
+    """给已冻结的候选池补上「回调弱转强」模式（老版本冻结数据没有这一组）。"""
+    from src.modules.screener import candidates, concepts
+    from src.modules.screener.desk_rounds import closing_themes
+
+    baseline = candidates.build(day)
+    pool = candidates._pool_for(day)
+    mapping = concepts.get_concept_map(day) if pool else {}
+    fresh_groups = [g for g in cohort_groups(pool, baseline, mapping) if g["mode"] == "weak_pullback"]
+    cycles = closing_themes(day, fresh_groups) if fresh_groups else {}
+    for g in fresh_groups:
+        g["cycle"] = cycles.get(g["theme_code"], "历史不足")
+    active = {g["theme_code"] for g in fresh_groups if g["theme_code"]}
+    companions = {k: list(v) for k, v in (data.get("companions") or {}).items()}
+    for symbol, themes in mapping.items():
+        for item in themes:
+            if item.get("code") in active:
+                companions.setdefault(item["code"], []).append(symbol)
+    companions = {k: list(dict.fromkeys(v)) for k, v in companions.items()}
+    merged = {**data, "weak_pullback": baseline.get("weak_pullback") or [],
+              "groups": [*data.get("groups", []), *fresh_groups], "companions": companions}
+    with SessionLocal.begin() as db:
+        row = db.query(DeskArchive).filter_by(version=VERSION, day=day, kind="pool", key="base", observed="close").first()
+        if row:
+            row.data = merged
+    return merged
 
 
 def freeze(day):
@@ -267,7 +296,10 @@ def freeze(day):
     with freeze_lock:
         existing = records(day, "pool")
         if existing:
-            return existing[0]["data"]
+            data = existing[0]["data"]
+            if "weak_pullback" not in data:
+                data = _attach_weak_pullback(day, data)
+            return data
         baseline = candidates.build(day)
         pool = candidates._pool_for(day)
         mapping = concepts.get_concept_map(day) if pool else {}

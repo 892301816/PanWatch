@@ -6,9 +6,9 @@ import IntradayMini from './IntradayMini'
 import CandidateAnalysis from './CandidateAnalysis'
 import './candidate-desk.css'
 
-type Mode = 'yijiner' | 'erjinsan' | 'weak_to_strong'
-const modes: Mode[] = ['yijiner', 'erjinsan', 'weak_to_strong']
-const labels = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强' }
+type Mode = 'yijiner' | 'erjinsan' | 'weak_to_strong' | 'weak_pullback'
+const modes: Mode[] = ['yijiner', 'erjinsan', 'weak_to_strong', 'weak_pullback']
+const labels = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强', weak_pullback: '回调弱转强' }
 type Quote = {pct: number; price: number; at_limit: boolean; time?:string; open?:number; high?:number; low?:number; amount?:number; volume?:number; seal_events?:{at:string;event:string}[]; events: {at:string;event:string}[]}
 type Evidence = {status:string;cycle:string;quotes:Record<string,Quote>;reconstructed?:boolean;covered?:number;theme_count?:number;follow:Record<string,{before:number;after:number;at:string;market_after?:number}|null>}
 type Entry<T> = {observed:string;visible:string;data:T}
@@ -182,14 +182,16 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     Number(!!quotes[b.symbol]?.at_limit) - Number(!!quotes[a.symbol]?.at_limit) ||
     (quotes[b.symbol]?.pct ?? -Infinity) - (quotes[a.symbol]?.pct ?? -Infinity))
   const isWeak = item?.m === 'weak_to_strong'
+  const isPullback = item?.m === 'weak_pullback'
   const block = group?.theme_code ? group.theme : '题材待核对'
-  const position = isWeak ? `断板前 ${group?.level ?? '—'} 连板` : `${group?.level ?? '—'} 连板`
+  const position = isWeak ? `断板前 ${group?.level ?? '—'} 连板` : isPullback ? `回调前 ${group?.level ?? '—'} 连板` : `${group?.level ?? '—'} 连板`
   const selectedResult = !quote ? auction?.pct != null ? '已取到竞价' : '待行情' :
     isWeak ? quote.at_limit ? isClose ? '收盘涨停' : '触及涨停价' : '观察断板后承接' :
+    isPullback ? quote.at_limit ? isClose ? '收盘涨停' : '触及涨停价' : '观察转强' :
     isClose ? quote.at_limit ? `晋级 ${(group?.level ?? 0) + 1} 板` : '断板，未晋级' :
     quote.at_limit ? '触及涨停价' : '暂未封板'
   const groupResult = !round ? auctionVisible ? '集合竞价观察' : '等待观察日行情' :
-    isWeak ? '断板股承接观察' : !isClose ? '盘中竞争，收盘确认晋级' :
+    isWeak ? '断板股承接观察' : isPullback ? '回调弱转强观察' : !isClose ? '盘中竞争，收盘确认晋级' :
     members.length < 2 ? '组内只有 1 只' :
     observed < members.length ? '部分成员缺收盘数据' :
     promoted > 1 ? `${promoted} 只同时晋级` : promoted === 1 ? '本组仅 1 只晋级' : '全组未晋级'
@@ -268,7 +270,13 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
       <h3>分组依据 <strong>{block} <span>×</span> {position}</strong></h3>
       <p>{!group.theme_code ? "暂缺题材归属，本组仅展示该候选的记录。" : isWeak
         ? `${data.trade_date} 的弱转强观察票按题材和断板前板位分组，共 ${members.length} 只。`
-        : `${data.trade_date} 收盘时，同属「${block}」、同为 ${group.level} 连板的涨停股，共 ${members.length} 只。含未达到候选评分门槛的对手。`}</p>
+        : isPullback
+          ? `${data.trade_date} 收盘时，同属「${block}」、同为回调前 ${group.level} 连板的回调弱转强候选，共 ${members.length} 只。`
+          : `${data.trade_date} 收盘时，同属「${block}」、同为 ${group.level} 连板的涨停股，共 ${members.length} 只。含未达到候选评分门槛的对手。`}</p>
+      {isPullback && item.r.pullback && <p className="cd-source-note">
+        涨停日 {item.r.pullback.zt_date}（{item.r.pullback.board_label}）· 回调 {item.r.pullback.days} 天 {pct(item.r.pullback.pct)} · 缩量比 {item.r.pullback.vol_ratio} · 支撑 {price(item.r.pullback.support_price)}（涨停日低点 {price(item.r.pullback.zt_low)} / MA10 {price(item.r.pullback.ma10)}）
+        {item.r.pullback.actionable ? ' · 今日可买（评分前 2）' : ''}
+      </p>}
       <small>题材归属日 {data.concept_date || '未知'} · 入池日题材阶段 {group.cycle || '未知'}</small>
       <details className="cd-score">
         <summary>入池评分依据 <strong>{item.r.score == null ? '弱转强观察' : `${item.r.score} 分`}</strong></summary>
@@ -276,7 +284,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
           <dt>{factor.label}</dt>
           <dd>{factor.missing ? '未知' : factor.points > 0 ? `+${factor.points}` : factor.points}</dd>
           <dd>{factor.detail}</dd>
-        </div>)}</dl> : <p>{isWeak ? '弱转强按断板日涨跌幅筛选。' : '该候选暂无分项评分记录。'}</p>}
+        </div>)}</dl> : <p>{isWeak ? '弱转强按断板日涨跌幅筛选。' : isPullback ? '按涨停基因 / 回调质量 / 止跌蓄势 / 题材 / 市场环境评分。' : '该候选暂无分项评分记录。'}</p>}
       </details>
     </section>
     <div className="cd-controls">
@@ -300,7 +308,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
           <h3>{!showObservation ? `${position} · ${labels[item.m]}` : selectedResult} {showObservation && <span className={color(quote?.pct ?? auction?.pct)}>{pct(quote?.pct ?? auction?.pct)}</span>}</h3>
           <p>{quote ? `${isClose ? "收盘" : "现价"} ${price(quote.price)} · 开盘 ${price(selectedClosing?.open ?? quote.open ?? auction?.open_price)} · 成交额 ${money(selectedClosing?.amount ?? quote.amount)} · 换手 ${turnover(selectedClosing)}` : `入池日首封 ${clockText(selectedMetrics?.first_seal ?? item.r.first_seal_time)} · 换手 ${rate(selectedMetrics?.turnover ?? item.r.turnover_rate)}`}</p>
         </div>
-        <div><small>整组结果</small><h3>{beforeObservation ? `等待 ${data.observation_date.slice(5)} 观察` : groupResult}</h3><p>{round ? `${observed}/${members.length} 只行情已核对 · ${promoted} 只${isClose && !isWeak ? '晋级' : '在涨停价'}` : beforeObservation ? `${members.length} 只 · 收盘名单已确定` : `${members.length} 只 · ${Object.keys(group.auctions || {}).length} 只有竞价记录`}</p></div>
+        <div><small>整组结果</small><h3>{beforeObservation ? `等待 ${data.observation_date.slice(5)} 观察` : groupResult}</h3><p>{round ? `${observed}/${members.length} 只行情已核对 · ${promoted} 只${isClose && !isWeak && !isPullback ? '晋级' : '在涨停价'}` : beforeObservation ? `${members.length} 只 · 收盘名单已确定` : `${members.length} 只 · ${Object.keys(group.auctions || {}).length} 只有竞价记录`}</p></div>
         {selectedClosing?.turnover_estimated && <p className="cd-source-note">换手率标「约」时，以当日成交量和流通股数估算。</p>}
         {round?.data.reconstructed && <p className="cd-source-note">收盘日 K 补算 · 用当日收盘价补出是否涨停。竞价和盘中开板、回封过程仅在有独立记录时显示。</p>}
       </section>
@@ -316,7 +324,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         {sym && round?.data.follow?.[sym] && <p>同题材触板家数 · 前十分钟 {round.data.follow[sym]!.before} / 后十分钟 {round.data.follow[sym]!.after}（不含所选股）。</p>}
       </section>
       <details className="cd-comparison" open>
-        <summary className="cd-heading"><h3>涨停板同身位对照 <small>仅含当日涨停/断板的同题材同板位票</small></h3><small>{members.length} 只 · 所选票置顶</small></summary>
+        <summary className="cd-heading"><h3>{isPullback ? '同题材同板位回调股对照' : '涨停板同身位对照'} <small>{isPullback ? '同题材、同回调前板位的回调弱转强候选' : '仅含当日涨停/断板的同题材同板位票'}</small></h3><small>{members.length} 只 · 所选票置顶</small></summary>
         <div className="cd-auction-actions">
           <button className="cd-expand" disabled={capturing} onClick={() => void backfillAuction()}>
             {capturing ? '补抓中…' : '补抓当日竞价'}
@@ -432,7 +440,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             return <button className="cd-row" key={r.symbol} aria-pressed={sym === r.symbol} onClick={() => pick(r.symbol)}>
               <span className="cd-row-stock">
                 <strong>{r.name}</strong>
-                <small>{r.symbol} · {labels[m]}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
+                <small>{r.symbol} · {labels[m]}{m === 'weak_pullback' && r.pullback?.actionable ? ' · 可买' : ''}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
                 <span className="cd-row-theme" title={blockName}>{blockName}</span>
               </span>
               <span className="cd-row-kpis">

@@ -536,7 +536,7 @@ export default function ScreenerPage() {
   }, [])
 
   async function changeTracking(row: {symbol:string; name:string; score?:number|null},
-    source: 'yijiner' | 'erjinsan' | 'weak', date: string, groupKey?: string, archiveId?: number) {
+    source: 'yijiner' | 'erjinsan' | 'weak' | 'weak_pullback', date: string, groupKey?: string, archiveId?: number) {
     if (watchBusy) return
     setWatchBusy(row.symbol)
     setError('')
@@ -1892,7 +1892,7 @@ export default function ScreenerPage() {
               setCandidateTab('pool')
             }}
             openStock={setCandidateStock} addStock={item => void addTrackedToWatchlist(item)}
-            change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'erjinsan' ? 'erjinsan' : 'yijiner',
+            change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'weak_pullback' ? 'weak_pullback' : item.source === 'erjinsan' ? 'erjinsan' : 'yijiner',
               item.trade_date, item.group_key, item.archived ? undefined : item.id)}
           />}
         </div>

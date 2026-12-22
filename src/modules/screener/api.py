@@ -696,12 +696,42 @@ def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-D
     result = {k:v for k,v in pool.items() if k != "companions"}
     for mode in desk.GROUPS:
         result[mode] = [candidates.with_auction(row, observation, snaps) for row in pool[mode]]
+    from src.modules.screener import pullback_reversal as _pullback
+    for row in result.get("weak_pullback") or []:
+        row["auction_status"] = _pullback.auction_status(row.get("auction_pct"), observation)
     result["weak_to_strong_confirmed"] = [r for r in result["weak_to_strong"] if (r.get("auction_pct") or 0) >= 2]
     result["groups"] = [{**g, "auctions": {m["symbol"]: snaps[m["symbol"]] for m in g["members"] if m["symbol"] in snaps}}
                         for g in pool["groups"]]
     result["auction_count"] = len(snaps)
     result["observation_changes"] = candidate_changes(pool, now)
     result["dates"] = sorted(set(candidates.available_days(40)) | {day}, reverse=True)
+    return result
+
+
+@router.get("/pullback-reversal")
+def get_pullback_reversal(date: str | None = Query(default=None, description="YYYY-MM-DD")):
+    """回调弱转强：涨停（1–2板）→ 回调 1–3 天 → 次日竞价/盘中分时转强。"""
+    from src.modules.screener import pullback_reversal
+
+    day = date or desk.latest_completed()
+    try:
+        data = pullback_reversal.scan(day)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    observation = data["observation_date"]
+    snaps = auction.snapshot_map(observation)
+    items = []
+    for item in data["items"]:
+        row = dict(item)
+        snap = snaps.get(row["symbol"]) or {}
+        pct = snap.get("pct")
+        row["auction_pct"] = pct
+        row["auction_volume"] = snap.get("volume")
+        row["auction_fetched_at"] = snap.get("fetched_at")
+        row["auction_status"] = pullback_reversal.auction_status(pct, observation)
+        items.append(row)
+    result = {**data, "items": items, "auction_count": len(snaps)}
+    result.pop("_ts", None)
     return result
 
 
@@ -876,7 +906,7 @@ def _auto_watch_ai_worker(row: dict) -> None:
 class WatchIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=16)
     name: str = ""
-    source: str = Field(default="yijiner", pattern="^(yijiner|erjinsan|weak)$")
+    source: str = Field(default="yijiner", pattern="^(yijiner|erjinsan|weak|weak_pullback)$")
     score: int | None = None
     date: str | None = None
     add_to_watchlist: bool = True

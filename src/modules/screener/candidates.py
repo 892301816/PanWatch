@@ -134,11 +134,74 @@ def build(today: str | None = None, *, force: bool = False) -> dict:
         )
     weak.sort(key=lambda row: -row["change_pct"])
 
+    # 回调弱转强：涨停（1–2板）→ 回调 1–3 天 → 次日竞价/盘中分时转强。
+    # 作为候选池的新模式，与一进二/二进三/弱转强共用分组、详情和跟踪逻辑。
+    weak_pullback: list[dict] = []
+    try:
+        from src.modules.screener import pullback_reversal
+
+        pull = pullback_reversal.scan(trade_date)
+    except Exception:  # noqa: BLE001
+        logger.exception("[候选池] 回调弱转强扫描失败")
+        pull = {}
+    pull_market = pull.get("market") or {}
+    for row in pull.get("items") or []:
+        parts = row.get("parts") or {}
+        factors = [
+            {"key": "gene", "label": "涨停基因", "points": parts.get("gene", 0),
+             "detail": f"{row.get('board_label')} · 涨停日 {row.get('zt_date')}"},
+            {"key": "pullback", "label": "回调质量", "points": parts.get("pullback", 0),
+             "detail": f"回调 {row.get('pullback_days')} 天 {row.get('pullback_pct'):+.1f}% · 缩量比 {row.get('vol_ratio')} · 守住涨停日低点与 MA10"},
+            {"key": "stabilize", "label": "止跌蓄势", "points": parts.get("stabilize", 0),
+             "detail": "T 日 K 线、量能与均线位置"},
+            {"key": "theme", "label": "题材", "points": parts.get("theme", 0),
+             "detail": (row.get("theme_name") or "—") + (f" · 强度第 {row.get('theme_rank')}" if row.get("theme_rank") else "")},
+            {"key": "market", "label": "市场环境", "points": parts.get("market", 0),
+             "detail": f"情绪 {pull_market.get('score')} · {pull_market.get('stage') or '未知'}"},
+        ]
+        weak_pullback.append(
+            {
+                "symbol": row["symbol"],
+                "name": row["name"],
+                "score": row["score"],
+                "limit_up_days": row["zt_days"],
+                "broken_from": row["zt_days"],
+                "change_pct": row["t_change"],
+                "first_seal_time": row["first_seal_time"],
+                "turnover_rate": row["turnover_rate"],
+                "concept": row.get("theme_name") or row.get("industry") or "",
+                "factors": factors,
+                "pullback": {
+                    "zt_date": row["zt_date"],
+                    "zt_days": row["zt_days"],
+                    "board_label": row["board_label"],
+                    "days": row["pullback_days"],
+                    "pct": row["pullback_pct"],
+                    "vol_ratio": row["vol_ratio"],
+                    "support_price": row["support_price"],
+                    "zt_low": row["zt_low"],
+                    "ma5": row["ma5"],
+                    "ma10": row["ma10"],
+                    "t_close": row["t_close"],
+                    "t_change": row["t_change"],
+                    "t_vol_ratio5": row["t_vol_ratio5"],
+                    "theme_name": row.get("theme_name") or "",
+                    "theme_rank": row.get("theme_rank"),
+                    "reasons": row.get("reasons") or [],
+                    "actionable": bool(row.get("actionable")),
+                    "next_pct": row.get("next_pct"),
+                    "next_open_pct": row.get("next_open_pct"),
+                    "next_limit_up": row.get("next_limit_up"),
+                },
+            }
+        )
+
     result = {
         "trade_date": trade_date,
         "yijiner": rows(1, YIJINER_MIN_SCORE),
         "erjinsan": rows(2, ERJINSAN_MIN_SCORE),
         "weak_to_strong": weak[:30],
+        "weak_pullback": weak_pullback,
         "_ts": time.time(),
     }
     _cache[key] = result

@@ -146,6 +146,21 @@ def candidate_symbols(trade_date: str) -> list[str]:
                 symbols.append(symbol)
         from src.modules.screener.desk import frozen_symbols
         symbols.extend(frozen_symbols(prev_day))
+    # 回调弱转强候选（前一交易日收盘扫描）也要在次日 9:25 抓竞价；
+    # 盘后补抓时 prev_day 逻辑不成立，所以这里按交易日历单独回推前一交易日。
+    try:
+        from datetime import date, timedelta
+
+        from src.modules.screener import pullback_reversal
+
+        prev_scan = date.fromisoformat(trade_date) - timedelta(days=1)
+        while not is_trading_day("CN", prev_scan):
+            prev_scan -= timedelta(days=1)
+        symbols.extend(
+            item["symbol"] for item in pullback_reversal.scan(prev_scan.isoformat()).get("items") or []
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return list(dict.fromkeys(symbols))
 
 

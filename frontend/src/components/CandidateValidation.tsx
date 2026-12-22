@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { fetchAPI } from '@panwatch/api'
 import './candidate-desk.css'
 
-const modes = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强' }
+const modes = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强', weak_pullback: '回调弱转强' }
 type EvaluationRow = {
   mode: keyof typeof modes
   source: string

@@ -19,7 +19,7 @@ from src.platform.persistence.models import Base
 
 logger = logging.getLogger(__name__)
 
-SOURCE_LABELS = {"yijiner": "一进二", "erjinsan": "二进三", "weak": "弱转强"}
+SOURCE_LABELS = {"yijiner": "一进二", "erjinsan": "二进三", "weak": "弱转强", "weak_pullback": "回调弱转强"}
 
 
 class CandidateTrack(Base):
@@ -277,7 +277,7 @@ def with_desk_context(items: list[dict]) -> list[dict]:
             at, quote = "15:00", closes[item["symbol"]]
         if at == "15:00" or item["next_limit_up"] is not None:
             won = quote["at_limit"] if at == "15:00" else bool(item["next_limit_up"])
-            detail = ("收盘涨停" if won else "收盘未涨停") if mode == "weak_to_strong" else ("收盘晋级" if won else "收盘未晋级")
+            detail = ("收盘涨停" if won else "收盘未涨停") if mode in ("weak_to_strong", "weak_pullback") else ("收盘晋级" if won else "收盘未晋级")
             state, pct, at = "result", quote.get("pct") if at == "15:00" else item["next_pct"], "15:00"
         elif quote:
             state, pct = "live", quote.get("pct")
