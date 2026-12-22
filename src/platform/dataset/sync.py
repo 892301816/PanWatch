@@ -162,25 +162,39 @@ def sync_daily(
             rows=result.rows,
         )
         written = store.upsert_bars(result.df, result.provider, chunk_size=20000)
+        # 数据源当天还没发布时只返回上一交易日；不能用请求的 end 当成已落库日期。
+        actual = store.latest_bar_date()
+        target = end.isoformat()
+        partial = actual < target
+        if partial:
+            logger.warning(
+                "[数据集] 同步返回 %s 行，但本地最新日线仍为 %s（目标 %s），数据源尚未发布当日数据",
+                written, actual or "无", target,
+            )
 
         store.update_sync_state(
             "daily",
-            last_date=end.isoformat(),
+            last_date=actual or target,
             last_mode=mode,
             rows=int(written),
-            status="ok",
-            error="",
+            status="partial" if partial else "ok",
+            error=f"数据源最新只到 {actual or '无'}，未到 {target}" if partial else "",
             started_at=datetime.fromtimestamp(started),
             finished_at=datetime.fromtimestamp(time.time()),
         )
         _set_progress(
             running=False, stage="done",
-            message=f"完成:{result.provider} 写入 {written} 行",
+            message=(
+                f"完成:{result.provider} 写入 {written} 行，最新仅 {actual}（未到 {target}）"
+                if partial else f"完成:{result.provider} 写入 {written} 行"
+            ),
             rows=int(written), provider=result.provider,
             finished_at=time.time(), error="",
         )
         return {
-            "ok": True,
+            "ok": not partial,
+            "partial": partial,
+            "actual_last_date": actual,
             "provider": result.provider,
             "rows": int(written),
             "start": start.isoformat(),

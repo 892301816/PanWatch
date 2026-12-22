@@ -19,6 +19,7 @@ SETTING_KEY = "dataset_sync_schedule"
 DEFAULT_SCHEDULE = {"enabled": True, "hour": 16, "minute": 20}
 _JOB_ID = "dataset_daily_sync"
 _RETRY_JOB_ID = "dataset_daily_retry"
+_LATE_RETRY_JOB_ID = "dataset_daily_retry_late"
 _scheduler: BackgroundScheduler | None = None
 
 
@@ -121,6 +122,8 @@ def _apply(config: dict) -> None:
         _scheduler.remove_job(_QFQ_JOB_ID)
     if _scheduler.get_job(_RETRY_JOB_ID):
         _scheduler.remove_job(_RETRY_JOB_ID)
+    if _scheduler.get_job(_LATE_RETRY_JOB_ID):
+        _scheduler.remove_job(_LATE_RETRY_JOB_ID)
     if not config.get("enabled"):
         logger.info("[数据集] 定时同步已关闭")
         return
@@ -141,6 +144,14 @@ def _apply(config: dict) -> None:
         _retry_job,
         trigger=CronTrigger(day_of_week="mon-fri", hour=19, minute=10, timezone="Asia/Shanghai"),
         id=_RETRY_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    # 数据源偶尔在 19:10 之后才发布当日 dump，晚些再补一次
+    _scheduler.add_job(
+        _retry_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=21, minute=10, timezone="Asia/Shanghai"),
+        id=_LATE_RETRY_JOB_ID,
         replace_existing=True,
         misfire_grace_time=3600,
     )

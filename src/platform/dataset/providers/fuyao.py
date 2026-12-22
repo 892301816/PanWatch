@@ -166,6 +166,7 @@ class FuyaoDailyProvider(BaseDailyProvider):
         super().__init__(config)
         self._client: FuyaoClient | None = None
         self._small_dump: dict[str, pd.DataFrame] = {}
+        self._small_dump_path: dict[str, Path] = {}
         self._path_memo: dict[str, Path] = {}
 
     # ---- 客户端 ----
@@ -194,27 +195,36 @@ class FuyaoDailyProvider(BaseDailyProvider):
 
     # ---- dump 缓存 ----
     def _ensure_dump_path(self, kind: str, prefix: str) -> Path:
-        memo = self._path_memo.get(kind)
-        if memo is not None and memo.exists():
-            return memo
+        """确认远端 release 并在发布新 dump 时自动替换缓存。
+
+        以前这里按进程生命周期缓存路径：容器不重启，10 日 dump 就永远停在
+        首次加载的那一版，新交易日的数据根本不会被下载（同步还误报成功）。
+        """
         client = self._get_client()
         info = client.dump_download_url(kind)
         release = _release_of(str(info.get("presigned_url") or ""))
         dest = cache_dir("fuyao") / f"{prefix}__{release}.parquet"
-        if not dest.exists():
+        if release == "latest" or not dest.exists():
             client.download_dump(kind, dest)
             for old in dest.parent.glob(f"{prefix}__*.parquet"):
                 if old.name != dest.name:
                     old.unlink(missing_ok=True)
+        memo = self._path_memo.get(kind)
+        if memo is not None and memo != dest:
+            # 新 release 到达：丢掉内存里的旧 DataFrame
+            self._small_dump.pop(kind, None)
+            self._small_dump_path.pop(kind, None)
         self._path_memo[kind] = dest
         return dest
 
     def _ensure_small_dump(self, kind: str, prefix: str) -> pd.DataFrame:
+        path = self._ensure_dump_path(kind, prefix)
         memo = self._small_dump.get(kind)
-        if memo is not None:
+        if memo is not None and self._small_dump_path.get(kind) == path:
             return memo
-        df = pd.read_parquet(self._ensure_dump_path(kind, prefix))
+        df = pd.read_parquet(path)
         self._small_dump[kind] = df
+        self._small_dump_path[kind] = path
         return df
 
     def _big_dump_path(self) -> Path | None:

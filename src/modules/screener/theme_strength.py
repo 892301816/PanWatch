@@ -814,6 +814,15 @@ def persist_recent(*, days: int = 10, force: bool = False) -> dict:
                 {"days": dates or [""]},
             ).fetchall()
         }
+        codes_by_day: dict[str, set[str]] = {}
+        for day_key, code in db.execute(
+            text(
+                "SELECT DISTINCT trade_date, code FROM theme_strength_snapshots "
+                "WHERE trade_date IN :days"
+            ).bindparams(bindparam("days", expanding=True)),
+            {"days": dates or [""]},
+        ).fetchall():
+            codes_by_day.setdefault(str(day_key), set()).add(str(code))
     finally:
         db.close()
 
@@ -830,11 +839,16 @@ def persist_recent(*, days: int = 10, force: bool = False) -> dict:
     rebuilt: list[str] = []
     for day in dates:
         stored_source = concepts._read_index_source(day)
-        # 通达信为主源；旧东财索引没有 code 连续性，必须连同概念索引一起重建，
-        # 否则新旧 code（BKxxxx vs tdx:名称）不一致，历史趋势线只剩当天一个点。
+        legacy_codes = any(
+            not str(code).startswith("tdx:") for code in codes_by_day.get(day, ())
+        )
+        # 旧东财 code（BKxxxx）必须连同概念索引一起重建，否则趋势线按 code 取不到历史。
+        # 只在「已有快照仍是旧 code」或「缺快照且索引不是通达信」时重建；
+        # concept_index_source.json 只保留最近 10 天，读不到记录不能当成旧来源反复重建。
         need_rebuild = bool(
             force
-            or (cur_source == "tdx" and stored_source != "tdx")
+            or legacy_codes
+            or (cur_source == "tdx" and day not in existing and stored_source != "tdx")
         )
         if day in existing and not need_rebuild:
             continue
@@ -894,4 +908,14 @@ def register_theme_strength_jobs(scheduler) -> None:
         replace_existing=True,
         misfire_grace_time=3600,
     )
-    logger.info("[题材强度] 每日 16:38 / 19:35 计算任务已注册")
+    late_id = "theme_strength_retry_late"
+    if scheduler.get_job(late_id):
+        scheduler.remove_job(late_id)
+    scheduler.add_job(
+        _run,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=21, minute=25, timezone="Asia/Shanghai"),
+        id=late_id,
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    logger.info("[题材强度] 每日 16:38 / 19:35 / 21:25 计算任务已注册")
