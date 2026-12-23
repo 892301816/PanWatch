@@ -210,3 +210,31 @@ def test_intraday_monitor_lookup_respects_observation_day_and_replay_time(monkey
         observation_date=date(2026, 12, 4), before=datetime.fromisoformat("2026-12-04T09:40:59+08:00"),
     )
     assert [note["action_label"] for note in notes] == ["当日上午"]
+
+
+def test_frozen_pool_backfills_missing_names(monkeypatch):
+    from src.modules.screener import desk, theme_strength
+
+    called = {}
+
+    def fake_names(symbols):
+        called["symbols"] = list(symbols)
+        return {"002642": "荣联科技", "000525": "红太阳"}
+
+    monkeypatch.setattr(theme_strength, "_names_for", fake_names)
+    data = {
+        "weak_to_strong": [
+            {"symbol": "002642", "name": ""},
+            {"symbol": "000525", "name": "红太阳"},
+        ],
+        "groups": [{"members": [{"symbol": "002642", "name": ""}]}],
+    }
+    out, changed = desk._fill_pool_names(data)
+    assert changed is True
+    assert out["weak_to_strong"][0]["name"] == "荣联科技"
+    assert out["weak_to_strong"][1]["name"] == "红太阳"
+    assert out["groups"][0]["members"][0]["name"] == "荣联科技"
+    assert called["symbols"] == ["002642"]
+
+    out2, changed2 = desk._fill_pool_names(out)
+    assert changed2 is False and out2["weak_to_strong"][0]["name"] == "荣联科技"

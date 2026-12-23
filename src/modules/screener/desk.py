@@ -283,11 +283,53 @@ def _attach_weak_pullback(day, data):
     companions = {k: list(dict.fromkeys(v)) for k, v in companions.items()}
     merged = {**data, "weak_pullback": baseline.get("weak_pullback") or [],
               "groups": [*data.get("groups", []), *fresh_groups], "companions": companions}
+    return merged
+
+
+def _persist_pool(day, data):
     with SessionLocal.begin() as db:
         row = db.query(DeskArchive).filter_by(version=VERSION, day=day, kind="pool", key="base", observed="close").first()
         if row:
-            row.data = merged
-    return merged
+            row.data = data
+
+
+def _fill_pool_names(data):
+    """冻结池里缺失的股票名称用名称缓存补齐（行情快照不全时兜底）。"""
+    from src.modules.screener.theme_strength import _names_for
+
+    missing: set[str] = set()
+    for mode in GROUPS:
+        for item in data.get(mode) or []:
+            if not str(item.get("name") or "").strip():
+                missing.add(str(item.get("symbol") or ""))
+    for group in data.get("groups") or []:
+        for member in group.get("members") or []:
+            if not str(member.get("name") or "").strip():
+                missing.add(str(member.get("symbol") or ""))
+    missing.discard("")
+    if not missing:
+        return data, False
+    try:
+        filled = _names_for(sorted(missing))
+    except Exception:  # noqa: BLE001
+        logger.warning("[候选池] 冻结池补名称失败", exc_info=True)
+        return data, False
+    if not filled:
+        return data, False
+    changed = False
+    for mode in GROUPS:
+        for item in data.get(mode) or []:
+            name = filled.get(str(item.get("symbol") or ""))
+            if name and not str(item.get("name") or "").strip():
+                item["name"] = name
+                changed = True
+    for group in data.get("groups") or []:
+        for member in group.get("members") or []:
+            name = filled.get(str(member.get("symbol") or ""))
+            if name and not str(member.get("name") or "").strip():
+                member["name"] = name
+                changed = True
+    return data, changed
 
 
 def freeze(day):
@@ -297,8 +339,13 @@ def freeze(day):
         existing = records(day, "pool")
         if existing:
             data = existing[0]["data"]
+            dirty = False
             if "weak_pullback" not in data:
                 data = _attach_weak_pullback(day, data)
+                dirty = True
+            data, renamed = _fill_pool_names(data)
+            if dirty or renamed:
+                _persist_pool(day, data)
             return data
         baseline = candidates.build(day)
         pool = candidates._pool_for(day)

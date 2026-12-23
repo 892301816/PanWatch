@@ -133,6 +133,17 @@ def build(today: str | None = None, *, force: bool = False) -> dict:
             }
         )
     weak.sort(key=lambda row: -row["change_pct"])
+    missing_names = [row["symbol"] for row in weak if not row.get("name")]
+    if missing_names:
+        try:
+            from src.modules.screener.theme_strength import _names_for
+
+            filled = _names_for(missing_names)
+            for row in weak:
+                if not row.get("name") and filled.get(row["symbol"]):
+                    row["name"] = filled[row["symbol"]]
+        except Exception:  # noqa: BLE001
+            logger.warning("[候选池] 弱转强候选补充股票名称失败", exc_info=True)
 
     # 回调弱转强：涨停（1–2板）→ 回调 1–3 天 → 次日竞价/盘中分时转强。
     # 作为候选池的新模式，与一进二/二进三/弱转强共用分组、详情和跟踪逻辑。

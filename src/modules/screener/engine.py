@@ -132,6 +132,15 @@ def _local_ladder(trade_date: str, *, days: int = 21) -> list[dict]:
         names = {r["symbol"]: r.get("name") or "" for r in quotes}
     except Exception:  # noqa: BLE001
         names = {}
+    # 行情快照可能只覆盖部分股票或缺少名称；离线/历史日期不能因此丢掉名称。
+    missing_names = [code for code in candidates if not names.get(code)]
+    if missing_names:
+        try:
+            from src.modules.screener.theme_strength import _names_for
+
+            names.update(_names_for(sorted(missing_names)))
+        except Exception:  # noqa: BLE001
+            logger.warning("[选股] 本地连板推算补充股票名称失败", exc_info=True)
 
     hit: dict[tuple[str, str], float] = {}
     pct_by_symbol: dict[str, float] = {}

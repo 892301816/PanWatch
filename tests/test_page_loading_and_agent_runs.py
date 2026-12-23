@@ -141,6 +141,28 @@ def test_local_ladder_uses_cached_price_and_respects_missing_history(local_book,
     assert rows[0]['limit_up_days'] == expected
 
 
+def test_local_ladder_fills_names_from_stock_name_cache(local_book, monkeypatch):
+    from src.modules.screener import snapshot, engine, theme_strength
+    from src.platform.persistence import database
+    from src.platform.persistence.models import DailyBar, StockName
+    db, session = local_book
+    monkeypatch.setattr(database, 'SessionLocal', session)
+    monkeypatch.setattr(theme_strength, 'SessionLocal', session)
+    # 快照只覆盖部分股票且不含这些代码：名称不能因此为空。
+    snapshot._MEM.update(trade_date='2026-11-20', rows=[])
+    db.add_all([
+        DailyBar(symbol='002324', trade_date='2026-11-17', close=10, volume=100),
+        DailyBar(symbol='002324', trade_date='2026-11-18', close=11, volume=100),
+        DailyBar(symbol='002324', trade_date='2026-11-19', close=12.1, volume=100),
+        StockName(symbol='002324', name='普利特'),
+    ])
+    db.commit()
+    rows = engine._local_ladder('2026-11-19')
+    assert len(rows) == 1 and rows[0]['symbol'] == '002324'
+    assert rows[0]['name'] == '普利特'
+    assert rows[0]['limit_up_days'] >= 2
+
+
 def test_messages_return_cached_items_while_external_sources_wait(monkeypatch):
     from src.modules.market import message_service as messages
     async def check():
