@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, theme_strength, topics
+from src.modules.screener import ai_parse, auction, desk, concepts, engine, snapshot, theme_atlas, theme_strength, topics
 from src.modules.screener.constants import (
     DISCLAIMER,
     FIELD_CATALOG,
@@ -347,6 +347,21 @@ def get_theme_strength_history(
 def post_theme_strength_backfill(days: int = Query(default=10, ge=1, le=20)):
     """立即补齐最近 N 个交易日的题材强度快照。"""
     return theme_strength.persist_recent(days=days)
+
+
+@router.get("/theme-atlas")
+def get_theme_atlas_endpoint(
+    refresh: bool = Query(default=False, description="忽略短时缓存，重新向官方 API 取数"),
+):
+    """题材版图：官方 API 的题材目录 + 涨停池 + 连板天梯 + 热榜。"""
+    try:
+        return theme_atlas.get_theme_atlas(refresh=refresh)
+    except theme_atlas.ThemeAtlasError as exc:
+        logger.warning("[选股] 题材版图加载失败: %s", exc)
+        raise HTTPException(502, f"题材版图加载失败: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[选股] 题材版图加载失败")
+        raise HTTPException(500, f"题材版图加载失败: {exc}") from exc
 
 
 @router.get("/boards")

@@ -1,6 +1,7 @@
 import CandidateDesk, { type CandidateTarget } from '@/components/CandidateDesk'
 import CandidatePoolFlow from '@/components/CandidatePoolFlow'
 import ThemeStrength from '@/components/ThemeStrength'
+import ThemeAtlas from '@/components/ThemeAtlas'
 import BoardPrefsControl from '@/components/BoardPrefsControl'
 import StockQuickSearch from '@/components/StockQuickSearch'
 import CandidateTracking from '@/components/CandidateTracking'
@@ -39,7 +40,7 @@ import {
   type ScreenerStrategy,
 } from '@panwatch/api'
 
-type View = 'screen' | 'ladder' | 'boards' | 'candidates'
+type View = 'screen' | 'ladder' | 'atlas' | 'boards' | 'candidates'
 
 const PAGE_SIZE = 80
 
@@ -152,7 +153,7 @@ export default function ScreenerPage() {
   const [entry] = useState(() => new URLSearchParams(window.location.search))
   const [view, setView] = useState<View>(() => {
     const initial = entry.get('view')
-    return initial === 'candidates' || initial === 'ladder' || initial === 'boards' ? initial : 'screen'
+    return initial === 'candidates' || initial === 'ladder' || initial === 'atlas' || initial === 'boards' ? initial : 'screen'
   })
 
   const [conditions, setConditions] = useState<ScreenerCondition[]>([])
@@ -1004,6 +1005,7 @@ export default function ScreenerPage() {
             {([
               ['screen', '选股'],
               ['ladder', '连涨天梯'],
+              ['atlas', '题材版图'],
               ['boards', '题材强度'],
               ['candidates', '候选池'],
             ] as Array<[View, string]>).map(([key, label]) => (
@@ -1909,6 +1911,8 @@ export default function ScreenerPage() {
           onOpenStock={(symbol, name) => setDirectStock({ symbol, name })}
         />
       )}
+
+      {view === 'atlas' && <ThemeAtlas />}
 
       {/* 详情抽屉 */}
       {detail && (

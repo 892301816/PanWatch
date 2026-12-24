@@ -111,6 +111,58 @@ class FuyaoClient:
         rows = data.get("item")
         return rows if isinstance(rows, list) else []
 
+    # ---- 特色数据 / 题材目录（题材版图）----
+    def hot_stock_list(self, period: str = "day", limit: int = 100) -> list[dict]:
+        data = self._get(
+            "/api/a-share/special-data/hot-stock-list",
+            {"period": period, "limit": int(limit)},
+        )
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
+    def limit_up_pool(self, date_ms: int, page: int = 1, size: int = 200) -> dict:
+        data = self._get(
+            "/api/a-share/special-data/limit-up-pool",
+            {"date_ms": int(date_ms), "page": int(page), "size": int(size)},
+        )
+        rows = data.get("item")
+        return {
+            "timestamp": data.get("timestamp"),
+            "pagination": data.get("pagination") or {},
+            "item": rows if isinstance(rows, list) else [],
+        }
+
+    def limit_up_ladder(self) -> dict:
+        data = self._get("/api/a-share/special-data/limit-up-ladder")
+        items = data.get("item")
+        return {
+            "timestamp": data.get("timestamp"),
+            "window": data.get("window") or {},
+            "item": items if isinstance(items, list) else [],
+        }
+
+    def ths_index_list(self, tag: str = "cn_concept") -> list[dict]:
+        data = self._get(
+            "/api/a-share-index/catalog/ths-index-list", {"tag": tag}
+        )
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
+    def ths_index_list_by_stock(
+        self, thscodes: list[str] | str, index_type: str = "cn_concept"
+    ) -> list[dict]:
+        codes = (
+            ",".join(str(code) for code in thscodes)
+            if isinstance(thscodes, (list, tuple))
+            else str(thscodes)
+        )
+        data = self._get(
+            "/api/a-share-index/constituents/ths-index-list-by-stock",
+            {"thscode": codes, "type": index_type},
+        )
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
     # ---- dump ----
     def dump_download_url(self, kind: str) -> dict:
         return self._get(f"/api/dump/market-dumps/{kind}/download-url", {})
