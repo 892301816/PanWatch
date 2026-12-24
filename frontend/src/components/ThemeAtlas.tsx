@@ -10,7 +10,6 @@ import {
   Radar,
   RefreshCw,
   Search,
-  TrendingUp,
 } from 'lucide-react'
 
 type AtlasLeader = {
@@ -38,6 +37,19 @@ type AtlasTheme = {
   streak_leaders: AtlasLeader[]
 }
 
+type LeaderRole = 'streak' | 'hot'
+
+type DisplayLeader = AtlasLeader & {
+  roles: LeaderRole[]
+}
+
+type AtlasThemeTag = {
+  code: string
+  name: string
+  most_relevant: boolean
+  reason_hit?: string | null
+}
+
 type AtlasStats = {
   themes?: number
   streak_themes?: number
@@ -49,6 +61,7 @@ type AtlasResponse = {
   generated_at?: string
   hot_period?: string
   stats?: AtlasStats
+  stock_themes?: Record<string, AtlasThemeTag[]>
   items: AtlasTheme[]
   warning?: string
   stale?: boolean
@@ -108,19 +121,51 @@ function RankChange({ leader }: { leader: AtlasLeader }) {
   )
 }
 
+function mergeLeaders(theme: AtlasTheme): DisplayLeader[] {
+  const byCode = new Map<string, DisplayLeader>()
+  const order: string[] = []
+  const add = (leader: AtlasLeader, role: LeaderRole) => {
+    const existing = byCode.get(leader.thscode)
+    if (existing) {
+      byCode.set(leader.thscode, {
+        ...existing,
+        ...leader,
+        roles: existing.roles.includes(role) ? existing.roles : [...existing.roles, role],
+      })
+      return
+    }
+    byCode.set(leader.thscode, { ...leader, roles: [role] })
+    order.push(leader.thscode)
+  }
+  theme.streak_leaders.forEach(leader => add(leader, 'streak'))
+  if (theme.hot_leader) add(theme.hot_leader, 'hot')
+  return order.map(code => byCode.get(code)!).filter((leader): leader is DisplayLeader => Boolean(leader))
+}
+
 function LeaderCard({
   leader,
-  tone,
+  currentThemeCode,
+  stockThemes,
   onOpen,
 }: {
-  leader: AtlasLeader
-  tone: 'streak' | 'hot'
+  leader: DisplayLeader
+  currentThemeCode: string
+  stockThemes: AtlasThemeTag[]
   onOpen: (leader: AtlasLeader) => void
 }) {
   const reasons = (leader.limit_up_reason || '')
     .split('+')
     .map(part => part.trim())
     .filter(Boolean)
+  const hasHot = leader.roles.includes('hot')
+  const themes = [...stockThemes].sort((a, b) => {
+    const aCurrent = a.code === currentThemeCode
+    const bCurrent = b.code === currentThemeCode
+    if (aCurrent !== bCurrent) return aCurrent ? -1 : 1
+    if (a.most_relevant !== b.most_relevant) return a.most_relevant ? -1 : 1
+    return a.name.localeCompare(b.name, 'zh-CN')
+  })
+  const primaryTheme = themes.find(theme => theme.most_relevant)
   return (
     <button
       type="button"
@@ -135,20 +180,25 @@ function LeaderCard({
             <span className="text-[10.5px] tabular-nums text-muted-foreground">{leader.ticker}</span>
           </span>
           <span className="mt-1.5 flex flex-wrap items-center gap-1">
+            {leader.roles.includes('streak') && (
+              <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-rose-200">
+                连板龙头
+              </span>
+            )}
+            {hasHot && (
+              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-200">
+                人气龙头
+              </span>
+            )}
             <span
-              className={`rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+              className={`rounded px-1.5 py-0.5 text-[10px] leading-none ${
                 leader.continue_day_cnt >= 2
-                  ? 'bg-rose-500/15 text-rose-300'
+                  ? 'border border-rose-500/30 bg-rose-500/10 text-rose-200'
                   : 'bg-sky-500/15 text-sky-300'
               }`}
             >
               {leader.continue_day_text || (leader.continue_day_cnt >= 2 ? `${leader.continue_day_cnt}连板` : '首板')}
             </span>
-            {tone === 'hot' && leader.board_num != null && leader.board_num >= 2 && (
-              <span className="rounded border border-border/60 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
-                天梯 {leader.board_num} 板
-              </span>
-            )}
             {leader.hot_rank != null && (
               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-300">
                 热榜 #{leader.hot_rank}
@@ -173,7 +223,7 @@ function LeaderCard({
           <span className="block text-[10px] leading-none text-muted-foreground">封单额</span>
           <span className="mt-1 block tabular-nums text-foreground">{fmtMoney(leader.seal_money)}</span>
         </span>
-        {tone === 'hot' && (
+        {hasHot && (
           <>
             <span className="min-w-0">
               <span className="block text-[10px] leading-none text-muted-foreground">热榜热度</span>
@@ -200,6 +250,55 @@ function LeaderCard({
               {reason}
             </span>
           ))}
+        </span>
+      )}
+
+      {themes.length > 0 && (
+        <span className="mt-3 flex w-full flex-col gap-1.5 border-t border-border/40 pt-2">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-none text-muted-foreground">
+            <span>所属题材 <span className="tabular-nums text-foreground/70">{themes.length}</span></span>
+            {primaryTheme ? (
+              <span className="ml-auto">
+                最相关：<b className="font-medium text-amber-300">{primaryTheme.name}</b>
+              </span>
+            ) : (
+              <span className="ml-auto">涨停原因未直接提及所属题材</span>
+            )}
+          </span>
+          <span className="flex flex-wrap gap-1" aria-label={`${leader.name} 所属题材`}>
+            {themes.map(theme => {
+              const isMost = theme.most_relevant
+              const isCurrent = theme.code === currentThemeCode
+              const tone = isMost
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                : isCurrent
+                  ? 'border-primary/50 bg-primary/10 text-primary'
+                  : 'border-border/50 bg-background/40 text-muted-foreground'
+              const hint = isMost
+                ? theme.reason_hit
+                  ? `最相关：与涨停原因匹配「${theme.reason_hit}」`
+                  : '最相关：该股仅属于这一个题材'
+                : isCurrent
+                  ? '当前题材'
+                  : theme.name
+              return (
+                <span
+                  key={theme.code}
+                  title={hint}
+                  className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none ${tone} ${
+                    isCurrent ? 'font-medium' : ''
+                  }`}
+                >
+                  <span className="truncate">{theme.name}</span>
+                  {isMost && (
+                    <span className="shrink-0 rounded-sm bg-amber-400/20 px-1 text-[9px] font-medium leading-[13px] text-amber-200">
+                      最相关
+                    </span>
+                  )}
+                </span>
+              )
+            })}
+          </span>
         </span>
       )}
     </button>
@@ -268,6 +367,8 @@ export default function ThemeAtlas() {
   }, [items, query, filter])
 
   const selected = filtered.find(item => item.code === activeCode) || filtered[0] || null
+  const selectedLeaders = useMemo(() => (selected ? mergeLeaders(selected) : []), [selected])
+  const stockThemes = data?.stock_themes || {}
   const openStock = (leader: AtlasLeader) => setStock({ symbol: leader.ticker, name: leader.name })
   const stats = data?.stats
 
@@ -440,50 +541,41 @@ export default function ThemeAtlas() {
                         </span>
                       )}
                     </div>
-                    <p className="mt-2 text-[11px] text-muted-foreground">只展示官方接口数据筛出的龙头，不计算评分。</p>
+                    <p className="mt-2 text-[11px] text-muted-foreground">
+                      只展示官方接口数据筛出的龙头；卡片列出该股所属全部题材，并标注最相关。
+                    </p>
                   </div>
                 </div>
 
-                <div className="mt-4 space-y-5">
-                  {selected.streak_leaders.length > 0 && (
-                    <section aria-label={`${selected.name} 连板龙头`}>
-                      <header className="flex flex-wrap items-center gap-2">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-rose-500/15 text-rose-300" aria-hidden="true">
-                          <TrendingUp className="h-3.5 w-3.5" />
-                        </span>
-                        <h4 className="text-[12.5px] font-semibold text-foreground">连板龙头</h4>
-                        <span className="text-[10.5px] text-muted-foreground">
-                          连板天梯 · 最高 {selected.max_board} 板
-                          {selected.streak_leaders.length > 1 ? ` · 并列 ${selected.streak_leaders.length} 只` : ''}
-                        </span>
-                      </header>
-                      <div className="mt-2 grid gap-2 sm:grid-cols-2 2xl:grid-cols-3">
-                        {selected.streak_leaders.map(leader => (
-                          <LeaderCard key={`streak-${leader.thscode}`} leader={leader} tone="streak" onOpen={openStock} />
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {selected.hot_leader && (
-                    <section aria-label={`${selected.name} 人气龙头`}>
-                      <header className="flex flex-wrap items-center gap-2">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-amber-500/15 text-amber-300" aria-hidden="true">
-                          <Flame className="h-3.5 w-3.5" />
-                        </span>
-                        <h4 className="text-[12.5px] font-semibold text-foreground">人气龙头</h4>
-                        <span className="text-[10.5px] text-muted-foreground">24h 热榜中该题材今日涨停股里排名最高的一只</span>
-                      </header>
-                      <div className="mt-2 grid gap-2 sm:grid-cols-2 2xl:grid-cols-3">
-                        <LeaderCard leader={selected.hot_leader} tone="hot" onOpen={openStock} />
-                      </div>
-                    </section>
-                  )}
-                </div>
+                <section className="mt-4" aria-label={`${selected.name} 龙头`}>
+                  <header className="flex flex-wrap items-center gap-2">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-primary" aria-hidden="true">
+                      <Flame className="h-3.5 w-3.5" />
+                    </span>
+                    <h4 className="text-[12.5px] font-semibold text-foreground">龙头</h4>
+                    <span className="text-[10.5px] text-muted-foreground">
+                      {selectedLeaders.length} 只 ·{' '}
+                      {selected.max_board >= 2 ? `连板天梯最高 ${selected.max_board} 板` : '今日涨停股'}
+                      {' '}· 同一只股票的多个角色合并展示
+                    </span>
+                  </header>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2 2xl:grid-cols-3">
+                    {selectedLeaders.map(leader => (
+                      <LeaderCard
+                        key={leader.thscode}
+                        leader={leader}
+                        currentThemeCode={selected.code}
+                        stockThemes={stockThemes[leader.thscode] || []}
+                        onOpen={openStock}
+                      />
+                    ))}
+                  </div>
+                </section>
 
                 <p className="mt-5 border-t border-border/40 pt-3 text-[10.5px] leading-5 text-muted-foreground">
                   口径：<b className="font-medium text-foreground/80">连板龙头</b>＝当日连板天梯中该题材最高板位的涨停股（并列全部展示）；
                   <b className="font-medium text-foreground/80">人气龙头</b>＝该题材今日涨停股中 24h 热榜排名最高的一只。
+                  同一龙头所属的全部题材集中列在卡片内，其中与官方涨停原因文本直接匹配（匹配更长、更靠前者优先，支持常见同义说法）的标为「最相关」；原因未命中时，仅单一所属题材自动标注，多题材不强行标注。
                   已剔除 ST／未开板新股及融资融券、陆股通、指数成份等交易属性概念。盘后展示最近交易日数据，不计算评分。
                   无龙头的题材不展示。
                 </p>

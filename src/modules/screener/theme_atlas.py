@@ -14,11 +14,14 @@
 - 人气龙头：该题材今日涨停股中，24h 热榜排名最高的一只。
 
 已剔除 ST / 未开板新股，以及融资融券、陆股通、指数成份等交易属性类概念。
+每只龙头附上其所属全部概念题材（``stock_themes``），并按官方涨停原因文本
+直接匹配所属题材名称/常见同义说法，标出最相关的一个题材（仅供展示，不是官方标签）。
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime
@@ -87,6 +90,40 @@ _NOISE_CONCEPT_KEYWORDS = (
     "转债标的",
 )
 
+# 涨停原因里的常见说法 → 所属题材名称片段。
+# 仅用于在「所属题材」里标出最相关的一个，不参与选龙头，也不是评分。
+_THEME_REASON_ALIASES: dict[str, tuple[str, ...]] = {
+    "国企改革": ("央企", "国企", "国资", "国有控股", "国有企业", "国资控股"),
+    "股权转让": ("拟收购", "收购", "注资", "重组", "股权转让"),
+    "并购重组": ("拟收购", "收购", "注资", "重组", "股权转让"),
+    "量子科技": ("量子",),
+    "网络安全": ("AI安全", "信息安全"),
+    "数据安全": ("信息安全",),
+    "AI应用": ("大模型", "AIGC"),
+    "AI智能体": ("智能体",),
+    "多模态AI": ("多模态",),
+    "智能医疗": ("AI医疗", "医疗"),
+    "无人驾驶": ("智能驾驶", "自动驾驶"),
+    "智能座舱": ("智能驾驶",),
+    "低空经济": ("低空经济", "eVTOL", "飞行汽车", "通用航空"),
+    "飞行汽车": ("飞行汽车", "eVTOL"),
+    "机器人概念": ("机器人", "关节模组", "减速器", "减速机"),
+    "人形机器人": ("人形机器人",),
+    "减速器": ("减速器", "减速机"),
+    "新能源汽车": ("新能源汽车", "新能源"),
+    "军工": ("航展",),
+    "智慧灯杆": ("照明",),
+    "海峡两岸": ("两岸", "台资", "台企"),
+    "啤酒概念": ("啤酒", "饮料"),
+    "MiniLED": ("LED",),
+    "CRO概念": ("CRO",),
+    "预制菜": ("水产", "预制菜"),
+}
+
+_THEME_SUFFIX_RE = re.compile(r"(?:概念|板块|产业|指数|主题|行业)$")
+_THEME_PAREN_RE = re.compile(r"[（(]([^)）]+)[)）]")
+_THEME_SPLIT_RE = re.compile(r"[\s/、,，+＋]+")
+
 
 class ThemeAtlasError(Exception):
     """题材版图取数失败。"""
@@ -135,6 +172,103 @@ def _int(value: object) -> int | None:
 
 def _clean_code(value: object) -> str:
     return str(value or "").strip().upper()
+
+
+def _theme_reason_keys(name: str) -> list[str]:
+    """题材名可用于匹配涨停原因的写法（题材名/去后缀/括号内容/常见同义说法）。"""
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return []
+    keys: list[str] = []
+
+    def add(value: str) -> None:
+        key = value.strip().lower()
+        if len(key) < 2 or key in keys:
+            return
+        # AI 这类两个字母的通用词太宽泛，不参与匹配。
+        if key.isascii() and key.isalpha() and len(key) <= 2:
+            return
+        keys.append(key)
+
+    for inside in _THEME_PAREN_RE.findall(raw):
+        add(inside)
+    main = _THEME_PAREN_RE.sub(" ", raw).strip()
+    for token in _THEME_SPLIT_RE.split(main):
+        token = token.strip()
+        if not token:
+            continue
+        add(token)
+        add(_THEME_SUFFIX_RE.sub("", token))
+    for needle, aliases in _THEME_REASON_ALIASES.items():
+        if needle.lower() in raw:
+            for alias in aliases:
+                add(alias)
+    return keys
+
+
+def _theme_reason_hit(name: str, reason_lower: str) -> tuple[int, int, str] | None:
+    """返回该题材在涨停原因中命中的 (长度, 位置, 关键词)；越长、越靠前越优先。"""
+    if not reason_lower:
+        return None
+    best: tuple[int, int, str] | None = None
+    for key in _theme_reason_keys(name):
+        pos = reason_lower.find(key)
+        if pos < 0:
+            continue
+        if best is None or (len(key), -pos) > (best[0], -best[1]):
+            best = (len(key), pos, key)
+    return best
+
+
+def _leader_theme_entries(
+    code: str,
+    reason: str | None,
+    memberships: dict[str, list[str]],
+    catalog_map: dict[str, str],
+) -> list[dict]:
+    """一只龙头所属的全部题材；并标出与涨停原因最相关的一个（至多一个）。"""
+    concept_codes = sorted(
+        {
+            concept
+            for concept in (memberships.get(code) or [])
+            if concept in catalog_map
+            and not _is_noise_concept(catalog_map[concept])
+        }
+    )
+    original_reason = str(reason or "").strip()
+    reason_lower = original_reason.lower()
+    entries: list[dict] = []
+    best: tuple[tuple[int, int, str], str, str] | None = None
+    for concept_code in concept_codes:
+        name = catalog_map[concept_code]
+        hit = _theme_reason_hit(name, reason_lower)
+        entries.append(
+            {
+                "code": concept_code,
+                "name": name,
+                "most_relevant": False,
+                "reason_hit": None,
+            }
+        )
+        if hit is None:
+            continue
+        length, pos, _key = hit
+        hit_text = original_reason[pos : pos + length]
+        rank = (-length, pos, name)
+        if best is None or rank < best[0]:
+            best = (rank, concept_code, hit_text)
+    if best is not None:
+        _, best_code, hit_text = best
+        for entry in entries:
+            if entry["code"] == best_code:
+                entry["most_relevant"] = True
+                entry["reason_hit"] = hit_text or None
+                break
+    elif len(entries) == 1:
+        # 没有可匹配的涨停原因时，只有一个所属题材的股票自然就是该题材。
+        entries[0]["most_relevant"] = True
+    entries.sort(key=lambda entry: (not entry["most_relevant"], entry["name"]))
+    return entries
 
 
 def _latest_ladder_day(ladder: dict) -> str | None:
@@ -346,6 +480,21 @@ def build_theme_atlas(
 
     built.sort(key=lambda pair: pair[0])
     items = [item for _, item in built]
+    stock_themes: dict[str, list[dict]] = {}
+    for item in items:
+        leaders = list(item["streak_leaders"])
+        if item["hot_leader"] is not None:
+            leaders.append(item["hot_leader"])
+        for leader in leaders:
+            code = leader["thscode"]
+            if code in stock_themes:
+                continue
+            stock_themes[code] = _leader_theme_entries(
+                code,
+                (eligible.get(code) or {}).get("limit_up_reason"),
+                memberships,
+                catalog_map,
+            )
     stats = {
         "themes": len(items),
         "streak_themes": sum(1 for item in items if item["streak_leaders"]),
@@ -359,6 +508,7 @@ def build_theme_atlas(
         "trade_date": _normalize_day(trade_date) or str(trade_date),
         "hot_period": "day",
         "stats": stats,
+        "stock_themes": {code: stock_themes[code] for code in sorted(stock_themes)},
         "items": items,
     }
 

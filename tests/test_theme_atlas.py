@@ -285,3 +285,120 @@ def test_fuyao_client_atlas_endpoints_paths_and_params():
             {"thscode": "002017.SZ,002104.SZ", "type": "cn_concept"},
         ),
     ]
+
+
+def test_leader_theme_entries_lists_all_and_marks_only_most_relevant():
+    catalog_map = {
+        "885001.TI": "机器人概念",
+        "885002.TI": "5G",
+        "885003.TI": "国企改革",
+        "885004.TI": "低空经济",
+        "885005.TI": "量子科技",
+    }
+    memberships = {
+        "002101.SZ": ["885001.TI", "885002.TI", "885003.TI", "885004.TI", "885005.TI"]
+    }
+    entries = theme_atlas._leader_theme_entries(
+        "002101.SZ",
+        "机器人关节模组壳体+低空经济+创新基金",
+        memberships,
+        catalog_map,
+    )
+    # 机器人概念命中「关节模组」，与「低空经济」同为 4 字且更靠前
+    assert [entry["name"] for entry in entries if entry["most_relevant"]] == ["机器人概念"]
+    # 所有所属题材都在，最相关排在最前
+    assert {entry["name"] for entry in entries} == {
+        "机器人概念",
+        "5G",
+        "国企改革",
+        "低空经济",
+        "量子科技",
+    }
+    assert entries[0]["name"] == "机器人概念"
+    assert entries[0]["reason_hit"] == "关节模组"
+    assert all(entry["most_relevant"] is False for entry in entries[1:])
+
+
+def test_leader_theme_entries_matches_aliases_and_prefers_earliest_reason_hit():
+    catalog_map = {"885003.TI": "国企改革", "885005.TI": "量子科技"}
+    entries = theme_atlas._leader_theme_entries(
+        "002017.SZ",
+        "后量子密码+数字身份安全+央企",
+        {"002017.SZ": ["885003.TI", "885005.TI"]},
+        catalog_map,
+    )
+    assert [entry["name"] for entry in entries if entry["most_relevant"]] == ["量子科技"]
+    primary = entries[0]
+    assert primary["reason_hit"] == "量子"
+
+
+def test_leader_theme_entries_unmatched_multi_theme_has_no_fake_marker():
+    catalog_map = {"885001.TI": "机器人概念", "885002.TI": "5G"}
+    entries = theme_atlas._leader_theme_entries(
+        "300001.SZ",
+        "专业照明+海洋工程照明",
+        {"300001.SZ": ["885001.TI", "885002.TI"]},
+        catalog_map,
+    )
+    assert [entry["name"] for entry in entries] == ["5G", "机器人概念"]
+    assert all(entry["most_relevant"] is False for entry in entries)
+    assert all(entry["reason_hit"] is None for entry in entries)
+
+
+def test_leader_theme_entries_single_theme_fallback_and_noise_filtered():
+    catalog_map = {
+        "885120.TI": "MiniLED",
+        "885580.TI": "融资融券",
+        "885777.TI": "ST板块",
+    }
+    entries = theme_atlas._leader_theme_entries(
+        "002005.SZ",
+        "跨界算力+LED封装",
+        {"002005.SZ": ["885120.TI", "885580.TI", "885777.TI"]},
+        catalog_map,
+    )
+    assert [entry["name"] for entry in entries] == ["MiniLED"]
+    assert entries[0]["most_relevant"] is True
+    assert entries[0]["reason_hit"] == "LED"
+
+    single = theme_atlas._leader_theme_entries(
+        "002005.SZ",
+        "跨界算力+小家电",
+        {"002005.SZ": ["885120.TI"]},
+        {"885120.TI": "MiniLED"},
+    )
+    assert single == [
+        {
+            "code": "885120.TI",
+            "name": "MiniLED",
+            "most_relevant": True,
+            "reason_hit": None,
+        }
+    ]
+
+
+def test_build_atlas_includes_stock_themes_for_leaders_only():
+    result = _build()
+    stock_themes = result["stock_themes"]
+    assert set(stock_themes) == {"002101.SZ", "002017.SZ", "002104.SZ"}
+    first = stock_themes["002101.SZ"]
+    assert first == [
+        {
+            "code": "885001.TI",
+            "name": "机器人概念",
+            "most_relevant": True,
+            "reason_hit": "关节模组",
+        }
+    ]
+    # 单题材且原因未命中：标为最相关、没有 reason_hit
+    assert stock_themes["002104.SZ"] == [
+        {
+            "code": "885002.TI",
+            "name": "5G",
+            "most_relevant": True,
+            "reason_hit": None,
+        }
+    ]
+    # 多题材且原因未命中：不伪造最相关
+    assert all(entry["most_relevant"] is False for entry in stock_themes["002017.SZ"])
+    assert {entry["name"] for entry in stock_themes["002017.SZ"]} == {"机器人概念", "5G"}
