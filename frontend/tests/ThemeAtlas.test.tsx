@@ -25,8 +25,8 @@ const robotLeader = {
   limit_up_reason: '机器人关节模组壳体+低空经济+创新基金',
 }
 
-const hotLeader = {
-  ...robotLeader,
+// 同为 2 连板、没有进入人气龙头榜时，对象不带热榜字段
+const eastStreakLeader = {
   thscode: '002017.SZ',
   ticker: '002017',
   name: '东信和平',
@@ -37,10 +37,26 @@ const hotLeader = {
   seal_money: 72818353,
   price_change_ratio_pct: 10.0105,
   limit_up_reason: '后量子密码+数字身份安全+央企',
+}
+
+const hotLeader = {
+  ...eastStreakLeader,
   hot_rank: 6,
   heat: '3633764',
   rank_change: 0,
   rank_trend: 'flat',
+}
+
+const hengbaoLeader = {
+  ...robotLeader,
+  thscode: '002104.SZ',
+  ticker: '002104',
+  name: '恒宝股份',
+  continue_day_cnt: 2,
+  continue_day_text: '2连板',
+  board_num: 2,
+  limit_up_time: '09:25',
+  limit_up_reason: '量子安全+eSIM',
 }
 
 const payload = {
@@ -54,6 +70,8 @@ const payload = {
       { code: '885002.TI', name: '5G', most_relevant: false, reason_hit: null },
       { code: '885003.TI', name: '国企改革', most_relevant: false, reason_hit: null },
       { code: '885006.TI', name: '一体化压铸', most_relevant: false, reason_hit: null },
+      { code: '885009.TI', name: '储能', most_relevant: false, reason_hit: null },
+      { code: '885010.TI', name: '充电桩', most_relevant: false, reason_hit: null },
     ],
     '002017.SZ': [
       { code: '885005.TI', name: '量子科技', most_relevant: true, reason_hit: '量子' },
@@ -79,24 +97,17 @@ const payload = {
       code: '885002.TI',
       name: '5G',
       max_board: 2,
-      hot_leader: { ...hotLeader, hot_rank: 19, heat: '2307652' },
-      streak_leaders: [
-        {
-          ...robotLeader,
-          thscode: '002104.SZ',
-          ticker: '002104',
-          name: '恒宝股份',
-          continue_day_cnt: 2,
-          continue_day_text: '2连板',
-          board_num: 2,
-          limit_up_time: '09:25',
-          limit_up_reason: '量子安全+eSIM',
-        },
-        { ...hotLeader, hot_rank: undefined },
-      ],
+      hot_leader: hotLeader,
+      streak_leaders: [hengbaoLeader, eastStreakLeader],
     },
   ],
 }
+
+const leaderButtons = () =>
+  screen.getAllByRole('button', { name: /^查看 .* 个股详情$/ })
+
+const leaderRow = (name: string) =>
+  screen.getByRole('button', { name: `查看 ${name} 个股详情` }).closest('li')!
 
 describe('ThemeAtlas', () => {
   beforeEach(() => {
@@ -104,50 +115,81 @@ describe('ThemeAtlas', () => {
     fetchAPI.mockResolvedValue(payload)
   })
 
-  it('renders left themes and right leader cards, supports filters/search and opens stock', async () => {
+  it('列出每只龙头全部题材在左侧、龙头在右侧，并合并角色、标注最相关和支持筛选搜索', async () => {
     render(<ThemeAtlas />)
-    await waitFor(() => expect(screen.getByRole('heading', { name: '机器人概念' })).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })).toBeTruthy())
     expect(fetchAPI).toHaveBeenCalledWith('/screener/theme-atlas', { timeoutMs: 60000 })
-    expect(screen.getAllByText('广东鸿图').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('东信和平').length).toBeGreaterThan(0)
-    expect(screen.getByText(/共 2 个题材/)).toBeTruthy()
 
-    // 龙头卡片把所有所属题材写在一起，并标注最相关
+    // 去重后每只龙头一行：3 板在前，然后 2 板中有人气热榜排名的在前
+    expect(leaderButtons().map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 广东鸿图 个股详情',
+      '查看 东信和平 个股详情',
+      '查看 恒宝股份 个股详情',
+    ])
+    expect(screen.getByText(/共 3 只龙头/)).toBeTruthy()
+
+    // 左侧写在一起的是同一只龙头所属的全部题材，而不是每个题材各重复一张龙头卡
     const robotCard = screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })
-    expect(robotCard.textContent).toMatch(/所属题材\s*5/)
-    expect(within(robotCard).getAllByText('最相关')).toHaveLength(1)
-    expect(robotCard.textContent).toContain('最相关：机器人概念')
-    expect(robotCard.textContent).toContain('机器人概念')
-    expect(robotCard.textContent).toContain('低空经济')
-    expect(robotCard.textContent).toContain('一体化压铸')
+    const robotRow = leaderRow('广东鸿图')
+    expect(robotRow.textContent).toContain('机器人概念')
+    expect(robotRow.textContent).toContain('低空经济')
+    expect(robotRow.textContent).toContain('5G')
+    expect(robotRow.textContent).toContain('国企改革')
+    expect(robotRow.textContent).toContain('一体化压铸')
+    expect(robotRow.textContent).toContain('储能')
+    // 默认折叠：只显示前 6 个，剩余 +1 可展开
+    expect(robotRow.textContent).not.toContain('充电桩')
+    expect(within(robotRow).getAllByText('最相关')).toHaveLength(1)
+    expect(within(robotCard).getByText('连板龙头')).toBeTruthy()
+    expect(within(robotCard).queryByText('人气龙头')).toBeNull()
+    expect(robotCard.textContent).toContain('3连板')
+    expect(robotCard.textContent).toContain('首封 09:31')
+    expect(robotCard.textContent).toContain('封单 1.69 亿')
+    const expand = within(robotRow).getByRole('button', { name: '展开广东鸿图全部题材' })
+    expect(expand.textContent).toBe('+1')
+    fireEvent.click(expand)
+    expect(robotRow.textContent).toContain('充电桩')
+    expect(within(robotRow).getByRole('button', { name: '收起广东鸿图全部题材' }).textContent).toBe('收起')
+    fireEvent.click(within(robotRow).getByRole('button', { name: '收起广东鸿图全部题材' }))
+    expect(robotRow.textContent).not.toContain('充电桩')
 
-    // 当前题材不是最相关时：当前题材排最前，但“最相关”仍标在真正匹配的题材上
-    const hotCard = screen.getByRole('button', { name: '查看 东信和平 个股详情' })
-    expect(hotCard.textContent).toContain('最相关：量子科技')
-    expect(hotCard.textContent).toContain('5G')
-    expect(hotCard.textContent).toContain('国企改革')
-    expect(hotCard.textContent).toContain('机器人概念')
-
-    fireEvent.click(screen.getByRole('button', { name: /^5G/ }))
-    expect(screen.getByRole('heading', { name: '5G' })).toBeTruthy()
-    expect(screen.getAllByText('恒宝股份').length).toBeGreaterThan(0)
-    // 同一只股票既是连板龙头又是人气龙头：合并为一张卡片，展示两个角色
+    // 同一只股票既在涨停池连板、又登上热榜人气龙头：只出现一次，合并展示两个角色
     const eastCard = screen.getByRole('button', { name: '查看 东信和平 个股详情' })
-    expect(eastCard.textContent).toContain('连板龙头')
-    expect(eastCard.textContent).toContain('人气龙头')
-    expect(eastCard.textContent).toMatch(/所属题材\s*4/)
-    expect(eastCard.textContent).toContain('最相关：量子科技')
-    const hengbaoCard = screen.getByRole('button', { name: '查看 恒宝股份 个股详情' })
-    expect(hengbaoCard.textContent).toMatch(/所属题材\s*3/)
-    expect(hengbaoCard.textContent).toContain('最相关：数字货币')
+    const eastRow = leaderRow('东信和平')
+    expect(eastRow.textContent).toContain('量子科技')
+    expect(eastRow.textContent).toContain('5G')
+    expect(eastRow.textContent).toContain('国企改革')
+    expect(eastRow.textContent).toContain('机器人概念')
+    expect(within(eastRow).getAllByText('最相关')).toHaveLength(1)
+    expect(within(eastCard).getByText('连板龙头')).toBeTruthy()
+    expect(within(eastCard).getByText('人气龙头')).toBeTruthy()
+    expect(eastCard.textContent).toContain('热榜 #6')
+    expect(eastCard.textContent).toContain('热度 363.4 万')
+    expect(within(eastRow).queryByRole('button', { name: /全部题材/ })).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: '查看 恒宝股份 个股详情' }))
-    expect(screen.getByTestId('stock-modal').textContent).toBe('恒宝股份')
+    // 双龙头筛选只剩东信和平；人气龙头筛选也只剩它
+    fireEvent.click(screen.getByRole('button', { name: '双龙头' }))
+    expect(leaderButtons().map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 东信和平 个股详情',
+    ])
+    expect(screen.getByText(/共 1 只龙头 \/ 3/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '人气龙头' }))
+    expect(leaderButtons()).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '连板龙头' }))
+    expect(leaderButtons()).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: '全部' }))
+    expect(leaderButtons()).toHaveLength(3)
 
-    fireEvent.change(screen.getByLabelText('搜索题材'), { target: { value: '机器人' } })
-    expect(screen.queryByRole('button', { name: /5G/ })).toBeNull()
-    expect(screen.getByRole('heading', { name: '机器人概念' })).toBeTruthy()
-    expect(screen.getByText(/共 1 个题材 \/ 2/)).toBeTruthy()
+    // 搜索题材名：低空经济只命中广东鸿图（它的所属题材里有低空经济）
+    fireEvent.change(screen.getByLabelText('搜索龙头或题材'), { target: { value: '低空经济' } })
+    expect(leaderButtons().map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 广东鸿图 个股详情',
+    ])
+    // 搜索龙头名打开个股详情
+    fireEvent.change(screen.getByLabelText('搜索龙头或题材'), { target: { value: '东信' } })
+    expect(leaderButtons()).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '查看 东信和平 个股详情' }))
+    expect(screen.getByTestId('stock-modal').textContent).toBe('东信和平')
   })
 
   it('shows error state and allows retrying', async () => {
@@ -156,8 +198,44 @@ describe('ThemeAtlas', () => {
     await waitFor(() => expect(screen.getByText(/题材版图读取失败/)).toBeTruthy())
     expect(screen.getByText(/官方接口超时/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '重新取数' }))
-    await waitFor(() => expect(screen.getByRole('heading', { name: '机器人概念' })).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })).toBeTruthy())
     expect(fetchAPI).toHaveBeenLastCalledWith('/screener/theme-atlas?refresh=true', { timeoutMs: 60000 })
+  })
+
+  it('filters leaders by the theme dropdown and combines with role filters', async () => {
+    render(<ThemeAtlas />)
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })).toBeTruthy())
+    const select = screen.getByRole('combobox', { name: '按题材筛选' }) as HTMLSelectElement
+    const options = Array.from(select.options).map(option => option.textContent)
+    expect(options[0]).toBe('全部题材')
+    expect(options).toContain('5G（3）')
+    expect(options).toContain('机器人概念（2）')
+    expect(options).toContain('低空经济（1）')
+    expect(options).toContain('数字货币（1）')
+    expect(select.value).toBe('')
+
+    // 选低空经济：只保留所属题材含低空经济的广东鸿图
+    fireEvent.change(select, { target: { value: '885004.TI' } })
+    expect(leaderButtons().map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 广东鸿图 个股详情',
+    ])
+    expect(screen.getByText(/共 1 只龙头 \/ 3/)).toBeTruthy()
+    expect(leaderRow('广东鸿图').textContent).toContain('低空经济')
+
+    // 与角色筛选组合：低空经济 ∩ 人气龙头为空
+    fireEvent.click(screen.getByRole('button', { name: '人气龙头' }))
+    expect(screen.queryAllByRole('button', { name: /^查看 .* 个股详情$/ })).toHaveLength(0)
+    expect(screen.getByText('没有符合条件的龙头')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '全部' }))
+
+    // 切换为数字货币：只剩恒宝股份
+    fireEvent.change(select, { target: { value: '885008.TI' } })
+    expect(leaderButtons().map(button => button.getAttribute('aria-label'))).toEqual([
+      '查看 恒宝股份 个股详情',
+    ])
+    // 切回全部题材恢复 3 只
+    fireEvent.change(select, { target: { value: '' } })
+    expect(leaderButtons()).toHaveLength(3)
   })
 
   it('does not fake a most-relevant theme when the reason has no match', async () => {
@@ -172,10 +250,11 @@ describe('ThemeAtlas', () => {
       },
     })
     render(<ThemeAtlas />)
-    await waitFor(() => expect(screen.getByRole('heading', { name: '机器人概念' })).toBeTruthy())
-    const card = screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })
-    expect(card.textContent).toContain('涨停原因未直接提及所属题材')
-    expect(within(card).queryByText('最相关')).toBeNull()
-    expect(card.textContent).toContain('低空经济')
+    await waitFor(() => expect(screen.getByRole('button', { name: '查看 广东鸿图 个股详情' })).toBeTruthy())
+    const row = leaderRow('广东鸿图')
+    expect(row.textContent).toContain('涨停原因未直接提及所属题材')
+    expect(within(row).queryByText('最相关')).toBeNull()
+    expect(row.textContent).toContain('机器人概念')
+    expect(row.textContent).toContain('低空经济')
   })
 })

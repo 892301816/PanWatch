@@ -4,8 +4,8 @@ import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
   Clock,
-  Flame,
   Minus,
   Radar,
   RefreshCw,
@@ -29,25 +29,19 @@ type AtlasLeader = {
   rank_trend?: string
 }
 
+type AtlasThemeTag = {
+  code: string
+  name: string
+  most_relevant: boolean
+  reason_hit?: string | null
+}
+
 type AtlasTheme = {
   code: string
   name: string
   max_board: number
   hot_leader: AtlasLeader | null
   streak_leaders: AtlasLeader[]
-}
-
-type LeaderRole = 'streak' | 'hot'
-
-type DisplayLeader = AtlasLeader & {
-  roles: LeaderRole[]
-}
-
-type AtlasThemeTag = {
-  code: string
-  name: string
-  most_relevant: boolean
-  reason_hit?: string | null
 }
 
 type AtlasStats = {
@@ -68,6 +62,15 @@ type AtlasResponse = {
 }
 
 type AtlasFilter = 'all' | 'streak' | 'hot' | 'both'
+
+type LeaderRole = 'streak' | 'hot'
+
+type BoardLeader = AtlasLeader & {
+  roles: LeaderRole[]
+  themes: AtlasThemeTag[]
+}
+
+const COLLAPSED_THEME_LIMIT = 6
 
 const FILTERS: Array<[AtlasFilter, string]> = [
   ['all', '全部'],
@@ -121,9 +124,11 @@ function RankChange({ leader }: { leader: AtlasLeader }) {
   )
 }
 
-function mergeLeaders(theme: AtlasTheme): DisplayLeader[] {
-  const byCode = new Map<string, DisplayLeader>()
-  const order: string[] = []
+function buildLeaderBoard(
+  items: AtlasTheme[],
+  stockThemes: Record<string, AtlasThemeTag[]>,
+): BoardLeader[] {
+  const byCode = new Map<string, AtlasLeader & { roles: LeaderRole[] }>()
   const add = (leader: AtlasLeader, role: LeaderRole) => {
     const existing = byCode.get(leader.thscode)
     if (existing) {
@@ -135,173 +140,163 @@ function mergeLeaders(theme: AtlasTheme): DisplayLeader[] {
       return
     }
     byCode.set(leader.thscode, { ...leader, roles: [role] })
-    order.push(leader.thscode)
   }
-  theme.streak_leaders.forEach(leader => add(leader, 'streak'))
-  if (theme.hot_leader) add(theme.hot_leader, 'hot')
-  return order.map(code => byCode.get(code)!).filter((leader): leader is DisplayLeader => Boolean(leader))
+  for (const item of items) {
+    for (const leader of item.streak_leaders) add(leader, 'streak')
+    if (item.hot_leader) add(item.hot_leader, 'hot')
+  }
+  return Array.from(byCode.values())
+    .map(leader => ({ ...leader, themes: stockThemes[leader.thscode] || [] }))
+    .sort((a, b) => {
+      const boardDiff = (b.board_num ?? 0) - (a.board_num ?? 0)
+      if (boardDiff !== 0) return boardDiff
+      const hotDiff =
+        (a.hot_rank ?? Number.MAX_SAFE_INTEGER) - (b.hot_rank ?? Number.MAX_SAFE_INTEGER)
+      if (hotDiff !== 0) return hotDiff
+      const dayDiff = (b.continue_day_cnt ?? 0) - (a.continue_day_cnt ?? 0)
+      if (dayDiff !== 0) return dayDiff
+      return a.name.localeCompare(b.name, 'zh-CN')
+    })
 }
 
-function LeaderCard({
+function LeaderRow({
   leader,
-  currentThemeCode,
-  stockThemes,
+  activeThemeCode,
   onOpen,
 }: {
-  leader: DisplayLeader
-  currentThemeCode: string
-  stockThemes: AtlasThemeTag[]
+  leader: BoardLeader
+  activeThemeCode?: string
   onOpen: (leader: AtlasLeader) => void
 }) {
-  const reasons = (leader.limit_up_reason || '')
-    .split('+')
-    .map(part => part.trim())
-    .filter(Boolean)
+  const [expanded, setExpanded] = useState(false)
+  const hasStreak = leader.roles.includes('streak')
   const hasHot = leader.roles.includes('hot')
-  const themes = [...stockThemes].sort((a, b) => {
-    const aCurrent = a.code === currentThemeCode
-    const bCurrent = b.code === currentThemeCode
-    if (aCurrent !== bCurrent) return aCurrent ? -1 : 1
-    if (a.most_relevant !== b.most_relevant) return a.most_relevant ? -1 : 1
-    return a.name.localeCompare(b.name, 'zh-CN')
-  })
-  const primaryTheme = themes.find(theme => theme.most_relevant)
+  const primaryTheme = leader.themes.find(theme => theme.most_relevant)
+  const orderedThemes =
+    activeThemeCode && leader.themes.some(theme => theme.code === activeThemeCode)
+      ? [...leader.themes].sort(
+          (a, b) => Number(b.code === activeThemeCode) - Number(a.code === activeThemeCode),
+        )
+      : leader.themes
+  const hasMoreThemes = orderedThemes.length > COLLAPSED_THEME_LIMIT
+  const visibleThemes = expanded || !hasMoreThemes ? orderedThemes : orderedThemes.slice(0, COLLAPSED_THEME_LIMIT)
+  const singleLineThemes = !expanded && hasMoreThemes
+  const detailTitle = [
+    leader.limit_up_reason ? `涨停原因：${leader.limit_up_reason}` : '',
+    `首次涨停 ${leader.limit_up_time || '—'} · 封单 ${fmtMoney(leader.seal_money)}`,
+    hasHot ? `热榜 #${leader.hot_rank ?? '—'} · 热度 ${fmtHeat(leader.heat)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
   return (
-    <button
-      type="button"
-      onClick={() => onOpen(leader)}
-      aria-label={`查看 ${leader.name} 个股详情`}
-      className="group flex h-full min-w-0 flex-col rounded-xl border border-border/60 bg-background/40 p-3 text-left transition-colors hover:border-primary/40 hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
-    >
-      <span className="flex w-full items-start gap-2">
-        <span className="min-w-0">
-          <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-            <span className="truncate text-[14px] font-semibold text-foreground">{leader.name}</span>
-            <span className="text-[10.5px] tabular-nums text-muted-foreground">{leader.ticker}</span>
-          </span>
-          <span className="mt-1.5 flex flex-wrap items-center gap-1">
-            {leader.roles.includes('streak') && (
-              <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-rose-200">
-                连板龙头
+    <li className="grid gap-1.5 px-3 py-1.5 lg:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)] lg:items-center lg:gap-4">
+      {/* 左：所属全部题材；默认折叠 +N，可展开 */}
+      <div className="flex min-w-0 items-center gap-1.5">
+        <div
+          className={`flex min-w-0 flex-1 flex-wrap items-center gap-1 ${
+            singleLineThemes ? 'flex-nowrap overflow-hidden' : ''
+          }`}
+          aria-label={`${leader.name} 所属题材`}
+        >
+          {visibleThemes.map(theme => {
+            const isMost = theme.most_relevant
+            const isFilterMatch = theme.code === activeThemeCode
+            const hint = isMost
+              ? theme.reason_hit
+                ? `最相关：与涨停原因匹配「${theme.reason_hit}」`
+                : '最相关：该股仅属于这一个题材'
+              : isFilterMatch
+                ? '筛选中的题材'
+                : theme.name
+            return (
+              <span
+                key={theme.code}
+                title={hint}
+                className={`inline-flex max-w-full shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none ${
+                  isMost
+                    ? 'border-amber-500/50 bg-amber-500/15 font-medium text-amber-200'
+                    : isFilterMatch
+                      ? 'border-primary/50 bg-primary/10 font-medium text-primary'
+                      : 'border-border/50 bg-background/40 text-muted-foreground'
+                } ${isFilterMatch ? 'ring-1 ring-inset ring-primary/40' : ''}`}
+              >
+                <span className="truncate">{theme.name}</span>
+                {isMost && (
+                  <span className="shrink-0 rounded-sm bg-amber-400/20 px-1 text-[9px] font-medium leading-[13px] text-amber-200">
+                    最相关
+                  </span>
+                )}
               </span>
-            )}
-            {hasHot && (
-              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-200">
-                人气龙头
-              </span>
-            )}
-            <span
-              className={`rounded px-1.5 py-0.5 text-[10px] leading-none ${
-                leader.continue_day_cnt >= 2
-                  ? 'border border-rose-500/30 bg-rose-500/10 text-rose-200'
-                  : 'bg-sky-500/15 text-sky-300'
-              }`}
-            >
-              {leader.continue_day_text || (leader.continue_day_cnt >= 2 ? `${leader.continue_day_cnt}连板` : '首板')}
-            </span>
-            {leader.hot_rank != null && (
-              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-300">
-                热榜 #{leader.hot_rank}
-              </span>
-            )}
-          </span>
-        </span>
-        <span className={`ml-auto shrink-0 text-[15px] font-semibold tabular-nums ${pctTone(leader.price_change_ratio_pct)}`}>
-          {fmtPct(leader.price_change_ratio_pct)}
-        </span>
-      </span>
-
-      <span className="mt-3 grid w-full grid-cols-2 gap-x-3 gap-y-2 text-[11px]">
-        <span className="min-w-0">
-          <span className="block text-[10px] leading-none text-muted-foreground">首次涨停</span>
-          <span className="mt-1 flex items-center gap-1 tabular-nums text-foreground">
-            <Clock className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
-            {leader.limit_up_time || '—'}
-          </span>
-        </span>
-        <span className="min-w-0">
-          <span className="block text-[10px] leading-none text-muted-foreground">封单额</span>
-          <span className="mt-1 block tabular-nums text-foreground">{fmtMoney(leader.seal_money)}</span>
-        </span>
-        {hasHot && (
-          <>
-            <span className="min-w-0">
-              <span className="block text-[10px] leading-none text-muted-foreground">热榜热度</span>
-              <span className="mt-1 block tabular-nums text-foreground">{fmtHeat(leader.heat)}</span>
-            </span>
-            <span className="min-w-0">
-              <span className="block text-[10px] leading-none text-muted-foreground">排名变化</span>
-              <span className="mt-1 block">
-                <RankChange leader={leader} />
-              </span>
-            </span>
-          </>
+            )
+          })}
+          {leader.themes.length > 0 && !primaryTheme && (
+            <span className="shrink-0 text-[10px] leading-none text-amber-300/80">涨停原因未直接提及所属题材</span>
+          )}
+          {leader.themes.length === 0 && (
+            <span className="text-[11px] text-muted-foreground">暂无所属题材</span>
+          )}
+        </div>
+        {hasMoreThemes && (
+          <button
+            type="button"
+            onClick={() => setExpanded(value => !value)}
+            aria-expanded={expanded}
+            aria-label={`${expanded ? '收起' : '展开'}${leader.name}全部题材`}
+            className="shrink-0 rounded border border-border/60 bg-background/40 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+          >
+            {expanded ? '收起' : `+${orderedThemes.length - COLLAPSED_THEME_LIMIT}`}
+          </button>
         )}
-      </span>
+      </div>
 
-      {reasons.length > 0 && (
-        <span className="mt-3 flex w-full flex-wrap gap-1 border-t border-border/40 pt-2">
-          {reasons.map(reason => (
-            <span
-              key={reason}
-              className="max-w-full truncate rounded border border-border/50 bg-muted/30 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground"
-              title={reason}
-            >
-              {reason}
+      {/* 右：紧凑龙头卡片，点击查看详情；完整涨停原因放在悬停提示与详情中 */}
+      <button
+        type="button"
+        onClick={() => onOpen(leader)}
+        aria-label={`查看 ${leader.name} 个股详情`}
+        title={detailTitle}
+        className="group flex min-w-0 flex-col rounded-lg border border-border/60 bg-background/40 px-2.5 py-2 text-left transition-colors hover:border-primary/40 hover:bg-muted/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+      >
+        <span className="flex w-full items-center gap-1.5 overflow-hidden">
+          <span className="min-w-0 truncate text-[13px] font-semibold leading-none text-foreground">{leader.name}</span>
+          <span className="shrink-0 text-[10px] leading-none tabular-nums text-muted-foreground">{leader.ticker}</span>
+          {hasStreak && (
+            <span className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-rose-200">
+              连板龙头
             </span>
-          ))}
-        </span>
-      )}
-
-      {themes.length > 0 && (
-        <span className="mt-3 flex w-full flex-col gap-1.5 border-t border-border/40 pt-2">
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-none text-muted-foreground">
-            <span>所属题材 <span className="tabular-nums text-foreground/70">{themes.length}</span></span>
-            {primaryTheme ? (
-              <span className="ml-auto">
-                最相关：<b className="font-medium text-amber-300">{primaryTheme.name}</b>
-              </span>
-            ) : (
-              <span className="ml-auto">涨停原因未直接提及所属题材</span>
-            )}
-          </span>
-          <span className="flex flex-wrap gap-1" aria-label={`${leader.name} 所属题材`}>
-            {themes.map(theme => {
-              const isMost = theme.most_relevant
-              const isCurrent = theme.code === currentThemeCode
-              const tone = isMost
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                : isCurrent
-                  ? 'border-primary/50 bg-primary/10 text-primary'
-                  : 'border-border/50 bg-background/40 text-muted-foreground'
-              const hint = isMost
-                ? theme.reason_hit
-                  ? `最相关：与涨停原因匹配「${theme.reason_hit}」`
-                  : '最相关：该股仅属于这一个题材'
-                : isCurrent
-                  ? '当前题材'
-                  : theme.name
-              return (
-                <span
-                  key={theme.code}
-                  title={hint}
-                  className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none ${tone} ${
-                    isCurrent ? 'font-medium' : ''
-                  }`}
-                >
-                  <span className="truncate">{theme.name}</span>
-                  {isMost && (
-                    <span className="shrink-0 rounded-sm bg-amber-400/20 px-1 text-[9px] font-medium leading-[13px] text-amber-200">
-                      最相关
-                    </span>
-                  )}
-                </span>
-              )
-            })}
+          )}
+          {hasHot && (
+            <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-amber-200">
+              人气龙头
+            </span>
+          )}
+          <span className={`ml-auto shrink-0 text-[13px] font-semibold leading-none tabular-nums ${pctTone(leader.price_change_ratio_pct)}`}>
+            {fmtPct(leader.price_change_ratio_pct)}
           </span>
         </span>
-      )}
-    </button>
+        <span className="mt-1.5 flex w-full items-center gap-1.5 overflow-hidden whitespace-nowrap text-[10px] leading-none text-muted-foreground">
+          <span
+            className={`shrink-0 font-medium ${
+              leader.continue_day_cnt >= 2 ? 'text-rose-200' : 'text-sky-300'
+            }`}
+          >
+            {leader.continue_day_text ||
+              (leader.continue_day_cnt >= 2 ? `${leader.continue_day_cnt}连板` : '首板')}
+          </span>
+          <span className="shrink-0">首封 {leader.limit_up_time || '—'}</span>
+          <span className="shrink-0">封单 {fmtMoney(leader.seal_money)}</span>
+          {hasHot && leader.hot_rank != null && (
+            <span className="shrink-0 font-medium text-amber-300">热榜 #{leader.hot_rank}</span>
+          )}
+          {hasHot && <span className="shrink-0">热度 {fmtHeat(leader.heat)}</span>}
+          {hasHot && (
+            <span className="flex shrink-0 items-center gap-0.5">
+              排名 <RankChange leader={leader} />
+            </span>
+          )}
+        </span>
+      </button>
+    </li>
   )
 }
 
@@ -311,8 +306,8 @@ export default function ThemeAtlas() {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
+  const [themeFilter, setThemeFilter] = useState('')
   const [filter, setFilter] = useState<AtlasFilter>('all')
-  const [activeCode, setActiveCode] = useState('')
   const [stock, setStock] = useState<{ symbol: string; name: string } | null>(null)
   const dataRef = useRef<AtlasResponse | null>(null)
 
@@ -352,23 +347,50 @@ export default function ThemeAtlas() {
     }
   }, [load])
 
-  const items = data?.items || []
+  const leaders = useMemo(
+    () => buildLeaderBoard(data?.items || [], data?.stock_themes || {}),
+    [data],
+  )
+
+  const themeOptions = useMemo(() => {
+    const counts = new Map<string, { code: string; name: string; count: number }>()
+    for (const leader of leaders) {
+      for (const theme of leader.themes) {
+        const existing = counts.get(theme.code)
+        if (existing) existing.count += 1
+        else counts.set(theme.code, { code: theme.code, name: theme.name, count: 1 })
+      }
+    }
+    return Array.from(counts.values()).sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'),
+    )
+  }, [leaders])
+
+  useEffect(() => {
+    if (themeFilter && !themeOptions.some(option => option.code === themeFilter)) {
+      setThemeFilter('')
+    }
+  }, [themeFilter, themeOptions])
+
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase()
-    return items.filter(item => {
-      if (keyword && !item.name.toLowerCase().includes(keyword) && !item.code.toLowerCase().includes(keyword)) {
-        return false
-      }
-      if (filter === 'streak') return item.streak_leaders.length > 0
-      if (filter === 'hot') return Boolean(item.hot_leader)
-      if (filter === 'both') return item.streak_leaders.length > 0 && Boolean(item.hot_leader)
-      return true
+    return leaders.filter(leader => {
+      if (filter === 'streak' && !leader.roles.includes('streak')) return false
+      if (filter === 'hot' && !leader.roles.includes('hot')) return false
+      if (filter === 'both' && !(leader.roles.includes('streak') && leader.roles.includes('hot'))) return false
+      if (themeFilter && !leader.themes.some(theme => theme.code === themeFilter)) return false
+      if (!keyword) return true
+      return (
+        leader.name.toLowerCase().includes(keyword) ||
+        leader.ticker.toLowerCase().includes(keyword) ||
+        leader.thscode.toLowerCase().includes(keyword) ||
+        leader.themes.some(
+          theme => theme.name.toLowerCase().includes(keyword) || theme.code.toLowerCase().includes(keyword),
+        )
+      )
     })
-  }, [items, query, filter])
+  }, [leaders, query, filter, themeFilter])
 
-  const selected = filtered.find(item => item.code === activeCode) || filtered[0] || null
-  const selectedLeaders = useMemo(() => (selected ? mergeLeaders(selected) : []), [selected])
-  const stockThemes = data?.stock_themes || {}
   const openStock = (leader: AtlasLeader) => setStock({ symbol: leader.ticker, name: leader.name })
   const stats = data?.stats
 
@@ -382,14 +404,15 @@ export default function ThemeAtlas() {
           <div className="min-w-0">
             <h2 className="text-[15px] font-semibold leading-none">题材版图</h2>
             <p className="mt-1.5 text-[10.5px] leading-none text-muted-foreground">
-              左题材 · 右龙头 ｜ 官方 API：题材目录 · 涨停池 · 连板天梯 · 24h 热榜
+              左题材 · 右龙头 ｜ 同一龙头所属全部题材写在左侧并标注最相关 ｜ 官方 API
             </p>
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2 text-[10.5px] text-muted-foreground">
           {stats && (
             <span className="hidden items-center gap-1.5 tabular-nums sm:inline-flex">
-              <span>题材 <b className="font-medium text-foreground">{stats.themes ?? items.length}</b></span>
+              <span>龙头 <b className="font-medium text-foreground">{leaders.length}</b> 只</span>
+              <span>题材 <b className="font-medium text-foreground">{stats.themes ?? 0}</b></span>
               <span>连板 <b className="font-medium text-foreground">{stats.streak_themes ?? 0}</b></span>
               <span>人气 <b className="font-medium text-foreground">{stats.hot_themes ?? 0}</b></span>
             </span>
@@ -443,150 +466,91 @@ export default function ThemeAtlas() {
       )}
 
       {data && (
-        <div className="grid lg:grid-cols-[288px_minmax(0,1fr)]">
-          <aside className="flex min-w-0 flex-col border-b border-border/50 lg:border-b-0 lg:border-r" aria-label="题材列表">
-            <div className="space-y-2 border-b border-border/40 p-3">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <input
-                  value={query}
-                  onChange={event => setQuery(event.target.value)}
-                  placeholder="搜索题材"
-                  aria-label="搜索题材"
-                  className="h-8 w-full rounded-lg border border-border/60 bg-background/50 pl-7 pr-2 text-[12px] outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-primary/60"
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="筛选题材">
-                {FILTERS.map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-pressed={filter === key}
-                    onClick={() => setFilter(key)}
-                    className={`rounded-md px-2 py-1 text-[10.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 ${
-                      filter === key
-                        ? 'bg-primary/15 font-medium text-primary'
-                        : 'text-muted-foreground hover:bg-muted/30 hover:text-foreground'
-                    }`}
-                  >
-                    {label}
-                  </button>
+        <>
+          <div className="flex flex-wrap items-center gap-2 border-b border-border/40 px-3 py-2.5">
+            <div className="relative min-w-[160px] flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+              <input
+                value={query}
+                onChange={event => setQuery(event.target.value)}
+                placeholder="搜索龙头 / 题材 / 代码"
+                aria-label="搜索龙头或题材"
+                className="h-8 w-full rounded-lg border border-border/60 bg-background/50 pl-7 pr-2 text-[12px] outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-primary/60"
+              />
+            </div>
+            <div className="relative w-full sm:w-44">
+              <select
+                value={themeFilter}
+                onChange={event => setThemeFilter(event.target.value)}
+                aria-label="按题材筛选"
+                title="按所属题材筛选龙头"
+                className="h-8 w-full appearance-none rounded-lg border border-border/60 bg-background/50 pl-2 pr-7 text-[12px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+              >
+                <option value="">全部题材</option>
+                {themeOptions.map(option => (
+                  <option key={option.code} value={option.code}>
+                    {option.name}（{option.count}）
+                  </option>
                 ))}
-              </div>
+              </select>
+              <ChevronDown
+                className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
             </div>
-
-            <div className="max-h-[300px] min-h-0 overflow-y-auto p-1.5 lg:max-h-[620px]" aria-label="题材">
-              {filtered.length === 0 ? (
-                <p className="px-2 py-8 text-center text-[11.5px] text-muted-foreground">没有符合条件的题材</p>
-              ) : (
-                <ul className="space-y-0.5">
-                  {filtered.map(item => {
-                    const active = selected?.code === item.code
-                    return (
-                      <li key={item.code}>
-                        <button
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setActiveCode(item.code)}
-                          className={`flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 ${
-                            active
-                              ? 'bg-primary/15 text-foreground ring-1 ring-inset ring-primary/30'
-                              : 'text-muted-foreground hover:bg-muted/30 hover:text-foreground'
-                          }`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              item.max_board >= 2 ? 'bg-rose-400' : item.hot_leader ? 'bg-amber-400' : 'bg-muted-foreground/40'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{item.name}</span>
-                          <span className="flex shrink-0 items-center gap-1">
-                            {item.max_board >= 2 && (
-                              <span className="rounded bg-rose-500/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-rose-300">
-                                {item.max_board}板
-                              </span>
-                            )}
-                            {item.hot_leader?.hot_rank != null && (
-                              <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9.5px] font-medium leading-none text-amber-300">
-                                热#{item.hot_leader.hot_rank}
-                              </span>
-                            )}
-                          </span>
-                        </button>
-                      </li>
-                    )
-                  })}
-                </ul>
-              )}
+            <div className="flex flex-wrap items-center gap-1" role="group" aria-label="筛选龙头">
+              {FILTERS.map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={filter === key}
+                  onClick={() => setFilter(key)}
+                  className={`rounded-md px-2 py-1 text-[10.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 ${
+                    filter === key
+                      ? 'bg-primary/15 font-medium text-primary'
+                      : 'text-muted-foreground hover:bg-muted/30 hover:text-foreground'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            <div className="border-t border-border/40 px-3 py-2 text-[10px] text-muted-foreground">
-              共 {filtered.length} 个题材{filtered.length !== items.length ? ` / ${items.length}` : ''} · 每 3 分钟自动刷新
-            </div>
-          </aside>
-
-          <div className="min-w-0 p-3 sm:p-4">
-            {selected ? (
-              <>
-                <div className="flex flex-wrap items-start gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-[18px] font-semibold leading-none text-foreground">{selected.name}</h3>
-                      <span className="rounded border border-border/60 px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                        {selected.code}
-                      </span>
-                      {selected.max_board >= 2 && (
-                        <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-300">
-                          天梯最高 {selected.max_board} 板
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-2 text-[11px] text-muted-foreground">
-                      只展示官方接口数据筛出的龙头；卡片列出该股所属全部题材，并标注最相关。
-                    </p>
-                  </div>
-                </div>
-
-                <section className="mt-4" aria-label={`${selected.name} 龙头`}>
-                  <header className="flex flex-wrap items-center gap-2">
-                    <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-primary" aria-hidden="true">
-                      <Flame className="h-3.5 w-3.5" />
-                    </span>
-                    <h4 className="text-[12.5px] font-semibold text-foreground">龙头</h4>
-                    <span className="text-[10.5px] text-muted-foreground">
-                      {selectedLeaders.length} 只 ·{' '}
-                      {selected.max_board >= 2 ? `连板天梯最高 ${selected.max_board} 板` : '今日涨停股'}
-                      {' '}· 同一只股票的多个角色合并展示
-                    </span>
-                  </header>
-                  <div className="mt-2 grid gap-2 sm:grid-cols-2 2xl:grid-cols-3">
-                    {selectedLeaders.map(leader => (
-                      <LeaderCard
-                        key={leader.thscode}
-                        leader={leader}
-                        currentThemeCode={selected.code}
-                        stockThemes={stockThemes[leader.thscode] || []}
-                        onOpen={openStock}
-                      />
-                    ))}
-                  </div>
-                </section>
-
-                <p className="mt-5 border-t border-border/40 pt-3 text-[10.5px] leading-5 text-muted-foreground">
-                  口径：<b className="font-medium text-foreground/80">连板龙头</b>＝当日连板天梯中该题材最高板位的涨停股（并列全部展示）；
-                  <b className="font-medium text-foreground/80">人气龙头</b>＝该题材今日涨停股中 24h 热榜排名最高的一只。
-                  同一龙头所属的全部题材集中列在卡片内，其中与官方涨停原因文本直接匹配（匹配更长、更靠前者优先，支持常见同义说法）的标为「最相关」；原因未命中时，仅单一所属题材自动标注，多题材不强行标注。
-                  已剔除 ST／未开板新股及融资融券、陆股通、指数成份等交易属性概念。盘后展示最近交易日数据，不计算评分。
-                  无龙头的题材不展示。
-                </p>
-              </>
-            ) : (
-              <div className="flex min-h-[260px] items-center justify-center text-[12px] text-muted-foreground">
-                {query.trim() || filter !== 'all' ? '没有符合条件的题材' : '暂无题材龙头数据'}
-              </div>
-            )}
+            <span className="ml-auto text-[10px] tabular-nums text-muted-foreground">
+              共 {filtered.length} 只龙头{filtered.length !== leaders.length ? ` / ${leaders.length}` : ''}
+            </span>
           </div>
-        </div>
+
+          <div className="hidden border-b border-border/40 px-3 py-1.5 text-[10px] text-muted-foreground lg:grid lg:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)] lg:gap-4">
+            <span>题材（该龙头所属全部题材，标注最相关）</span>
+            <span>龙头</span>
+          </div>
+
+          {filtered.length === 0 ? (
+            <p className="px-3 py-16 text-center text-[12px] text-muted-foreground">
+              {leaders.length === 0 ? '暂无题材龙头数据' : '没有符合条件的龙头'}
+            </p>
+          ) : (
+            <ul className="divide-y divide-border/40">
+              {filtered.map(leader => (
+                <LeaderRow
+                  key={leader.thscode}
+                  leader={leader}
+                  activeThemeCode={themeFilter || undefined}
+                  onOpen={openStock}
+                />
+              ))}
+            </ul>
+          )}
+
+          <p className="border-t border-border/40 px-3 py-3 text-[10.5px] leading-5 text-muted-foreground">
+            按龙头归并：左侧列出该股所属全部概念题材，右侧展示龙头信息。{' '}
+            <b className="font-medium text-foreground/80">最相关</b>＝与官方涨停原因文本直接匹配的所属题材（匹配更长、原因中更靠前者优先，支持常见同义说法）；
+            原因未命中且属于多题材时不强行标注，仅单一所属题材时自动标注。
+            <b className="font-medium text-foreground/80">连板龙头</b>＝当日连板天梯中该题材最高板位的涨停股；
+            <b className="font-medium text-foreground/80">人气龙头</b>＝该题材今日涨停股中 24h 热榜排名最高的一只。
+            已剔除 ST／未开板新股及融资融券、陆股通、指数成份等交易属性概念。盘后展示最近交易日数据，不计算评分。
+          </p>
+        </>
       )}
 
       <StockInsightModal
