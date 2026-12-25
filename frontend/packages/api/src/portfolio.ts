@@ -97,12 +97,69 @@ export interface TradeRecord {
   stamp_duty: number
   transfer_fee: number
   total_fee: number
-  realized_pnl: number
+  realized_pnl: number | null
+  /** 持仓截图差额估算生成的流水（非券商逐笔成交，成交价/费用为估算） */
+  is_estimated?: boolean
   cash_change: number
   trade_date: string
   note: string
   source: string
   created_at: string
+}
+
+export interface TradeSummary {
+  count: number
+  buy_count: number
+  sell_count: number
+  buy_amount: number
+  sell_amount: number
+  fees: number
+  realized_pnl: number
+  unknown_pnl_count: number
+  estimated_count: number
+}
+
+export interface TradeDailySummary extends TradeSummary {
+  date: string
+}
+
+export interface TradeLedgerResponse {
+  items: TradeRecord[]
+  total: number
+  limit: number
+  offset: number
+  has_more: boolean
+  summary: TradeSummary
+  daily: TradeDailySummary[]
+}
+
+export interface DailyPortfolioSnapshot {
+  broker: string
+  total_assets: number | null
+  market_value: number | null
+  available_funds: number | null
+  withdrawable: number | null
+  floating_pnl: number | null
+  daily_pnl: number | null
+  daily_pnl_pct: number | null
+  position_ratio: number | null
+  positions_count: number
+  source: string
+  updated_at: string
+}
+
+export interface DailyReviewItem {
+  date: string
+  account_id: number
+  account_name: string
+  has_snapshot: boolean
+  snapshot: DailyPortfolioSnapshot | null
+  trades: TradeSummary
+}
+
+export interface DailyReviewResponse {
+  items: DailyReviewItem[]
+  total: number
 }
 
 export interface DividendRecord {
@@ -202,12 +259,58 @@ export const portfolioApi = {
       available_funds: number
       warning?: string
     }>('/portfolio/trades', { method: 'POST', body: JSON.stringify(data) }),
-  trades: (params?: { account_id?: number; action?: string; limit?: number }) => {
+  trades: (params?: {
+    account_id?: number
+    action?: string
+    start_date?: string
+    end_date?: string
+    offset?: number
+    limit?: number
+  }) => {
     const q = new URLSearchParams()
     if (params?.account_id) q.set('account_id', String(params.account_id))
     if (params?.action) q.set('action', params.action)
+    if (params?.start_date) q.set('start_date', params.start_date)
+    if (params?.end_date) q.set('end_date', params.end_date)
+    if (params?.offset) q.set('offset', String(params.offset))
     if (params?.limit) q.set('limit', String(params.limit))
     return fetchAPI<TradeRecord[]>(`/portfolio/trades${q.toString() ? `?${q}` : ''}`)
+  },
+  tradesLedger: (params?: {
+    account_id?: number
+    action?: string
+    source?: string
+    start_date?: string
+    end_date?: string
+    offset?: number
+    limit?: number
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.account_id) q.set('account_id', String(params.account_id))
+    if (params?.action) q.set('action', params.action)
+    if (params?.source) q.set('source', params.source)
+    if (params?.start_date) q.set('start_date', params.start_date)
+    if (params?.end_date) q.set('end_date', params.end_date)
+    if (params?.offset) q.set('offset', String(params.offset))
+    if (params?.limit) q.set('limit', String(params.limit))
+    return fetchAPI<TradeLedgerResponse>(
+      `/portfolio/trades/ledger${q.toString() ? `?${q}` : ''}`,
+    )
+  },
+  dailyReview: (params?: {
+    account_id?: number
+    start_date?: string
+    end_date?: string
+    limit?: number
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.account_id) q.set('account_id', String(params.account_id))
+    if (params?.start_date) q.set('start_date', params.start_date)
+    if (params?.end_date) q.set('end_date', params.end_date)
+    if (params?.limit) q.set('limit', String(params.limit))
+    return fetchAPI<DailyReviewResponse>(
+      `/portfolio/review/daily${q.toString() ? `?${q}` : ''}`,
+    )
   },
   dcaList: (accountId?: number) =>
     fetchAPI<DcaPlan[]>(`/portfolio/dca${accountId ? `?account_id=${accountId}` : ''}`),

@@ -174,6 +174,7 @@ def execute_trade(
     deduct_cash: bool = True,
     manual_fee_total: float | None = None,
     manual_cost: float | None = None,
+    is_estimated: bool = False,
 ) -> dict:
     """执行一笔记账交易。
 
@@ -290,6 +291,7 @@ def execute_trade(
         transfer_fee=fees["transfer_fee"],
         total_fee=fees["total_fee"],
         realized_pnl=round(realized, 2),
+        is_estimated=bool(is_estimated),
         cash_change=cash_change,
         trade_date=trade_date,
         note=note,
@@ -312,6 +314,7 @@ def execute_trade(
         },
         "cash_change": cash_change,
         "realized_pnl": record.realized_pnl,
+        "is_estimated": bool(record.is_estimated),
         "available_funds": round(float(account.available_funds or 0), 2),
         "position": None if position is None else {
             "id": position.id,

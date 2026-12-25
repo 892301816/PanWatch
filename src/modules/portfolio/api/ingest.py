@@ -84,6 +84,12 @@ class ImageCommitIn(BaseModel):
     missing_rows: list[dict] = Field(default_factory=list, max_length=500)
     expected_state_hash: str = Field("", max_length=64)
     trade_date: str | None = None
+    account_summary: dict | None = Field(
+        None, description="持仓模式：截图识别的账户汇总，用于保存每日收盘快照"
+    )
+    snapshot_date: str | None = Field(
+        None, description="收盘快照日期（默认同步当天，不随变动记账日期回填）"
+    )
 
 
 def _decode_import(payload: ImportIn) -> bytes | str:
@@ -259,6 +265,8 @@ def image_commit(
                 record_trades=payload.record_trades,
                 sync_agents=payload.sync_agents, missing_rows=payload.missing_rows,
                 expected_state_hash=payload.expected_state_hash, trade_date=payload.trade_date,
+                account_summary=payload.account_summary,
+                snapshot_date=payload.snapshot_date,
             )
         except StalePreviewError as exc:
             raise HTTPException(409, str(exc)) from exc

@@ -12,7 +12,13 @@ from datetime import date
 from sqlalchemy.orm import Session
 
 from src.modules.portfolio import wealth
-from src.platform.persistence.models import Account, Position, Stock, StockAgent
+from src.platform.persistence.models import (
+    Account,
+    PortfolioDailySnapshot,
+    Position,
+    Stock,
+    StockAgent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,11 +143,68 @@ def _number(value, label: str, *, allow_zero: bool = False) -> float:
     return result
 
 
+def _save_daily_snapshot(
+    db: Session,
+    *,
+    account: Account,
+    snapshot_date: str,
+    account_summary: dict | None,
+    positions_count: int,
+    fallback_available: float | None,
+) -> PortfolioDailySnapshot:
+    """按账户+日期 upsert 收盘快照；缺失字段不覆盖已有值。"""
+    from src.modules.portfolio.screenshot_import import normalize_summary
+
+    normalized = normalize_summary(account_summary or {})
+    available = normalized.get("available")
+    if available is None and fallback_available is not None:
+        available = fallback_available
+    snapshot = (
+        db.query(PortfolioDailySnapshot)
+        .filter(
+            PortfolioDailySnapshot.account_id == account.id,
+            PortfolioDailySnapshot.snapshot_date == snapshot_date,
+        )
+        .first()
+    )
+    if snapshot is None:
+        snapshot = PortfolioDailySnapshot(
+            account_id=account.id, snapshot_date=snapshot_date, source="screenshot"
+        )
+        db.add(snapshot)
+    if normalized.get("broker"):
+        snapshot.broker = str(normalized["broker"])
+    field_map = {
+        "total_assets": "total_assets",
+        "market_value": "market_value",
+        "available_funds": "available",
+        "withdrawable": "withdrawable",
+        "floating_pnl": "floating_pnl",
+        "daily_pnl": "daily_pnl",
+        "daily_pnl_pct": "daily_pnl_pct",
+        "position_ratio": "position_ratio",
+    }
+    for column, key in field_map.items():
+        value = available if key == "available" else normalized.get(key)
+        if value is not None:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(numeric):
+                setattr(snapshot, column, round(numeric, 4))
+    snapshot.positions_count = max(0, int(positions_count))
+    snapshot.source = "screenshot"
+    db.flush()
+    return snapshot
+
+
 def apply_snapshot(
     db: Session, *, account: Account, rows: list[dict], remove_missing: bool = False,
     available_funds: float | None = None, record_trades: bool = False,
     sync_agents: bool = False, missing_rows: list[dict] | None = None,
     expected_state_hash: str = "", trade_date: str | None = None,
+    account_summary: dict | None = None, snapshot_date: str | None = None,
 ) -> dict:
     from src.modules.portfolio.screenshot_import import _annotate_positions
 
@@ -163,6 +226,17 @@ def apply_snapshot(
             raise ValueError("变动记账日期须为 YYYY-MM-DD")
         if parsed_day > date.today():
             raise ValueError("变动记账日期不能晚于今天")
+        snapshot_day = day
+        if snapshot_date:
+            try:
+                parsed_snapshot = date.fromisoformat(snapshot_date)
+            except ValueError:
+                raise ValueError("快照日期无效") from None
+            if parsed_snapshot.isoformat() != snapshot_date:
+                raise ValueError("快照日期须为 YYYY-MM-DD")
+            if parsed_snapshot > date.today():
+                raise ValueError("快照日期不能晚于今天")
+            snapshot_day = snapshot_date
         cash = None if available_funds is None else _number(available_funds, "可用资金", allow_zero=True)
         prepared, seen = [], set()
         if not rows:
@@ -189,16 +263,26 @@ def apply_snapshot(
         overrides = {row.get("symbol"): row for row in (missing_rows or [])}
         for row in missing:
             override = overrides.get(row["symbol"], {})
-            for key in ("trade_price", "price_source"):
+            for key in ("trade_price", "price_source", "trade_fee"):
                 if key in override:
                     row[key] = override[key]
         prepared += missing
-        edits = [{key: row[key] for key in ("trade_price", "price_source") if key in row} for row in prepared]
+        edits = [
+            {key: row[key] for key in ("trade_price", "price_source", "trade_fee") if key in row}
+            for row in prepared
+        ]
         _annotate_positions(db, prepared, account)
         for row, edit in zip(prepared, edits):
             row.update(edit)
             if record_trades and row.get("trade_action"):
                 row["trade_price"] = _number(row.get("trade_price"), f"{row['symbol']} 记账价格")
+                raw_fee = row.get("trade_fee")
+                fee = (
+                    0.0
+                    if raw_fee in (None, "")
+                    else _number(raw_fee, f"{row['symbol']} 记账费用", allow_zero=True)
+                )
+                row["trade_fee"] = round(fee, 2)
 
         changes = _agent_changes(db, account, prepared) if sync_agents else None
         baseline = db.query(Position).filter(Position.account_id == account.id, Position.quantity > 0).count() == 0
@@ -218,14 +302,21 @@ def apply_snapshot(
             item = {"row": index + 1, "symbol": row["symbol"], "name": row.get("name"), "status": row["status"]}
             if record_trades and delta:
                 price = row["trade_price"]
-                source = {"implied_cost": "成本差反推估算", "last_price": "现价估算", "cost": "成本价估算", "manual": "用户核对价"}.get(row.get("price_source"), "估算价")
+                fee = float(row.get("trade_fee") or 0.0)
+                price_label = {
+                    "implied_cost": "成本差反推估算",
+                    "last_price": "现价估算",
+                    "cost": "成本价估算",
+                    "manual": "用户核对价",
+                }.get(row.get("price_source"), "估算价")
                 trade = wealth.execute_trade(
                     db, account=account, stock=stock, action="buy" if delta > 0 else "sell",
                     quantity=abs(delta), price=price, trade_date=day, source="screenshot",
-                    fee_override={"gross": round(abs(delta) * price, 2), "commission": 0.0,
-                                  "stamp_duty": 0.0, "transfer_fee": 0.0, "total_fee": 0.0},
+                    fee_override={"gross": round(abs(delta) * price, 2), "commission": fee,
+                                  "stamp_duty": 0.0, "transfer_fee": 0.0, "total_fee": fee},
                     deduct_cash=not baseline, manual_cost=cost if qty else None,
-                    note=f"[截图] 持仓 {old_qty}→{qty}；{source}，费用未计，非券商逐笔成交" + ("；初次持仓建账，不回溯现金" if baseline else ""),
+                    note=f"[截图] 持仓 {old_qty}→{qty}；{price_label}，费用估算 {fee:.2f}，非券商逐笔成交" + ("；初次持仓建账，不回溯现金" if baseline else ""),
+                    is_estimated=True,
                 )
                 item["trade_id"] = trade["trade_id"]
                 result["buy_trades" if delta > 0 else "sell_trades"] += 1
@@ -260,6 +351,25 @@ def apply_snapshot(
                                 "retained": len(changes["retained"]), "warnings": changes["warnings"]}
         if cash is not None:
             account.available_funds = round(cash, 2)
+        if account_summary is not None or cash is not None:
+            positions_count = (
+                db.query(Position)
+                .filter(Position.account_id == account.id, Position.quantity > 0)
+                .count()
+            )
+            snapshot = _save_daily_snapshot(
+                db,
+                account=account,
+                snapshot_date=snapshot_day,
+                account_summary=account_summary,
+                positions_count=positions_count,
+                fallback_available=cash,
+            )
+            result["snapshot_saved"] = True
+            result["snapshot_id"] = snapshot.id
+            result["snapshot_date"] = snapshot.snapshot_date
+        else:
+            result["snapshot_saved"] = False
         db.commit()
         logger.info("截图持仓同步 account=%s buy=%s sell=%s closed=%s agents=%s", account_id,
                     result["buy_trades"], result["sell_trades"], result["closed"], result.get("agents"))

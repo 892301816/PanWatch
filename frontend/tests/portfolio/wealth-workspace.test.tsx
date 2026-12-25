@@ -5,11 +5,13 @@ import WealthPanel from '@/components/WealthPanel'
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(), dividends: vi.fn(), stocks: vi.fn(), updateStrategy: vi.fn(),
   plans: vi.fn(), updatePlan: vi.fn(), trades: vi.fn(), processDividends: vi.fn(), advice: vi.fn(),
+  tradesLedger: vi.fn(), dailyReview: vi.fn(),
 }))
 vi.mock('@panwatch/api', () => ({
   portfolioApi: {
     wealthOverview: mocks.overview, dividendRecords: mocks.dividends, updateStrategy: mocks.updateStrategy,
     dcaList: mocks.plans, dcaUpdate: mocks.updatePlan, trades: mocks.trades,
+    tradesLedger: mocks.tradesLedger, dailyReview: mocks.dailyReview,
     processDividends: mocks.processDividends, wealthAiAdvice: mocks.advice,
   },
   stocksApi: { list: mocks.stocks },
@@ -21,6 +23,27 @@ const basePlan = {
   start_date: '2026-01-15', next_run_date: '2026-11-15', enabled: true,
   executed_count: 8, total_invested: 16000, note: '',
 }
+
+const emptySummary = {
+  count: 0, buy_count: 0, sell_count: 0, buy_amount: 0, sell_amount: 0,
+  fees: 0, realized_pnl: 0, unknown_pnl_count: 0, estimated_count: 0,
+}
+
+const ledgerResponse = (
+  items: Array<Record<string, unknown>> = [],
+  extra: Record<string, unknown> = {},
+) => ({
+  items, total: items.length, limit: 20, offset: 0, has_more: false,
+  summary: {
+    ...emptySummary,
+    count: items.length,
+    buy_count: items.filter(item => ['buy', 'dca', 'reinvest'].includes(String(item.action))).length,
+    sell_count: items.filter(item => item.action === 'sell').length,
+    estimated_count: items.filter(item => item.is_estimated).length,
+  },
+  daily: [],
+  ...extra,
+})
 
 beforeEach(() => {
   mocks.overview.mockResolvedValue({
@@ -35,6 +58,8 @@ beforeEach(() => {
   mocks.stocks.mockResolvedValue([])
   mocks.plans.mockResolvedValue([])
   mocks.trades.mockResolvedValue([])
+  mocks.tradesLedger.mockResolvedValue(ledgerResponse())
+  mocks.dailyReview.mockResolvedValue({ items: [], total: 0 })
   mocks.advice.mockResolvedValue({ content: '当前账户可用资金 12345 元', generated_at: '2026-11-05T12:00:00', disclaimer: '研究参考' })
 })
 afterEach(() => { cleanup(); vi.resetAllMocks() })
@@ -63,7 +88,10 @@ describe('wealth workspace compatibility', () => {
 
     rerender(<WealthPanel mode="records" accountId={1} />)
     expect(await screen.findByRole('heading', { name: '统一账本' })).toBeTruthy()
-    expect(mocks.trades).toHaveBeenLastCalledWith({ account_id: 1, limit: 50 })
+    await waitFor(() => expect(mocks.tradesLedger).toHaveBeenLastCalledWith({
+      account_id: 1, start_date: undefined, end_date: undefined, offset: 0, limit: 20,
+    }))
+    expect(mocks.dailyReview).toHaveBeenLastCalledWith({ account_id: 1, limit: 30 })
     rerender(<WealthPanel mode="goals" />)
     expect(await screen.findByText('编辑目标')).toBeTruthy()
     expect(mocks.updateStrategy).not.toHaveBeenCalled()
@@ -91,10 +119,14 @@ describe('wealth workspace compatibility', () => {
   })
 
   it('filters both ledger sections by account and hides sensitive numbers in privacy mode', async () => {
-    mocks.trades.mockResolvedValue([
-      { id: 1, account_id: 1, name: '账户一交易', action: 'buy', quantity: 100, amount: 1234, total_fee: 5, trade_date: '2026-11-01' },
-      { id: 2, account_id: 2, name: '账户二交易', action: 'sell', quantity: 200, amount: 5678, total_fee: 6, trade_date: '2026-11-02' },
-    ])
+    const rows = [
+      { id: 1, account_id: 1, name: '账户一交易', action: 'buy', quantity: 100, price: 12.34, amount: 1234, total_fee: 5, realized_pnl: 0, trade_date: '2026-11-01', source: 'manual' },
+      { id: 2, account_id: 2, name: '账户二交易', action: 'sell', quantity: 200, price: 28.39, amount: 5678, total_fee: 6, realized_pnl: 120, trade_date: '2026-11-02', source: 'manual' },
+    ]
+    mocks.tradesLedger.mockImplementation(async (params: { account_id?: number; offset?: number }) => {
+      const items = rows.filter(row => row.account_id === params.account_id)
+      return ledgerResponse(items, { offset: params.offset ?? 0 })
+    })
     mocks.dividends.mockResolvedValue([
       { id: 1, account_id: 1, account_name: '长期配置', name: '账户一分红', amount: 300, action: 'cash', ex_date: '2026-10-01' },
       { id: 2, account_id: 2, account_name: '成长投资', name: '账户二分红', amount: 400, action: 'cash', ex_date: '2026-10-02' },
@@ -109,8 +141,132 @@ describe('wealth workspace compatibility', () => {
     rerender(<WealthPanel mode="records" accountId={2} />)
     await screen.findByText('账户二交易')
     expect(screen.queryByText('账户一交易')).toBeNull()
-    expect(mocks.trades).toHaveBeenLastCalledWith({ account_id: 2, limit: 50 })
+    await waitFor(() => expect(mocks.tradesLedger).toHaveBeenLastCalledWith({
+      account_id: 2, start_date: undefined, end_date: undefined, offset: 0, limit: 20,
+    }))
     expect(mocks.processDividends).not.toHaveBeenCalled()
+  })
+
+  it('shows daily review, estimated P&L labels, date filters and paginates the ledger', async () => {
+    const rows = [
+      {
+        id: 101, account_id: 1, stock_symbol: '600900', stock_name: '长江电力', name: '长江电力',
+        action: 'sell', quantity: 50, price: 30, amount: 1500, total_fee: 0,
+        realized_pnl: 100, is_estimated: true, trade_date: '2026-12-25', source: 'screenshot',
+        note: '[截图] 持仓 100→50；现价估算，费用估算 0.00，非券商逐笔成交',
+      },
+      {
+        id: 102, account_id: 1, stock_symbol: '600900', stock_name: '长江电力', name: '长江电力',
+        action: 'buy', quantity: 100, price: 28, amount: 2800, total_fee: 5,
+        realized_pnl: 0, is_estimated: false, trade_date: '2026-12-24', source: 'manual',
+      },
+    ]
+    const daySummary = {
+      ...emptySummary, count: 1, sell_count: 1, sell_amount: 1500,
+      realized_pnl: 100, estimated_count: 1,
+    }
+    mocks.tradesLedger.mockImplementation(async (params: { start_date?: string; end_date?: string; offset?: number }) => {
+      const filtered =
+        params.start_date && params.end_date
+          ? rows.filter(row => row.trade_date === params.start_date && row.trade_date === params.end_date)
+          : rows
+      const offset = params.offset ?? 0
+      const items = filtered.slice(offset, offset + 20)
+      return {
+        items,
+        total: filtered.length,
+        limit: 20,
+        offset,
+        has_more: offset + items.length < filtered.length,
+        summary: {
+          ...emptySummary,
+          count: filtered.length,
+          buy_count: filtered.filter(row => row.action === 'buy').length,
+          sell_count: filtered.filter(row => row.action === 'sell').length,
+          sell_amount: filtered.filter(row => row.action === 'sell').reduce((sum, row) => sum + row.amount, 0),
+          buy_amount: filtered.filter(row => row.action === 'buy').reduce((sum, row) => sum + row.amount, 0),
+          realized_pnl: filtered.filter(row => row.action === 'sell').reduce((sum, row) => sum + row.realized_pnl, 0),
+          estimated_count: filtered.filter(row => row.is_estimated).length,
+        },
+        daily: [
+          { date: '2026-12-25', ...daySummary },
+          {
+            ...emptySummary, date: '2026-12-24', count: 1, buy_count: 1,
+            buy_amount: 2800, fees: 5,
+          },
+        ],
+      }
+    })
+    mocks.dailyReview.mockResolvedValue({
+      items: [{
+        date: '2026-12-25', account_id: 1, account_name: '长期配置', has_snapshot: true,
+        snapshot: {
+          broker: '中信建设证券', total_assets: 11450.07, market_value: 2812,
+          available_funds: 8638.07, withdrawable: 5709.54, floating_pnl: -226.5,
+          daily_pnl: -58, daily_pnl_pct: -0.5, position_ratio: 24.6,
+          positions_count: 1, source: 'screenshot', updated_at: '',
+        },
+        trades: daySummary,
+      }],
+      total: 1,
+    })
+
+    render(<WealthPanel mode="records" accountId={1} />)
+    const review = await screen.findByRole('region', { name: '简版收盘复盘' })
+    expect(await within(review).findByText('¥11450.07')).toBeTruthy()
+    expect(within(review).getByText('-¥58.00（-0.50%）')).toBeTruthy()
+    expect(within(review).getAllByText('持仓截图快照').length).toBeGreaterThan(0)
+
+    const ledger = await screen.findByRole('region', { name: '交易记录' })
+    expect(await within(ledger).findByText('+100.00')).toBeTruthy()
+    expect(within(ledger).getByText('持仓截图估算')).toBeTruthy()
+    expect(within(ledger).getAllByText('+¥100.00').length).toBeGreaterThan(0)
+    expect(within(ledger).getByText(/其中持仓截图估算 1 笔/)).toBeTruthy()
+    expect(within(ledger).getByText('按日合计')).toBeTruthy()
+    expect(within(ledger).getByRole('button', { name: '查看 2026-12-25 交易' })).toBeTruthy()
+
+    fireEvent.click(within(ledger).getByRole('button', { name: '查看 2026-12-25 交易' }))
+    await waitFor(() => expect(mocks.tradesLedger).toHaveBeenLastCalledWith({
+      account_id: 1, start_date: '2026-12-25', end_date: '2026-12-25', offset: 0, limit: 20,
+    }))
+    await waitFor(() => expect(within(ledger).queryByText('2800.00')).toBeNull())
+    expect(within(ledger).getByText('+100.00')).toBeTruthy()
+  })
+
+  it('loads the next ledger page and disables out-of-range paging', async () => {
+    const pageRows = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1, account_id: 1, name: `分页标的${index + 1}`, symbol: '600900',
+      action: 'buy', quantity: 10, price: 10, amount: 100, total_fee: 1,
+      realized_pnl: 0, is_estimated: false, trade_date: '2026-12-01', source: 'manual',
+    }))
+    mocks.tradesLedger.mockImplementation(async (params: { offset?: number }) => {
+      const offset = params.offset ?? 0
+      const items = pageRows.slice(offset, offset + 20)
+      return ledgerResponse(items, {
+        total: pageRows.length, offset, has_more: offset + items.length < pageRows.length,
+        summary: {
+          ...emptySummary, count: pageRows.length, buy_count: pageRows.length,
+          buy_amount: 2500, fees: 25,
+        },
+      })
+    })
+    render(<WealthPanel mode="records" accountId={1} />)
+    const ledger = await screen.findByRole('region', { name: '交易记录' })
+    await within(ledger).findByText('分页标的1')
+    expect(within(ledger).getByText('第 1–20 条，共 25 条')).toBeTruthy()
+    expect((within(ledger).getByRole('button', { name: '上一页' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(within(ledger).getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(mocks.tradesLedger).toHaveBeenLastCalledWith({
+      account_id: 1, start_date: undefined, end_date: undefined, offset: 20, limit: 20,
+    }))
+    await within(ledger).findByText('分页标的21')
+    expect(within(ledger).getByText('第 21–25 条，共 25 条')).toBeTruthy()
+    expect((within(ledger).getByRole('button', { name: '下一页' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(within(ledger).getByRole('button', { name: '上一页' }))
+    await waitFor(() => expect(mocks.tradesLedger).toHaveBeenLastCalledWith({
+      account_id: 1, start_date: undefined, end_date: undefined, offset: 0, limit: 20,
+    }))
+    expect(await within(ledger).findByText('分页标的1')).toBeTruthy()
   })
 
   it('opens an existing due plan from focusPlanId without recording a trade', async () => {

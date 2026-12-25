@@ -327,7 +327,32 @@ async def _recognize(image_bytes: bytes, mode: str, db: Session, model_id: int |
 
 def _annotate_positions(db: Session, rows: list[dict], account: Account) -> list[dict]:
     stock_cache: dict[str, Stock | None] = {}
+
+    def finish_preview(row: dict) -> dict:
+        """保留用户编辑的估算费用；计算卖出估算盈亏。"""
+        raw_fee = row.get("trade_fee")
+        try:
+            fee = float(raw_fee) if raw_fee not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            fee = 0.0
+        if not math.isfinite(fee) or fee < 0:
+            fee = 0.0
+        row["trade_fee"] = round(fee, 2)
+        row["estimated_pnl"] = None
+        if row.get("trade_action") == "sell":
+            try:
+                price = float(row.get("trade_price"))
+                cost = float(row.get("current_cost"))
+                qty = int(row.get("trade_quantity") or 0)
+            except (TypeError, ValueError):
+                return row
+            if price > 0 and math.isfinite(cost) and qty > 0:
+                row["estimated_pnl"] = round((price - cost) * qty - fee, 2)
+        return row
+
     for row in rows:
+        if "trade_fee" not in row or row.get("trade_fee") is None:
+            row["trade_fee"] = 0.0
         symbol = str(row.get("symbol") or "")
         name = str(row.get("name") or "")
         cache_key = symbol or f"name:{name}"
@@ -344,13 +369,16 @@ def _annotate_positions(db: Session, rows: list[dict], account: Account) -> list
                 row.update(current_quantity=0, current_cost=None, delta=int(row["quantity"]),
                            trade_action="buy", trade_quantity=int(row["quantity"]),
                            trade_price=row.get("cost_price"), price_source="cost")
+                finish_preview(row)
             elif row.get("closing") or int(row.get("quantity") or 0) == 0:
                 row["symbol"] = symbol
                 row["status"] = "unchanged"
                 row["message"] = "本来就无持仓"
+                finish_preview(row)
             else:
                 row["status"] = "unresolved"
                 row["message"] = "截图没有代码，且名称无法匹配"
+                finish_preview(row)
             continue
         row["symbol"] = stock.symbol
         row["name"] = row.get("name") or stock.name
@@ -375,17 +403,17 @@ def _annotate_positions(db: Session, rows: list[dict], account: Account) -> list
             # 截图里持仓为 0：已清仓；PanWatch 有旧持仓就标记为清仓
             if position is not None:
                 old_qty = int(position.quantity or 0)
-                price = last_price or float(position.cost_price or 0)
                 row["status"] = "close"
                 row["delta"] = -old_qty
                 row["trade_action"] = "sell"
                 row["trade_quantity"] = old_qty
-                row["trade_price"] = round(price, 4) if price > 0 else None
-                row["price_source"] = "last_price" if last_price > 0 else "cost"
-                row["message"] = "截图显示已清仓"
+                row["trade_price"] = round(last_price, 4) if last_price > 0 else None
+                row["price_source"] = "last_price" if last_price > 0 else ""
+                row["message"] = "截图显示已清仓" + ("" if last_price > 0 else "，请填写卖价")
             else:
                 row["status"] = "unchanged"
                 row["message"] = "本来就无持仓"
+            finish_preview(row)
             continue
 
         if position is None or not position.quantity:
@@ -396,6 +424,7 @@ def _annotate_positions(db: Session, rows: list[dict], account: Account) -> list
             row["trade_price"] = target_cost
             row["price_source"] = "cost"
             row["message"] = "新建持仓，可按成本估算记账"
+            finish_preview(row)
             continue
 
         old_qty = int(position.quantity or 0)
@@ -418,18 +447,19 @@ def _annotate_positions(db: Session, rows: list[dict], account: Account) -> list
             row["price_source"] = source
             row["message"] = f"加仓 {delta} 股"
         elif delta < 0:
-            # 减仓价截图里只有现价，按现价估算；费用未计
-            price = last_price or old_cost
+            # 减仓价取截图现价；清仓/截图没有现价时必须由用户填写，不能拿成本价冒充实卖价
+            price = last_price if last_price > 0 else None
             row["status"] = "reduce"
             row["trade_action"] = "sell"
             row["trade_quantity"] = -delta
-            row["trade_price"] = round(price, 4) if price > 0 else None
-            row["price_source"] = "last_price" if last_price > 0 else "cost"
-            row["message"] = f"减仓 {-delta} 股"
+            row["trade_price"] = round(price, 4) if price is not None and price > 0 else None
+            row["price_source"] = "last_price" if price else ""
+            row["message"] = f"减仓 {-delta} 股" + ("" if price else "，请填写卖价")
         else:
             same_cost = abs(old_cost - target_cost) <= 0.0005
             row["status"] = "unchanged" if same_cost else "update"
             row["message"] = "" if same_cost else "仅成本变化，不生成交易"
+        finish_preview(row)
     return rows
 
 
@@ -506,6 +536,7 @@ def apply_positions(
     available_funds: float | None = None, record_trades: bool = False,
     sync_agents: bool = False, missing_rows: list[dict] | None = None,
     expected_state_hash: str = "", trade_date: str | None = None,
+    account_summary: dict | None = None, snapshot_date: str | None = None,
 ) -> dict:
     """确认预览后一次性提交持仓、流水、资金与 Agent；出错则全部回滚。"""
     from src.modules.portfolio.screenshot_sync import apply_snapshot
@@ -514,4 +545,5 @@ def apply_positions(
         available_funds=available_funds, record_trades=record_trades,
         sync_agents=sync_agents, missing_rows=missing_rows,
         expected_state_hash=expected_state_hash, trade_date=trade_date,
+        account_summary=account_summary, snapshot_date=snapshot_date,
     )

@@ -96,6 +96,30 @@ const localToday = () => {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
 }
 
+/** 持仓差额流水的估算盈亏：仅卖出可计算，需有卖价与当前持仓成本。 */
+const estimatedSellPnl = (row: ImageRow): number | null => {
+  if (row.trade_action !== 'sell') return null
+  const price = Number(row.trade_price)
+  const cost = Number(row.current_cost)
+  const quantity = Number(row.trade_quantity)
+  const fee = Number(row.trade_fee ?? 0)
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(cost) ||
+    !Number.isFinite(quantity) ||
+    quantity <= 0 ||
+    !Number.isFinite(fee) ||
+    fee < 0
+  ) {
+    return null
+  }
+  return Math.round(((price - cost) * quantity - fee) * 100) / 100
+}
+
+const signedMoney = (value: number) =>
+  `${value > 0 ? '+' : value < 0 ? '-' : ''}${Math.abs(value).toFixed(2)}`
+
 const PRICE_SOURCE: Record<string, string> = {
   implied_cost: '成本差反推估算', last_price: '现价估算', cost: '成本价估算', manual: '已手动核对',
 }
@@ -352,11 +376,13 @@ export default function SyncSection({
         missing_rows: shot.mode === 'positions' && removeMissing ? shot.missing_rows : undefined,
         expected_state_hash: shot.expected_state_hash,
         trade_date: shot.mode === 'positions' ? shotDate : undefined,
+        account_summary: shot.mode === 'positions' ? shot.account_summary : undefined,
+        snapshot_date: shot.mode === 'positions' ? localToday() : undefined,
       })
       setShotResult(result)
       const detail =
         shot.mode === 'positions'
-          ? `新建 ${result.created}，更新 ${result.updated ?? 0}，买入 ${result.buy_trades ?? 0} 笔，卖出 ${result.sell_trades ?? 0} 笔，清仓 ${result.closed ?? 0}，失败 ${result.failed ?? 0}${result.removed ? `，清理 ${result.removed}` : ''}${result.cash_updated ? '，已同步可用资金' : ''}`
+          ? `新建 ${result.created}，更新 ${result.updated ?? 0}，买入 ${result.buy_trades ?? 0} 笔，卖出 ${result.sell_trades ?? 0} 笔，清仓 ${result.closed ?? 0}，失败 ${result.failed ?? 0}${result.removed ? `，清理 ${result.removed}` : ''}${result.cash_updated ? '，已同步可用资金' : ''}${result.snapshot_saved ? '，已保存收盘快照' : ''}`
           : `新增 ${result.created}，重复 ${result.duplicate ?? 0}，失败 ${result.failed ?? 0}`
       toast(`同步完成：${detail}`, 'success')
       setShot(null)
@@ -898,8 +924,9 @@ export default function SyncSection({
                 </label>}
               </fieldset>
             )}
+            {shot.mode === 'positions' && <p className="mt-1 text-[10px] text-muted-foreground">收盘快照按同步当天保存；变动记账日期仅影响估算流水的成交日期。</p>}
             {shot.mode === 'positions' && <div className="mt-2 space-y-1 text-[11px] text-muted-foreground">
-              {recordTrades && <p>持仓差额只生成一笔估算买卖，无法还原期间的逐笔成交。请核对价格与日期；账户首次建账按成本估算，不回溯现金，费用未计。需要真实成交请用“成交截图”。</p>}
+              {recordTrades && <p><span className="font-medium text-amber-600">估算流水：</span>持仓差额只生成一笔估算买卖，无法还原期间的逐笔成交。卖价默认取截图现价，截图未提供时必须手动填写；费用可逐笔修改，盈亏按“（卖价－原持仓成本）× 数量－费用”估算，并标注为「持仓截图估算」，不代表券商实际成交与盈亏。需要真实成交请用“成交截图”。</p>}
               {!removeMissing && !!shot.missing_rows?.length && <p>另有 {shot.missing_rows.length} 只原持仓未出现在截图中，当前保留。整张换仓截图请勾选上方“清仓截图中未出现的持仓”。</p>}
               {syncAgents && agentPlan && <div role="region" aria-label="Agent 同步预览" className="rounded border border-border bg-background p-2">
                 <p className="font-medium text-foreground">Agent 同步预览：新绑定 {agentPlan.attach.length}，解除 {agentPlan.detach.length}，保留 {agentPlan.retained.length}</p>
@@ -920,7 +947,9 @@ export default function SyncSection({
                       <th className="px-2 py-1 text-right font-normal">当前→截图</th>
                       <th className="px-2 py-1 text-right font-normal">变动</th>
                       <th className="px-2 py-1 text-right font-normal">成本/现价</th>
-                      <th className="px-2 py-1 text-right font-normal">推算价（可改）</th>
+                      <th className="px-2 py-1 text-right font-normal">卖价/推算价（可改）</th>
+                      <th className="px-2 py-1 text-right font-normal">费用（可改）</th>
+                      <th className="px-2 py-1 text-right font-normal">估算盈亏</th>
                       <th className="px-2 py-1 text-left font-normal">状态</th>
                     </tr>
                   ) : (
@@ -985,7 +1014,56 @@ export default function SyncSection({
                           ) : (
                             <span className="text-muted-foreground">--</span>
                           )}
-                          {row.trade_action && <div className="text-[10px] text-muted-foreground">{PRICE_SOURCE[row.price_source || ''] || '估算价'}</div>}
+                          {row.trade_action && (
+                            <div className="text-[10px] text-muted-foreground">
+                              {PRICE_SOURCE[row.price_source || ''] || (row.trade_price ? '估算价' : '待核对卖价')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-2 py-0.5 text-right">
+                          {row.trade_action ? (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              aria-label={`${row.name || row.symbol}记账费用`}
+                              disabled={shotBusy}
+                              value={row.trade_fee ?? 0}
+                              onChange={(e) => {
+                                const next = Number(e.target.value)
+                                updateShotRow(index, {
+                                  trade_fee: Number.isFinite(next) && next >= 0 ? next : 0,
+                                })
+                              }}
+                              className="w-16 rounded border border-border bg-background px-1 py-0.5 text-right text-[11px]"
+                            />
+                          ) : (
+                            <span className="text-muted-foreground">--</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-0.5 text-right">
+                          {row.trade_action === 'sell' ? (
+                            estimatedSellPnl(row) == null ? (
+                              <span className="text-[10px] text-amber-600">
+                                {row.trade_price ? '成本未知' : '需填卖价'}
+                              </span>
+                            ) : (
+                              <span className="whitespace-nowrap">
+                                <span
+                                  className={`font-mono ${
+                                    estimatedSellPnl(row)! >= 0 ? 'text-stock-up' : 'text-stock-down'
+                                  }`}
+                                >
+                                  {signedMoney(estimatedSellPnl(row)!)}
+                                </span>
+                                <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-600">
+                                  估算
+                                </span>
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-muted-foreground">--</span>
+                          )}
                         </td>
                         <td className="px-2 py-0.5">
                           <span
@@ -1028,7 +1106,7 @@ export default function SyncSection({
         {shotResult && (
           <div className="mt-2 rounded border border-border/60 bg-muted/20 p-2 text-[11px]">
             {shotResult.mode === 'positions'
-              ? `持仓同步完成：新建 ${shotResult.created}，更新 ${shotResult.updated ?? 0}，买入流水 ${shotResult.buy_trades ?? 0} 笔，卖出流水 ${shotResult.sell_trades ?? 0} 笔，清仓 ${shotResult.closed ?? 0}，失败 ${shotResult.failed ?? 0}${shotResult.removed ? `，清理 ${shotResult.removed}` : ''}。`
+              ? `持仓同步完成：新建 ${shotResult.created}，更新 ${shotResult.updated ?? 0}，买入流水 ${shotResult.buy_trades ?? 0} 笔，卖出流水 ${shotResult.sell_trades ?? 0} 笔，清仓 ${shotResult.closed ?? 0}，失败 ${shotResult.failed ?? 0}${shotResult.removed ? `，清理 ${shotResult.removed}` : ''}${shotResult.snapshot_saved ? '，已保存当日收盘快照' : ''}。`
               : `成交同步完成：新增 ${shotResult.created}，重复 ${shotResult.duplicate ?? 0}，失败 ${shotResult.failed ?? 0}。`}
             {shotResult.mode === 'positions' && shotResult.cash_updated ? ' 可用资金已更新。' : ''}
             {shotResult.agents && <p>Agent：新绑定 {shotResult.agents.attached}，解除 {shotResult.agents.detached}，保留 {shotResult.agents.retained}。{shotResult.agents.warnings.join('；')}</p>}

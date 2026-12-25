@@ -2798,6 +2798,71 @@ CREATE TABLE market_review_reports (
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_market_review_trade_date ON market_review_reports(trade_date)"))
 
 
+def _m149_trade_ledger_review(conn: Connection) -> None:
+    """交易账本补估算标记与每日账户快照。"""
+    _add_column_if_missing(
+        conn,
+        "trade_records",
+        "is_estimated",
+        "ALTER TABLE trade_records ADD COLUMN is_estimated INTEGER NOT NULL DEFAULT 0",
+    )
+    if _has_table(conn, "trade_records"):
+        # 旧版持仓截图生成的流水备注以“[截图]”开头且注明费用未计；标记为估算。
+        conn.execute(
+            text(
+                """
+UPDATE trade_records
+SET is_estimated = 1
+WHERE source = 'screenshot'
+  AND (note LIKE '%[截图]%' OR note LIKE '%费用未计%')
+"""
+            )
+        )
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS portfolio_daily_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  snapshot_date TEXT NOT NULL DEFAULT '',
+  broker TEXT NOT NULL DEFAULT '',
+  total_assets FLOAT,
+  market_value FLOAT,
+  available_funds FLOAT,
+  withdrawable FLOAT,
+  floating_pnl FLOAT,
+  daily_pnl FLOAT,
+  daily_pnl_pct FLOAT,
+  position_ratio FLOAT,
+  positions_count INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'screenshot',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_portfolio_daily_account_date UNIQUE(account_id, snapshot_date)
+)
+"""
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_portfolio_daily_snapshot_date "
+            "ON portfolio_daily_snapshots(snapshot_date)"
+        )
+    )
+    if _has_table(conn, "trade_records"):
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_trade_account_date "
+                "ON trade_records(account_id, trade_date)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_trade_date ON trade_records(trade_date)"
+            )
+        )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2847,6 +2912,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(146, "stock_names", _m146_stock_names),
     Migration(147, "theme_strength_snapshots", _m147_theme_strength_snapshots),
     Migration(148, "market_review_reports", _m148_market_review_reports),
+    Migration(149, "trade_ledger_review", _m149_trade_ledger_review),
 )
 
 

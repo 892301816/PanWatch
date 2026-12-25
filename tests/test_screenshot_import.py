@@ -14,7 +14,14 @@ from sqlalchemy.pool import StaticPool
 import src.platform.persistence.models  # noqa: F401
 from src.modules.portfolio import screenshot_import as shot
 from src.platform.persistence.database import Base
-from src.platform.persistence.models import Account, Position, Stock, StockAgent, TradeRecord
+from src.platform.persistence.models import (
+    Account,
+    PortfolioDailySnapshot,
+    Position,
+    Stock,
+    StockAgent,
+    TradeRecord,
+)
 
 # 1x1 透明 PNG，仅用于验证 base64 解码链路
 TINY_PNG = base64.b64decode(
@@ -185,6 +192,9 @@ def test_apply_positions_syncs_available_funds(book):
     assert result["cash_updated"] is True
     db.refresh(account)
     assert account.available_funds == 8638.07
+    snapshot = db.query(PortfolioDailySnapshot).one()
+    assert snapshot.available_funds == 8638.07
+    assert snapshot.positions_count == 1
 
 
 def _mock_recognize(monkeypatch, payload: dict):
@@ -275,6 +285,11 @@ def test_image_api_preview_and_commit_positions(book, monkeypatch):
             mode="positions",
             rows=preview["rows"],
             account_id=account.id,
+            account_summary={
+                "broker": "东吴证券", "total_assets": 12000.0,
+                "available": 5000.0, "daily_pnl": 88.0,
+            },
+            trade_date="2026-12-25",
         ),
         db=db,
         _auth=None,
@@ -285,6 +300,10 @@ def test_image_api_preview_and_commit_positions(book, monkeypatch):
     assert len(positions) == 2
     # 持仓快照不写交易流水
     assert db.query(TradeRecord).count() == 0
+    snapshot = db.query(PortfolioDailySnapshot).filter_by(account_id=account.id).one()
+    assert snapshot.snapshot_date == "2026-12-25"
+    assert snapshot.total_assets == 12000.0 and snapshot.available_funds == 5000.0
+    assert snapshot.daily_pnl == 88.0 and snapshot.positions_count == 2
 
 
 def test_image_api_commit_trades(book, monkeypatch):
@@ -380,6 +399,7 @@ def test_apply_positions_record_trades_buy(book):
     trade = db.query(TradeRecord).first()
     assert trade is not None
     assert trade.source == "screenshot"
+    assert trade.is_estimated is True
     assert trade.action == "buy" and trade.quantity == 100 and trade.price == 32.0
 
 
@@ -398,6 +418,7 @@ def test_apply_positions_record_trades_sell(book):
     trade = db.query(TradeRecord).first()
     assert trade.action == "sell" and trade.quantity == 50 and trade.price == 30.0
     assert abs(trade.realized_pnl - 100.0) <= 0.01
+    assert trade.is_estimated is True
 
 
 def test_apply_positions_record_trades_close(book):
@@ -553,8 +574,13 @@ def test_failure_after_first_trade_rolls_back_entire_snapshot(book, monkeypatch)
         return original(*args, **kwargs)
     monkeypatch.setattr(wealth, "execute_trade", execute)
     with pytest.raises(RuntimeError, match="第二笔失败"):
-        shot.apply_positions(db, account=account, rows=_replacement(), remove_missing=True, record_trades=True)
+        shot.apply_positions(
+            db, account=account, rows=_replacement(), remove_missing=True, record_trades=True,
+            missing_rows=[{"symbol": _old.symbol, "trade_price": 29, "price_source": "manual"}],
+            account_summary={"total_assets": 11450.07},
+        )
     assert db.query(TradeRecord).count() == 0
+    assert db.query(PortfolioDailySnapshot).count() == 0
     assert db.query(Position).one().quantity == 100
     assert db.query(Stock).count() == 1 and account.available_funds == 50000
 
@@ -583,7 +609,9 @@ def test_missing_holdings_preview_includes_estimate_and_agent_plan(book, monkeyp
     assert preview["rows"][0]["trade_action"] == "buy"
     missing = preview["missing_rows"][0]
     assert missing["symbol"] == old.symbol and missing["trade_action"] == "sell"
-    assert missing["price_source"] == "cost" and missing["trade_price"] == 28
+    # 清仓/截图未出现的持仓不能拿旧成本冒充卖价，必须由用户在预览中填写
+    assert missing["price_source"] == "" and missing["trade_price"] is None
+    assert missing["trade_fee"] == 0.0 and missing["estimated_pnl"] is None
     assert preview["agent_plan"]["detach"] == []
     assert preview["agent_plan_full"]["detach"][0]["symbol"] == old.symbol
     assert len(preview["expected_state_hash"]) == 64
@@ -608,3 +636,115 @@ def test_invalid_rows_cannot_clear_other_holdings(book, patch):
     with pytest.raises(ValueError):
         shot.apply_positions(db, account=account, rows=rows, remove_missing=True, record_trades=True)
     assert db.query(Position).one().quantity == 100
+
+
+def test_position_preview_estimated_pnl_uses_edited_price_and_fee(book):
+    db, account, _stock = book
+    rows = shot.normalize_holdings(
+        [{"symbol": "600900", "name": "长江电力", "quantity": 50, "cost_price": 28.0,
+          "last_price": 30.0}]
+    )
+    annotated = shot._annotate_positions(db, rows, account)
+    assert annotated[0]["trade_fee"] == 0.0
+    assert annotated[0]["estimated_pnl"] == 100.0
+
+    # 用户在预览中把卖价改为 31、费用改为 5：按（卖价-原成本）*数量-费用 估算
+    result = shot.apply_positions(
+        db, account=account, rows=[
+            {**annotated[0], "trade_price": 31.0, "trade_fee": 5.0, "price_source": "manual"}
+        ],
+        record_trades=True, trade_date="2026-12-25",
+    )
+    assert result["sell_trades"] == 1
+    trade = db.query(TradeRecord).one()
+    assert trade.is_estimated is True
+    assert trade.price == 31.0 and trade.total_fee == 5.0 and trade.commission == 5.0
+    assert trade.realized_pnl == pytest.approx((31.0 - 28.0) * 50 - 5.0, abs=0.01)
+    position = db.query(Position).one()
+    assert position.quantity == 50 and position.cost_price == 28.0
+
+
+def test_clearing_position_requires_editable_sell_price(book):
+    db, account, _stock = book
+    # 600900 在截图中消失且用户没有填写卖价：不能拿旧成本冒充实卖价，也不得部分写入
+    with pytest.raises(ValueError, match="记账价格"):
+        shot.apply_positions(
+            db, account=account, rows=_replacement(), remove_missing=True,
+            record_trades=True,
+        )
+    assert db.query(TradeRecord).count() == 0
+    assert db.query(Position).one().quantity == 100
+
+    filled = shot.apply_positions(
+        db, account=account, rows=_replacement(), remove_missing=True, record_trades=True,
+        missing_rows=[{"symbol": "600900", "trade_price": 29.0, "trade_fee": 3.5,
+                       "price_source": "manual"}],
+        trade_date="2026-12-25",
+    )
+    assert filled["sell_trades"] == 1
+    sell = db.query(TradeRecord).filter(TradeRecord.action == "sell").one()
+    assert sell.is_estimated is True
+    assert sell.price == 29.0 and sell.total_fee == 3.5
+    assert sell.realized_pnl == pytest.approx((29.0 - 28.0) * 100 - 3.5, abs=0.01)
+
+
+def test_screenshot_sync_saves_and_upserts_daily_snapshot(book):
+    db, account, _stock = book
+    rows = shot.normalize_holdings(
+        [{"symbol": "600900", "name": "长江电力", "quantity": 100, "cost_price": 28.0}]
+    )
+    summary = {
+        "broker": "东吴证券", "total_assets": 11450.07, "market_value": 2812.0,
+        "available": 8638.07, "withdrawable": 5709.54, "floating_pnl": -226.5,
+        "daily_pnl": -58.0, "daily_pnl_pct": -0.5, "position_ratio": 24.6,
+    }
+    result = shot.apply_positions(
+        db, account=account, rows=rows, account_summary=summary,
+        available_funds=8638.07, trade_date="2026-12-25",
+    )
+    assert result["snapshot_saved"] is True
+    assert result["snapshot_date"] == "2026-12-25"
+    snapshot = db.query(PortfolioDailySnapshot).one()
+    assert snapshot.snapshot_date == "2026-12-25"
+    assert snapshot.total_assets == 11450.07 and snapshot.market_value == 2812.0
+    assert snapshot.available_funds == 8638.07 and snapshot.daily_pnl == -58.0
+    assert snapshot.daily_pnl_pct == -0.5 and snapshot.position_ratio == 24.6
+    assert snapshot.positions_count == 1 and snapshot.broker == "东吴证券"
+
+    # 同日再次同步：更新非空字段，不清空本次截图未识别出的旧字段
+    second = shot.apply_positions(
+        db, account=account, rows=rows, account_summary={
+            "total_assets": 11600.0, "daily_pnl": 91.93,
+        },
+        trade_date="2026-12-25",
+    )
+    assert second["snapshot_id"] == result["snapshot_id"]
+    db.refresh(snapshot)
+    assert db.query(PortfolioDailySnapshot).count() == 1
+    assert snapshot.total_assets == 11600.0 and snapshot.daily_pnl == 91.93
+    assert snapshot.market_value == 2812.0 and snapshot.broker == "东吴证券"
+    assert snapshot.available_funds == 8638.07
+
+
+def test_snapshot_date_is_independent_from_backdated_trade_date(book):
+    db, account, _stock = book
+    rows = shot.normalize_holdings(
+        [{"symbol": "600900", "name": "长江电力", "quantity": 50, "cost_price": 28.0,
+          "last_price": 30.0}]
+    )
+    result = shot.apply_positions(
+        db, account=account, rows=rows, record_trades=True,
+        trade_date="2026-12-01", snapshot_date="2026-12-25",
+        account_summary={"total_assets": 11450.07},
+    )
+    assert result["snapshot_saved"] is True and result["snapshot_date"] == "2026-12-25"
+    save_trade = db.query(TradeRecord).one()
+    assert save_trade.trade_date == "2026-12-01" and save_trade.is_estimated is True
+    snapshot = db.query(PortfolioDailySnapshot).one()
+    assert snapshot.snapshot_date == "2026-12-25" and snapshot.total_assets == 11450.07
+
+    with pytest.raises(ValueError, match="快照日期"):
+        shot.apply_positions(
+            db, account=account, rows=rows, account_summary={"total_assets": 1},
+            snapshot_date="2026-13-40",
+        )

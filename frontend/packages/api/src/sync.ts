@@ -124,6 +124,8 @@ export interface ImageRow {
   trade_quantity?: number
   trade_price?: number | null
   price_source?: 'implied_cost' | 'last_price' | 'cost' | '' | string
+  trade_fee?: number | null
+  estimated_pnl?: number | null
   /** 成交模式 */
   action?: 'buy' | 'sell' | null
   price?: number
@@ -179,6 +181,9 @@ export interface ImageCommitResult {
   failed?: number
   removed?: number
   cash_updated?: boolean
+  snapshot_saved?: boolean
+  snapshot_id?: number
+  snapshot_date?: string
   agents?: { attached: number; detached: number; retained: number; warnings: string[] }
   results?: Array<{
     row?: number
@@ -266,6 +271,8 @@ export const syncApi = {
     missing_rows?: ImageRow[]
     expected_state_hash?: string
     trade_date?: string
+    account_summary?: ImageAccountSummary
+    snapshot_date?: string
   }) =>
     fetchAPI<ImageCommitResult>('/portfolio/trades/import/image/commit', {
       method: 'POST',

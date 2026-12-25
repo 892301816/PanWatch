@@ -16,6 +16,7 @@ from src.platform.persistence.models import (
     DcaPlan,
     DividendEvent,
     DividendLedger,
+    PortfolioDailySnapshot,
     Stock,
     TradeRecord,
 )
@@ -116,12 +117,97 @@ def _trade_payload(t: TradeRecord) -> dict:
         "transfer_fee": t.transfer_fee,
         "total_fee": t.total_fee,
         "realized_pnl": t.realized_pnl,
+        "is_estimated": bool(t.is_estimated),
         "cash_change": t.cash_change,
         "trade_date": t.trade_date,
         "note": t.note,
         "source": t.source,
         "created_at": t.created_at.isoformat() if t.created_at else "",
     }
+
+
+def _parse_date_param(value: str | None, label: str) -> str | None:
+    if value is None or not str(value).strip():
+        return None
+    text = str(value).strip()
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        raise HTTPException(400, f"{label}格式应为 YYYY-MM-DD") from None
+    return parsed.isoformat()
+
+
+def _filtered_trade_query(
+    db: Session,
+    *,
+    account_id: int | None,
+    action: str | None,
+    start_date: str | None,
+    end_date: str | None,
+    source: str | None = None,
+):
+    start = _parse_date_param(start_date, "开始日期")
+    end = _parse_date_param(end_date, "结束日期")
+    if start and end and start > end:
+        raise HTTPException(400, "开始日期不能晚于结束日期")
+    query = db.query(TradeRecord)
+    if account_id is not None:
+        query = query.filter(TradeRecord.account_id == account_id)
+    if action:
+        query = query.filter(TradeRecord.action == action)
+    if source:
+        query = query.filter(TradeRecord.source == source)
+    if start:
+        query = query.filter(TradeRecord.trade_date >= start)
+    if end:
+        query = query.filter(TradeRecord.trade_date <= end)
+    return query
+
+
+def _empty_trade_summary() -> dict:
+    return {
+        "count": 0,
+        "buy_count": 0,
+        "sell_count": 0,
+        "buy_amount": 0.0,
+        "sell_amount": 0.0,
+        "fees": 0.0,
+        "realized_pnl": 0.0,
+        "unknown_pnl_count": 0,
+        "estimated_count": 0,
+    }
+
+
+def _accumulate_trade_summary(summary: dict, record: TradeRecord) -> None:
+    summary["count"] += 1
+    if record.action in ("buy", "dca", "reinvest"):
+        summary["buy_count"] += 1
+        summary["buy_amount"] += float(record.amount or 0)
+    elif record.action == "sell":
+        summary["sell_count"] += 1
+        summary["sell_amount"] += float(record.amount or 0)
+    summary["fees"] += float(record.total_fee or 0)
+    if record.action == "sell":
+        if record.realized_pnl is None:
+            summary["unknown_pnl_count"] += 1
+        else:
+            summary["realized_pnl"] += float(record.realized_pnl or 0)
+    if record.is_estimated:
+        summary["estimated_count"] += 1
+
+
+def _round_trade_summary(summary: dict) -> dict:
+    out = dict(summary)
+    for key in ("buy_amount", "sell_amount", "fees", "realized_pnl"):
+        out[key] = round(float(out[key] or 0), 2)
+    return out
+
+
+def _summarize_trade_rows(rows: list[TradeRecord]) -> dict:
+    summary = _empty_trade_summary()
+    for record in rows:
+        _accumulate_trade_summary(summary, record)
+    return _round_trade_summary(summary)
 
 
 def _dca_payload(plan: DcaPlan, account: Account | None, stock: Stock | None) -> dict:
@@ -246,18 +332,144 @@ def create_trade(data: TradeIn, db: Session = Depends(get_db)):
 def list_trades(
     account_id: int | None = None,
     action: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    offset: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    q = db.query(TradeRecord)
-    if account_id:
-        q = q.filter(TradeRecord.account_id == account_id)
-    if action:
-        q = q.filter(TradeRecord.action == action)
-    rows = q.order_by(TradeRecord.trade_date.desc(), TradeRecord.id.desc()).limit(
-        max(1, min(limit, 500))
-    ).all()
+    q = _filtered_trade_query(
+        db, account_id=account_id, action=action, start_date=start_date, end_date=end_date
+    )
+    safe_offset = max(0, int(offset or 0))
+    rows = (
+        q.order_by(TradeRecord.trade_date.desc(), TradeRecord.id.desc())
+        .offset(safe_offset)
+        .limit(max(1, min(int(limit or 100), 500)))
+        .all()
+    )
     return [_trade_payload(r) for r in rows]
+
+
+@router.get("/portfolio/trades/ledger")
+def trade_ledger(
+    account_id: int | None = None,
+    action: str | None = None,
+    source: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    offset: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+):
+    """交易账本：日期/账户/操作筛选、分页、区间汇总与逐日合计。"""
+    q = _filtered_trade_query(
+        db,
+        account_id=account_id,
+        action=action,
+        source=source,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    rows = q.order_by(TradeRecord.trade_date.desc(), TradeRecord.id.desc()).all()
+    safe_limit = max(1, min(int(limit or 20), 200))
+    safe_offset = max(0, int(offset or 0))
+    items = rows[safe_offset:safe_offset + safe_limit]
+    daily_groups: dict[str, dict] = {}
+    for record in rows:
+        day = record.trade_date or ""
+        bucket = daily_groups.get(day)
+        if bucket is None:
+            bucket = _empty_trade_summary()
+            daily_groups[day] = bucket
+        _accumulate_trade_summary(bucket, record)
+    daily = [
+        {"date": day, **_round_trade_summary(bucket)}
+        for day, bucket in sorted(daily_groups.items(), key=lambda item: item[0], reverse=True)
+    ]
+    return {
+        "items": [_trade_payload(record) for record in items],
+        "total": len(rows),
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": safe_offset + len(items) < len(rows),
+        "summary": _summarize_trade_rows(rows),
+        "daily": daily,
+    }
+
+
+@router.get("/portfolio/review/daily")
+def daily_review(
+    account_id: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 30,
+    db: Session = Depends(get_db),
+):
+    """简版收盘复盘：每日账户快照 + 当日交易合计，按日期/账户归并。"""
+    start = _parse_date_param(start_date, "开始日期")
+    end = _parse_date_param(end_date, "结束日期")
+    if start and end and start > end:
+        raise HTTPException(400, "开始日期不能晚于结束日期")
+    snapshot_query = db.query(PortfolioDailySnapshot)
+    trade_query = db.query(TradeRecord)
+    if account_id is not None:
+        snapshot_query = snapshot_query.filter(PortfolioDailySnapshot.account_id == account_id)
+        trade_query = trade_query.filter(TradeRecord.account_id == account_id)
+    if start:
+        snapshot_query = snapshot_query.filter(PortfolioDailySnapshot.snapshot_date >= start)
+        trade_query = trade_query.filter(TradeRecord.trade_date >= start)
+    if end:
+        snapshot_query = snapshot_query.filter(PortfolioDailySnapshot.snapshot_date <= end)
+        trade_query = trade_query.filter(TradeRecord.trade_date <= end)
+    snapshots = snapshot_query.all()
+    trades = trade_query.order_by(TradeRecord.trade_date.desc(), TradeRecord.id.desc()).all()
+    snapshots_by_key = {(row.snapshot_date, row.account_id): row for row in snapshots}
+    trade_groups: dict[tuple[str, int], dict] = {}
+    for record in trades:
+        key = (record.trade_date or "", record.account_id)
+        bucket = trade_groups.get(key)
+        if bucket is None:
+            bucket = _empty_trade_summary()
+            trade_groups[key] = bucket
+        _accumulate_trade_summary(bucket, record)
+    keys = sorted(set(snapshots_by_key) | set(trade_groups))
+    keys.sort(key=lambda key: key[1])
+    keys.sort(key=lambda key: key[0], reverse=True)
+    safe_limit = max(1, min(int(limit or 30), 100))
+    account_names = {account.id: account.name for account in db.query(Account).all()}
+    items = []
+    for day, account in keys[:safe_limit]:
+        snapshot = snapshots_by_key.get((day, account))
+        trades_summary = _round_trade_summary(trade_groups.get((day, account), _empty_trade_summary()))
+        items.append(
+            {
+                "date": day,
+                "account_id": account,
+                "account_name": account_names.get(account, f"账户 {account}"),
+                "has_snapshot": snapshot is not None,
+                "snapshot": None
+                if snapshot is None
+                else {
+                    "broker": snapshot.broker or "",
+                    "total_assets": snapshot.total_assets,
+                    "market_value": snapshot.market_value,
+                    "available_funds": snapshot.available_funds,
+                    "withdrawable": snapshot.withdrawable,
+                    "floating_pnl": snapshot.floating_pnl,
+                    "daily_pnl": snapshot.daily_pnl,
+                    "daily_pnl_pct": snapshot.daily_pnl_pct,
+                    "position_ratio": snapshot.position_ratio,
+                    "positions_count": int(snapshot.positions_count or 0),
+                    "source": snapshot.source or "screenshot",
+                    "updated_at": snapshot.updated_at.isoformat()
+                    if snapshot.updated_at
+                    else "",
+                },
+                "trades": trades_summary,
+            }
+        )
+    return {"items": items, "total": len(keys)}
 
 
 # ── 定投 ────────────────────────────────────────────────────────────────

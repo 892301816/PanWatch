@@ -1778,6 +1778,8 @@ class TradeRecord(Base):
     __tablename__ = "trade_records"
     __table_args__ = (
         Index("ix_trade_external", "account_id", "external_id"),
+        Index("ix_trade_account_date", "account_id", "trade_date"),
+        Index("ix_trade_date", "trade_date"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -1798,7 +1800,10 @@ class TradeRecord(Base):
     stamp_duty = Column(Float, default=0)
     transfer_fee = Column(Float, default=0)
     total_fee = Column(Float, default=0)
-    realized_pnl = Column(Float, default=0)
+    # 卖出已实现盈亏；None 表示卖价或成本缺失、尚不能确认
+    realized_pnl = Column(Float, nullable=True, default=None)
+    # 持仓截图差额生成的流水：成交价/费用为估算值，不等同于券商逐笔成交
+    is_estimated = Column(Boolean, default=False)
     cash_change = Column(Float, default=0)
     trade_date = Column(String, default="")  # YYYY-MM-DD
     note = Column(String, default="")
@@ -1806,6 +1811,35 @@ class TradeRecord(Base):
     # 外部成交编号（券商交割单/短信），用于幂等去重；手工记账为空
     external_id = Column(String, default="")
     created_at = Column(DateTime, server_default=func.now())
+
+
+class PortfolioDailySnapshot(Base):
+    """账户每日收盘快照：来自持仓截图识别出的账户汇总，同一账户同一天保留最新一份。"""
+
+    __tablename__ = "portfolio_daily_snapshots"
+    __table_args__ = (
+        UniqueConstraint("account_id", "snapshot_date", name="uq_portfolio_daily_account_date"),
+        Index("ix_portfolio_daily_snapshot_date", "snapshot_date"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    snapshot_date = Column(String, default="")  # YYYY-MM-DD
+    broker = Column(String, default="")
+    total_assets = Column(Float, nullable=True)
+    market_value = Column(Float, nullable=True)
+    available_funds = Column(Float, nullable=True)
+    withdrawable = Column(Float, nullable=True)
+    floating_pnl = Column(Float, nullable=True)
+    daily_pnl = Column(Float, nullable=True)
+    daily_pnl_pct = Column(Float, nullable=True)
+    position_ratio = Column(Float, nullable=True)
+    positions_count = Column(Integer, default=0)
+    source = Column(String, default="screenshot")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class DcaPlan(Base):

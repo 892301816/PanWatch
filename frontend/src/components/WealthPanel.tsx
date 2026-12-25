@@ -3,9 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   portfolioApi,
   stocksApi,
+  type DailyReviewResponse,
   type DividendRecord,
   type DcaPlan,
   type StockItem,
+  type TradeLedgerResponse,
   type TradeRecord,
   type WealthAccount,
   type WealthGoals,
@@ -30,6 +32,52 @@ const ACTION_CLASS: Record<string, string> = {
   dca: 'bg-blue-500/10 text-blue-600',
   dividend: 'bg-amber-500/10 text-amber-600',
   reinvest: 'bg-emerald-500/10 text-emerald-600',
+}
+
+const LEDGER_PAGE_SIZE = 20
+
+const localDay = (day: Date) =>
+  `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`
+
+const signedMoney = (value: number | null | undefined) =>
+  value == null || Number.isNaN(value)
+    ? '--'
+    : `${value > 0 ? '+' : value < 0 ? '-' : ''}¥${Math.abs(value).toFixed(2)}`
+
+const pnlTone = (value: number | null | undefined) =>
+  value == null || value === 0
+    ? 'text-muted-foreground'
+    : value > 0
+      ? 'text-stock-up'
+      : 'text-stock-down'
+
+const sourceDisplay = (row: TradeRecord): { label: string; className: string } => {
+  if (row.is_estimated) {
+    return { label: '持仓截图估算', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400' }
+  }
+  const labels: Record<string, string> = {
+    manual: '手工记账',
+    screenshot: '成交截图',
+    import: '交割单导入',
+    sms: '短信同步',
+    notification: '通知同步',
+    assistant: '助手记账',
+    dca: '定投计划',
+    position_create: '新建持仓',
+    dividend_auto: '分红入账',
+  }
+  const tones: Record<string, string> = {
+    manual: 'bg-muted text-muted-foreground',
+    screenshot: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+    import: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+    assistant: 'bg-primary/10 text-primary',
+    dca: 'bg-blue-500/10 text-blue-600 dark:text-blue-300',
+    position_create: 'bg-muted text-muted-foreground',
+  }
+  return {
+    label: labels[row.source] || row.source || '未知来源',
+    className: tones[row.source] || 'bg-muted text-muted-foreground',
+  }
 }
 
 const STRATEGY_LABEL: Record<string, string> = {
@@ -65,11 +113,25 @@ export default function WealthPanel({
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [allPlans, setAllPlans] = useState<DcaPlan[]>([])
-  const [ledgerTrades, setLedgerTrades] = useState<TradeRecord[]>([])
+  const [ledger, setLedger] = useState<TradeLedgerResponse | null>(null)
+  const [ledgerBusy, setLedgerBusy] = useState(false)
+  const [ledgerError, setLedgerError] = useState('')
+  const [ledgerStart, setLedgerStart] = useState('')
+  const [ledgerEnd, setLedgerEnd] = useState('')
+  const [ledgerOffset, setLedgerOffset] = useState(0)
+  const [dailyReview, setDailyReview] = useState<DailyReviewResponse | null>(null)
+  const [reviewError, setReviewError] = useState('')
+  const [reviewShowAll, setReviewShowAll] = useState(false)
   const [planFilter, setPlanFilter] = useState<'all' | 'active' | 'paused'>('all')
   const sequence = useRef(0)
+  const ledgerSequence = useRef(0)
+  const reviewSequence = useRef(0)
   const handledFocus = useRef<number | null>(null)
   const displayMoney = (value: number | null | undefined) => privateMode ? '••••' : money(value)
+  const displaySignedMoney = (value: number | null | undefined) =>
+    privateMode ? '••••' : signedMoney(value)
+  const displayNumber = (value: number | null | undefined, digits = 2) =>
+    privateMode ? '••••' : value == null || Number.isNaN(value) ? '--' : value.toFixed(digits)
   const tab = mode
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState('')
@@ -113,11 +175,10 @@ export default function WealthPanel({
     setLoading(true)
     setLoadError('')
     try {
-      const [overview, nextPlans, nextStocks, nextTrades, nextDividends] = await Promise.all([
+      const [overview, nextPlans, nextStocks, nextDividends] = await Promise.all([
         portfolioApi.wealthOverview(),
         mode === 'dca' ? portfolioApi.dcaList(accountId ?? undefined) : Promise.resolve([]),
         mode === 'dca' ? stocksApi.list() : Promise.resolve([]),
-        mode === 'records' ? portfolioApi.trades({ account_id: accountId ?? undefined, limit: 50 }) : Promise.resolve([]),
         mode === 'records' ? portfolioApi.dividendRecords(80) : Promise.resolve([]),
       ])
       if (request !== sequence.current) return
@@ -125,7 +186,6 @@ export default function WealthPanel({
       setGoals(overview.goals)
       setAllPlans(nextPlans)
       setStocks(nextStocks)
-      setLedgerTrades(nextTrades)
       setDividends(nextDividends)
     } catch {
       if (request === sequence.current) setLoadError('信息加载失败，请重试。未确认的数据不会作为当前结果展示。')
@@ -139,9 +199,69 @@ export default function WealthPanel({
     return () => { sequence.current += 1 }
   }, [load, refreshKey])
 
+  useEffect(() => {
+    setLedgerOffset(0)
+    setLedger(null)
+    setLedgerError('')
+    setReviewShowAll(false)
+  }, [accountId, mode])
+
+  useEffect(() => {
+    if (mode !== 'records') return
+    if (ledgerStart && ledgerEnd && ledgerStart > ledgerEnd) {
+      setLedgerError('开始日期不能晚于结束日期')
+      setLedger(null)
+      setLedgerBusy(false)
+      return
+    }
+    const request = ++ledgerSequence.current
+    setLedgerBusy(true)
+    setLedgerError('')
+    portfolioApi
+      .tradesLedger({
+        account_id: accountId ?? undefined,
+        start_date: ledgerStart || undefined,
+        end_date: ledgerEnd || undefined,
+        offset: ledgerOffset,
+        limit: LEDGER_PAGE_SIZE,
+      })
+      .then((next) => {
+        if (request === ledgerSequence.current) setLedger(next)
+      })
+      .catch((err) => {
+        if (request !== ledgerSequence.current) return
+        setLedger(null)
+        setLedgerError(err instanceof Error ? err.message : '交易记录加载失败')
+      })
+      .finally(() => {
+        if (request === ledgerSequence.current) setLedgerBusy(false)
+      })
+    return () => {
+      if (request === ledgerSequence.current) ledgerSequence.current += 1
+    }
+  }, [mode, accountId, refreshKey, ledgerStart, ledgerEnd, ledgerOffset])
+
+  useEffect(() => {
+    if (mode !== 'records') return
+    const request = ++reviewSequence.current
+    setReviewError('')
+    portfolioApi
+      .dailyReview({ account_id: accountId ?? undefined, limit: 30 })
+      .then((next) => {
+        if (request === reviewSequence.current) setDailyReview(next)
+      })
+      .catch((err) => {
+        if (request !== reviewSequence.current) return
+        setDailyReview(null)
+        setReviewError(err instanceof Error ? err.message : '收盘复盘加载失败')
+      })
+    return () => {
+      if (request === reviewSequence.current) reviewSequence.current += 1
+    }
+  }, [mode, accountId, refreshKey])
+
   const accounts = useMemo(() => (data?.accounts || []).filter(a => accountId == null || a.id === accountId), [data, accountId])
   const due = (data?.dca_due || []).filter(item => accountId == null || item.account_id === accountId)
-  const trades = ledgerTrades.filter(item => accountId == null || item.account_id === accountId)
   const scopedDividends = dividends.filter(item => accountId == null || item.account_id === accountId)
   const plans = useMemo(() => allPlans.filter(p => accountId == null || p.account_id === accountId), [allPlans, accountId])
   const visiblePlans = plans
@@ -345,6 +465,37 @@ export default function WealthPanel({
     }
   }
 
+  const applyLedgerRange = (start: string, end: string) => {
+    setLedgerStart(start)
+    setLedgerEnd(end)
+    setLedgerOffset(0)
+  }
+
+  const applyLedgerPreset = (preset: 'all' | 'today' | 'week' | 'month') => {
+    if (preset === 'all') {
+      applyLedgerRange('', '')
+      return
+    }
+    const now = new Date()
+    if (preset === 'today') {
+      applyLedgerRange(localDay(now), localDay(now))
+      return
+    }
+    if (preset === 'week') {
+      const sinceMonday = (now.getDay() + 6) % 7
+      const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - sinceMonday)
+      applyLedgerRange(localDay(monday), localDay(now))
+      return
+    }
+    applyLedgerRange(localDay(new Date(now.getFullYear(), now.getMonth(), 1)), localDay(now))
+  }
+
+  const ledgerLimit = ledger?.limit || LEDGER_PAGE_SIZE
+  const ledgerPage = Math.floor((ledger?.offset ?? ledgerOffset) / ledgerLimit) + 1
+  const ledgerPages = Math.max(1, Math.ceil((ledger?.total || 0) / ledgerLimit))
+  const reviewItems = dailyReview?.items || []
+  const visibleReviewItems = reviewShowAll ? reviewItems : reviewItems.slice(0, 6)
+
   if (loading) return <div className="py-8 text-sm text-muted-foreground" role="status">信息加载中…</div>
   if (loadError || !data) return (
     <div className="space-y-3 py-5" role="alert">
@@ -467,13 +618,261 @@ export default function WealthPanel({
 
       {tab === 'records' && (
         <div className="space-y-6">
-          <section aria-label="交易记录">
-            <h3 className="text-sm font-medium mb-3">交易记录</h3>
-            <TradeTable rows={trades} accountNames={accountNames} privateMode={privateMode} />
-            <p className="mt-2 text-xs text-muted-foreground">最近 50 笔记录；金额沿用成交记账口径，不合并为多币种收益。</p>
+          <section aria-label="简版收盘复盘" className="space-y-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-sm font-medium">简版收盘复盘</h3>
+              <span className="text-[10px] text-muted-foreground">由持仓截图保存的每日账户快照；同一天重复同步会更新当天记录</span>
+            </div>
+            {reviewError && <p role="alert" className="text-xs text-stock-down">{reviewError}</p>}
+            {!dailyReview && !reviewError && <p role="status" className="text-xs text-muted-foreground">收盘复盘加载中…</p>}
+            {dailyReview && reviewItems.length === 0 && (
+              <EmptyState>暂无收盘快照。同步持仓截图时，会自动保存当日总资产、当日盈亏和仓位。</EmptyState>
+            )}
+            {reviewItems.length > 0 && (
+              <>
+                <div className="grid gap-2 md:grid-cols-2">
+                  {visibleReviewItems.map(item => {
+                    const snap = item.snapshot
+                    const dayTrades = item.trades
+                    return (
+                      <article
+                        key={`${item.date}-${item.account_id}`}
+                        className="rounded-xl border border-border/60 bg-background/40 p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <h4 className="text-[12px] font-medium">
+                            {item.date} <span className="text-muted-foreground">· {item.account_name}</span>
+                          </h4>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] ${
+                              snap
+                                ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                                : 'bg-muted text-muted-foreground'
+                            }`}
+                          >
+                            {snap ? '持仓截图快照' : '仅交易记录'}
+                          </span>
+                        </div>
+                        {snap ? (
+                          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] sm:grid-cols-3">
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">总资产</span>
+                              <span className="font-medium tabular-nums">{displayMoney(snap.total_assets)}</span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">当日盈亏</span>
+                              <span className={`font-medium tabular-nums ${pnlTone(snap.daily_pnl)}`}>
+                                {displaySignedMoney(snap.daily_pnl)}
+                                {snap.daily_pnl_pct != null ? `（${displayNumber(snap.daily_pnl_pct, 2)}%）` : ''}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">浮动盈亏</span>
+                              <span className={`font-medium tabular-nums ${pnlTone(snap.floating_pnl)}`}>
+                                {displaySignedMoney(snap.floating_pnl)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">总市值</span>
+                              <span className="tabular-nums">{displayMoney(snap.market_value)}</span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">可用资金</span>
+                              <span className="tabular-nums">{displayMoney(snap.available_funds)}</span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] text-muted-foreground">仓位 / 持仓数</span>
+                              <span className="tabular-nums">
+                                {displayNumber(snap.position_ratio, 1)}% · {privateMode ? '••••' : snap.positions_count} 只
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-2 text-[11px] text-muted-foreground">当天没有持仓截图快照，仅有交易流水。</p>
+                        )}
+                        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 border-t border-border/40 pt-2 text-[10px] text-muted-foreground">
+                          <span>
+                            当日已实现{' '}
+                            <b className={pnlTone(dayTrades.realized_pnl)}>{displaySignedMoney(dayTrades.realized_pnl)}</b>
+                          </span>
+                          <span>费用 {displayMoney(dayTrades.fees)}</span>
+                          <span>买入 {dayTrades.buy_count} 笔 {displayMoney(dayTrades.buy_amount)}</span>
+                          <span>卖出 {dayTrades.sell_count} 笔 {displayMoney(dayTrades.sell_amount)}</span>
+                          {dayTrades.estimated_count > 0 && (
+                            <span className="text-amber-700 dark:text-amber-400">含估算 {dayTrades.estimated_count} 笔</span>
+                          )}
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+                {reviewItems.length > 6 && (
+                  <Button variant="ghost" size="sm" onClick={() => setReviewShowAll(value => !value)}>
+                    {reviewShowAll ? '收起' : `显示全部 ${reviewItems.length} 条`}
+                  </Button>
+                )}
+              </>
+            )}
           </section>
+
+          <section aria-label="交易记录" className="space-y-3 border-t border-border pt-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-sm font-medium">交易记录</h3>
+              <span className="text-[10px] text-muted-foreground">每页 {LEDGER_PAGE_SIZE} 笔 · 支持日期筛选</span>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+                开始日期
+                <input
+                  type="date"
+                  aria-label="交易开始日期"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
+                  value={ledgerStart}
+                  max={ledgerEnd || undefined}
+                  onChange={event => applyLedgerRange(event.target.value, ledgerEnd)}
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+                结束日期
+                <input
+                  type="date"
+                  aria-label="交易结束日期"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
+                  value={ledgerEnd}
+                  min={ledgerStart || undefined}
+                  onChange={event => applyLedgerRange(ledgerStart, event.target.value)}
+                />
+              </label>
+              <div className="flex flex-wrap gap-1" aria-label="快捷日期筛选">
+                {([
+                  ['all', '全部'],
+                  ['today', '今日'],
+                  ['week', '本周'],
+                  ['month', '本月'],
+                ] as const).map(([preset, label]) => (
+                  <Button key={preset} size="sm" variant="ghost" onClick={() => applyLedgerPreset(preset)}>
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            {ledgerError && <p role="alert" className="text-xs text-stock-down">{ledgerError}</p>}
+            {!ledger && ledgerBusy && <p role="status" className="text-xs text-muted-foreground">交易记录加载中…</p>}
+            {ledger && (
+              <>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className="rounded-lg border border-border/50 bg-background/40 px-2.5 py-2">
+                    <div className="text-[10px] text-muted-foreground">已实现盈亏</div>
+                    <div className={`mt-0.5 text-[13px] font-semibold tabular-nums ${pnlTone(ledger.summary.realized_pnl)}`}>
+                      {displaySignedMoney(ledger.summary.realized_pnl)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-background/40 px-2.5 py-2">
+                    <div className="text-[10px] text-muted-foreground">费用</div>
+                    <div className="mt-0.5 text-[13px] font-semibold tabular-nums">{displayMoney(ledger.summary.fees)}</div>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-background/40 px-2.5 py-2">
+                    <div className="text-[10px] text-muted-foreground">买入金额</div>
+                    <div className="mt-0.5 text-[13px] font-semibold tabular-nums">{displayMoney(ledger.summary.buy_amount)}</div>
+                  </div>
+                  <div className="rounded-lg border border-border/50 bg-background/40 px-2.5 py-2">
+                    <div className="text-[10px] text-muted-foreground">卖出金额</div>
+                    <div className="mt-0.5 text-[13px] font-semibold tabular-nums">{displayMoney(ledger.summary.sell_amount)}</div>
+                  </div>
+                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  共 {ledger.summary.count} 笔记录
+                  {ledger.summary.estimated_count > 0 ? `，其中持仓截图估算 ${ledger.summary.estimated_count} 笔` : ''}
+                  {ledger.summary.unknown_pnl_count > 0 ? `，${ledger.summary.unknown_pnl_count} 笔盈亏待确认` : ''}。
+                </p>
+
+                <div>
+                  <div className="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
+                    <h4 className="text-[11px] font-medium">按日合计</h4>
+                    <span className="text-[10px] text-muted-foreground">点击某天只看当日记录，再次点击恢复全部日期</span>
+                  </div>
+                  {ledger.daily.length > 0 ? (
+                    <div className="flex gap-1.5 overflow-x-auto pb-1">
+                      {ledger.daily.map(day => {
+                        const active = ledgerStart === day.date && ledgerEnd === day.date
+                        return (
+                          <button
+                            key={day.date}
+                            type="button"
+                            aria-label={`查看 ${day.date} 交易`}
+                            aria-pressed={active}
+                            onClick={() => active ? applyLedgerRange('', '') : applyLedgerRange(day.date, day.date)}
+                            className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-left text-[10px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 ${
+                              active
+                                ? 'border-primary/60 bg-primary/10 text-primary'
+                                : 'border-border/60 bg-background/40 text-muted-foreground hover:border-primary/40 hover:text-foreground'
+                            }`}
+                          >
+                            <span className="block font-mono text-[11px] text-foreground">{day.date}</span>
+                            <span className="mt-0.5 flex items-center gap-1.5 whitespace-nowrap">
+                              <span>{day.count} 笔</span>
+                              <span className={`font-mono ${pnlTone(day.realized_pnl)}`}>
+                                {displaySignedMoney(day.realized_pnl)}
+                              </span>
+                              {day.estimated_count > 0 && (
+                                <span className="text-amber-700 dark:text-amber-400">估{day.estimated_count}</span>
+                              )}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">当前筛选下没有可汇总的记录。</p>
+                  )}
+                </div>
+
+                <div className="relative">
+                  {ledgerBusy && (
+                    <span role="status" className="absolute right-1 top-1 z-10 rounded bg-background/90 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      更新中…
+                    </span>
+                  )}
+                  <TradeTable rows={ledger.items} accountNames={accountNames} privateMode={privateMode} />
+                </div>
+
+                {ledger.total > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>
+                      第 {ledger.offset + 1}–{Math.min(ledger.offset + ledger.items.length, ledger.total)} 条，共 {ledger.total} 条
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={ledgerBusy || ledger.offset <= 0}
+                        onClick={() => setLedgerOffset(Math.max(0, ledger.offset - ledgerLimit))}
+                      >
+                        上一页
+                      </Button>
+                      <span>第 {ledgerPage} / {ledgerPages} 页</span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={ledgerBusy || !ledger.has_more}
+                        onClick={() => setLedgerOffset(ledger.offset + ledgerLimit)}
+                      >
+                        下一页
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <p className="text-[10px] leading-relaxed text-muted-foreground">
+                  金额沿用成交记账口径，不合并为多币种收益。「持仓截图估算」流水的卖价、费用与已实现盈亏均为估算值；如截图未提供卖价，需在同步预览中填写后才能提交。真实成交价与费用请使用「成交截图」同步。
+                </p>
+              </>
+            )}
+          </section>
+
           <section aria-label="分红入账记录">
-            <h3 className="text-sm font-medium mb-3">分红入账记录</h3>
+            <h3 className="text-sm font-medium mb-3 border-t border-border pt-5">分红入账记录</h3>
             <DividendTable rows={scopedDividends} privateMode={privateMode} />
             <p className="mt-2 text-xs text-muted-foreground">仅展示已有记录，打开账本不会触发分红处理。账户筛选作用于最近 80 笔分红记录。</p>
           </section>
@@ -742,29 +1141,85 @@ function TradeTable({ rows, accountNames, privateMode }: { rows: TradeRecord[]; 
       <table className="w-full">
         <thead>
           <tr className="border-b border-border/30 text-[12px] text-muted-foreground">
-            <th className="px-2 py-1.5 text-left">日期</th>
+            <th className="px-2 py-1.5 text-left">日期 / 账户</th>
             <th className="px-2 py-1.5 text-left">类型</th>
             <th className="px-2 py-1.5 text-left">标的</th>
             <th className="px-2 py-1.5 text-right">数量</th>
+            <th className="px-2 py-1.5 text-right">成交价</th>
             <th className="px-2 py-1.5 text-right">记账金额</th>
             <th className="px-2 py-1.5 text-right">费用</th>
+            <th className="px-2 py-1.5 text-right">已实现盈亏</th>
+            <th className="px-2 py-1.5 text-left">来源</th>
           </tr>
         </thead>
         <tbody>
-          {rows.map((r) => (
-            <tr key={r.id} className="border-b border-border/20 text-[12px]">
-              <td className="px-2 py-1.5 font-mono text-muted-foreground">{r.trade_date}<span className="block mt-1">{accountNames.get(r.account_id) || "账户 " + r.account_id}</span></td>
-              <td className="px-2 py-1.5">
-                <span className={`rounded px-1.5 py-0.5 text-[12px] ${ACTION_CLASS[r.action] || 'bg-muted'}`}>
-                  {ACTION_LABEL[r.action] || r.action}
-                </span>
-              </td>
-              <td className="px-2 py-1.5">{r.name || r.symbol}</td>
-              <td className="px-2 py-1.5 text-right font-mono">{privateMode ? '••••' : r.quantity || '--'}</td>
-              <td className="px-2 py-1.5 text-right font-mono">{privateMode ? '••••' : money(r.amount).replace('¥', '')}</td>
-              <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">{privateMode ? '••••' : money(r.total_fee).replace('¥', '')}</td>
-            </tr>
-          ))}
+          {rows.map((r) => {
+            const source = sourceDisplay(r)
+            const pnl =
+              r.action === 'sell' && r.realized_pnl != null && Number.isFinite(Number(r.realized_pnl))
+                ? Number(r.realized_pnl)
+                : null
+            return (
+              <tr
+                key={r.id}
+                className="border-b border-border/20 text-[12px]"
+                title={privateMode ? undefined : r.note || undefined}
+              >
+                <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted-foreground">
+                  {r.trade_date}
+                  <span className="mt-1 block font-sans">
+                    {accountNames.get(r.account_id) || '账户 ' + r.account_id}
+                  </span>
+                </td>
+                <td className="px-2 py-1.5">
+                  <span className={`rounded px-1.5 py-0.5 text-[12px] ${ACTION_CLASS[r.action] || 'bg-muted'}`}>
+                    {ACTION_LABEL[r.action] || r.action}
+                  </span>
+                </td>
+                <td className="whitespace-nowrap px-2 py-1.5">
+                  {r.name || r.symbol}
+                  {r.name && r.symbol && <span className="ml-1 font-mono text-[10px] text-muted-foreground">{r.symbol}</span>}
+                </td>
+                <td className="px-2 py-1.5 text-right font-mono">
+                  {privateMode ? '••••' : r.quantity || '--'}
+                </td>
+                <td className="px-2 py-1.5 text-right font-mono">
+                  {privateMode ? '••••' : r.price ? Number(r.price).toFixed(r.price < 1 ? 4 : 3).replace(/0+$/, '').replace(/\.$/, '') : '--'}
+                </td>
+                <td className="px-2 py-1.5 text-right font-mono">
+                  {privateMode ? '••••' : r.amount ? money(r.amount).replace('¥', '') : '--'}
+                </td>
+                <td className="px-2 py-1.5 text-right font-mono text-muted-foreground">
+                  {privateMode ? '••••' : money(r.total_fee).replace('¥', '')}
+                </td>
+                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono">
+                  {r.action === 'sell' ? (
+                    pnl == null ? (
+                      <span className="font-sans text-[10px] text-amber-700 dark:text-amber-400">待确认</span>
+                    ) : (
+                      <>
+                        <span className={pnlTone(pnl)}>
+                          {privateMode ? '••••' : signedMoney(pnl).replace('¥', '')}
+                        </span>
+                        {r.is_estimated && (
+                          <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 font-sans text-[10px] text-amber-700 dark:text-amber-400">
+                            估算
+                          </span>
+                        )}
+                      </>
+                    )
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </td>
+                <td className="whitespace-nowrap px-2 py-1.5">
+                  <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] ${source.className}`}>
+                    {source.label}
+                  </span>
+                </td>
+              </tr>
+            )
+          })}
         </tbody>
       </table>
     </div>
