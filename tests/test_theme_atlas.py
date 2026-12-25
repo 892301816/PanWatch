@@ -1,4 +1,4 @@
-"""题材版图：官方接口数据组装口径（连板天梯最高板 + 涨停股中热榜最高）。"""
+"""题材版图：概念+行业，连板天梯最高板 + 5日领涨前三 + 热榜人气前三。"""
 
 from __future__ import annotations
 
@@ -123,14 +123,21 @@ def test_build_atlas_uses_ladder_top_board_and_pool_hot_rank():
     assert robot["streak_leaders"][0]["board_num"] == 3
     assert robot["streak_leaders"][0]["continue_day_cnt"] == 3
 
-    # 人气龙头只在今日涨停池内选热榜排名最高的：非涨停热股九阳股份(#2)不算
+    # 人气龙头按题材内全部成分股的热榜排名取前三，不再限定涨停
     hot = robot["hot_leader"]
-    assert hot["name"] == "东信和平"
-    assert hot["hot_rank"] == 6
-    assert hot["board_num"] == 2
-    assert hot["continue_day_text"] == "2连板"
-    assert hot["heat"] == "3633764"
+    assert hot["name"] == "九阳股份"
+    assert hot["hot_rank"] == 2
+    assert hot["hot_theme_rank"] == 1
+    assert hot["board_num"] is None
+    assert hot["is_limit_up"] is False
+    assert hot["continue_day_text"] == "未涨停"
+    assert hot["heat"] == "5876474"
     assert "limit_up_reason" in hot
+    assert [x["name"] for x in robot["hot_leaders"]] == ["九阳股份", "东信和平", "东方海洋"]
+    assert [x["hot_theme_rank"] for x in robot["hot_leaders"]] == [1, 2, 3]
+    assert [x["hot_rank"] for x in robot["hot_leaders"]] == [2, 6, 10]
+    assert robot["hot_leaders"][1]["board_num"] == 2
+    assert robot["hot_leaders"][1]["continue_day_text"] == "2连板"
 
     five_g = items[1]
     # 两只并列 2 板：按首封时间、代码排序，全部保留
@@ -140,6 +147,7 @@ def test_build_atlas_uses_ladder_top_board_and_pool_hot_rank():
         "东信和平",
     ]
     assert five_g["hot_leader"]["name"] == "东信和平"
+    assert [x["name"] for x in five_g["hot_leaders"]] == ["东信和平", "恒宝股份"]
 
 
 def test_build_atlas_excludes_st_new_noise_and_first_board_only():
@@ -151,8 +159,7 @@ def test_build_atlas_excludes_st_new_noise_and_first_board_only():
     all_leaders = [
         leader
         for item in result["items"]
-        for leader in ([item["hot_leader"]] if item["hot_leader"] else [])
-        + item["streak_leaders"]
+        for leader in item["hot_leaders"] + item["rising_leaders"] + item["streak_leaders"]
     ]
     assert all(leader["name"] not in {"*ST春兴", "新股甲"} for leader in all_leaders)
     assert all(leader["ticker"] != "002547" for leader in all_leaders)
@@ -160,8 +167,11 @@ def test_build_atlas_excludes_st_new_noise_and_first_board_only():
     assert result["stats"] == {
         "themes": 2,
         "streak_themes": 2,
+        "rising_themes": 0,
         "hot_themes": 2,
         "catalog_concepts": 3,
+        "catalog_industries": 0,
+        "industry_themes": 0,
         "limit_up_stocks": 5,
         "hot_stocks": 5,
         "ladder_stocks": 5,
@@ -272,6 +282,7 @@ def test_fuyao_client_atlas_endpoints_paths_and_params():
     assert client.limit_up_ladder() == {"timestamp": None, "window": {}, "item": []}
     assert client.ths_index_list("cn_concept") == []
     assert client.ths_index_list_by_stock(["002017.SZ", "002104.SZ"]) == []
+    assert client.a_share_tickers(limit=123, offset=5) == []
     assert calls == [
         ("/api/a-share/special-data/hot-stock-list", {"period": "day", "limit": 100}),
         (
@@ -283,6 +294,10 @@ def test_fuyao_client_atlas_endpoints_paths_and_params():
         (
             "/api/a-share-index/constituents/ths-index-list-by-stock",
             {"thscode": "002017.SZ,002104.SZ", "type": "cn_concept"},
+        ),
+        (
+            "/api/meta/tickers/list",
+            {"asset_type": "a-share", "limit": 123, "offset": 5},
         ),
     ]
 
@@ -371,6 +386,7 @@ def test_leader_theme_entries_single_theme_fallback_and_noise_filtered():
         {
             "code": "885120.TI",
             "name": "MiniLED",
+            "kind": "concept",
             "most_relevant": True,
             "reason_hit": None,
         }
@@ -380,12 +396,13 @@ def test_leader_theme_entries_single_theme_fallback_and_noise_filtered():
 def test_build_atlas_includes_stock_themes_for_leaders_only():
     result = _build()
     stock_themes = result["stock_themes"]
-    assert set(stock_themes) == {"002101.SZ", "002017.SZ", "002104.SZ"}
+    assert set(stock_themes) == {"002086.SZ", "002101.SZ", "002017.SZ", "002104.SZ", "002242.SZ"}
     first = stock_themes["002101.SZ"]
     assert first == [
         {
             "code": "885001.TI",
             "name": "机器人概念",
+            "kind": "concept",
             "most_relevant": True,
             "reason_hit": "关节模组",
         }
@@ -395,6 +412,7 @@ def test_build_atlas_includes_stock_themes_for_leaders_only():
         {
             "code": "885002.TI",
             "name": "5G",
+            "kind": "concept",
             "most_relevant": True,
             "reason_hit": None,
         }
@@ -402,3 +420,173 @@ def test_build_atlas_includes_stock_themes_for_leaders_only():
     # 多题材且原因未命中：不伪造最相关
     assert all(entry["most_relevant"] is False for entry in stock_themes["002017.SZ"])
     assert {entry["name"] for entry in stock_themes["002017.SZ"]} == {"机器人概念", "5G"}
+
+
+def test_compute_market_metrics_five_day_uses_snapshot_when_dump_is_previous_day():
+    history = [
+        {"thscode": "688778.SH", "trade_date": "2026-12-15", "close_price": 10.0},
+        {"thscode": "688778.SH", "trade_date": "2026-12-16", "close_price": 10.5},
+        {"thscode": "688778.SH", "trade_date": "2026-12-17", "close_price": 11.0},
+        {"thscode": "688778.SH", "trade_date": "2026-12-18", "close_price": 11.2},
+        {"thscode": "688778.SH", "trade_date": "2026-12-21", "close_price": 11.5},
+        {"thscode": "688778.SH", "trade_date": "2026-12-22", "close_price": 12.0},
+        {"thscode": "688778.SH", "trade_date": "2026-12-23", "close_price": 12.1},
+        {"thscode": "688778.SH", "trade_date": "2026-12-24", "close_price": 12.2},
+    ]
+    snapshots = {
+        "688778.SH": {
+            "last_price": 13.0,
+            "price_change_ratio_pct": 6.557,
+        }
+    }
+    metrics = theme_atlas._compute_market_metrics(history, snapshots, "2026-12-25")
+    row = metrics["688778.SH"]
+    assert row["five_day_pct"] == pytest.approx(16.07, abs=0.01)
+    assert row["change_pct"] == 6.56
+    assert row["latest_price"] == 13.0
+
+    # dump 已包含当日收盘时，以 5 个交易日前（dates[-6]）为基准；无快照时用 dump 计算
+    snapshot_day = theme_atlas._compute_market_metrics(history, {}, "2026-12-24")
+    row = snapshot_day["688778.SH"]
+    assert row["five_day_pct"] == pytest.approx(10.91, abs=0.01)
+    assert row["change_pct"] == 0.83
+
+
+def test_build_atlas_adds_industry_rising_leaders_and_non_limit_hot_leader():
+    concept_catalog = [{"thscode": "885001.TI", "name": "机器人概念"}]
+    industry_catalog = [{"thscode": "881281.TI", "name": "电池"}]
+    pool = [
+        _pool_row(
+            "300340",
+            "科恒股份",
+            1,
+            price_change_ratio_pct=20.03,
+            limit_up_reason="锂电池材料",
+        )
+    ]
+    hot = [
+        {
+            "thscode": "002580.SZ",
+            "ticker": "002580",
+            "name": "圣阳股份",
+            "rank": 70,
+            "heat": "897673",
+            "rank_change": 0,
+            "rank_trend": "flat",
+        }
+    ]
+    all_codes = ["300340.SZ", "688778.SH", "301513.SZ", "002580.SZ"]
+    concept_memberships = {code: ["885001.TI"] for code in all_codes}
+    industry_memberships = {code: ["881281.TI"] for code in all_codes}
+    stock_names = {
+        "688778.SH": {"thscode": "688778.SH", "ticker": "688778", "name": "厦钨新能"},
+        "301513.SZ": {"thscode": "301513.SZ", "ticker": "301513", "name": "尚水智能"},
+    }
+    metrics = {
+        "300340.SZ": {"five_day_pct": 17.45, "change_pct": 20.03},
+        "688778.SH": {"five_day_pct": 16.03, "change_pct": 9.03},
+        "301513.SZ": {"five_day_pct": 11.88, "change_pct": 8.27},
+        "002580.SZ": {"five_day_pct": 10.0, "change_pct": 5.68},
+    }
+    result = theme_atlas.build_theme_atlas(
+        concept_catalog,
+        pool,
+        {},
+        hot,
+        concept_memberships,
+        "2026-12-25",
+        industry_catalog=industry_catalog,
+        industry_memberships=industry_memberships,
+        stock_metrics=metrics,
+        stock_names=stock_names,
+    )
+    assert result["stats"] == {
+        "themes": 2,
+        "streak_themes": 0,
+        "rising_themes": 2,
+        "hot_themes": 2,
+        "catalog_concepts": 1,
+        "catalog_industries": 1,
+        "industry_themes": 1,
+        "limit_up_stocks": 1,
+        "hot_stocks": 1,
+        "ladder_stocks": 0,
+    }
+    battery = next(item for item in result["items"] if item["code"] == "881281.TI")
+    assert battery["kind"] == "industry"
+    assert battery["name"] == "电池"
+    hot_leader = battery["hot_leader"]
+    assert hot_leader["name"] == "圣阳股份"
+    assert hot_leader["hot_rank"] == 70
+    assert hot_leader["hot_theme_rank"] == 1
+    assert hot_leader["is_limit_up"] is False
+    assert hot_leader["continue_day_text"] == "未涨停"
+    assert hot_leader["board_num"] is None
+    assert hot_leader["price_change_ratio_pct"] == 5.68
+    rising = battery["rising_leaders"]
+    assert [leader["name"] for leader in rising] == ["科恒股份", "厦钨新能", "尚水智能"]
+    assert [leader["rising_rank"] for leader in rising] == [1, 2, 3]
+    assert [leader["change_5d_pct"] for leader in rising] == [17.45, 16.03, 11.88]
+    assert rising[0]["is_limit_up"] is True
+    assert rising[0]["continue_day_text"] == "首板"
+    assert rising[1]["is_limit_up"] is False
+    assert rising[1]["limit_up_time"] is None
+    assert rising[1]["price_change_ratio_pct"] == 9.03
+
+    robot = next(item for item in result["items"] if item["code"] == "885001.TI")
+    assert robot["kind"] == "concept"
+    assert robot["hot_leader"]["name"] == "圣阳股份"
+    assert [leader["name"] for leader in robot["rising_leaders"]] == [
+        "科恒股份",
+        "厦钨新能",
+        "尚水智能",
+    ]
+    themes_for_xiamen = result["stock_themes"]["688778.SH"]
+    industry_tag = next(tag for tag in themes_for_xiamen if tag["code"] == "881281.TI")
+    assert industry_tag == {
+        "code": "881281.TI",
+        "name": "电池",
+        "kind": "industry",
+        "most_relevant": False,
+        "reason_hit": None,
+    }
+
+
+def test_leader_tags_by_symbol_keeps_best_rank_per_role_and_orders_tags():
+    delta = {
+        "trade_date": "2026-12-25",
+        "items": [
+            {
+                "code": "881281.TI",
+                "name": "电池",
+                "kind": "industry",
+                "streak_leaders": [{"ticker": "002580", "thscode": "002580.SZ"}],
+                "rising_leaders": [
+                    {"ticker": "688778", "thscode": "688778.SH", "rising_rank": 2},
+                    {"ticker": "002580", "thscode": "002580.SZ", "rising_rank": 3},
+                ],
+                "hot_leaders": [
+                    {"ticker": "002580", "thscode": "002580.SZ", "hot_theme_rank": 2},
+                ],
+            },
+            {
+                "code": "885710.TI",
+                "name": "锂电池概念",
+                "kind": "concept",
+                "streak_leaders": [],
+                "rising_leaders": [
+                    {"ticker": "688778", "thscode": "688778.SH", "rising_rank": 1},
+                ],
+                "hot_leaders": [
+                    {"ticker": "002580", "thscode": "002580.SZ", "hot_theme_rank": 1},
+                ],
+            },
+        ],
+    }
+    tags = theme_atlas.leader_tags_by_symbol(delta)
+    assert tags["688778"] == [{"kind": "rising", "label": "领涨龙头1", "rank": 1}]
+    assert tags["002580"] == [
+        {"kind": "streak", "label": "连板龙头"},
+        {"kind": "rising", "label": "领涨龙头3", "rank": 3},
+        {"kind": "hot", "label": "人气龙头1", "rank": 1},
+    ]

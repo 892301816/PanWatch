@@ -27,11 +27,18 @@ type AtlasLeader = {
   heat?: string | null
   rank_change?: number | null
   rank_trend?: string
+  is_limit_up?: boolean
+  change_5d_pct?: number | null
+  hot_theme_rank?: number
+  rising_rank?: number
 }
+
+type ThemeKind = 'concept' | 'industry'
 
 type AtlasThemeTag = {
   code: string
   name: string
+  kind?: ThemeKind
   most_relevant: boolean
   reason_hit?: string | null
 }
@@ -39,15 +46,22 @@ type AtlasThemeTag = {
 type AtlasTheme = {
   code: string
   name: string
+  kind?: ThemeKind
   max_board: number
   hot_leader: AtlasLeader | null
+  hot_leaders?: AtlasLeader[]
+  rising_leaders?: AtlasLeader[]
   streak_leaders: AtlasLeader[]
 }
 
 type AtlasStats = {
   themes?: number
   streak_themes?: number
+  rising_themes?: number
   hot_themes?: number
+  catalog_concepts?: number
+  catalog_industries?: number
+  industry_themes?: number
 }
 
 type AtlasResponse = {
@@ -61,12 +75,15 @@ type AtlasResponse = {
   stale?: boolean
 }
 
-type AtlasFilter = 'all' | 'streak' | 'hot' | 'both'
+type AtlasFilter = 'all' | 'limitup' | 'streak' | 'rising' | 'hot' | 'multi'
 
-type LeaderRole = 'streak' | 'hot'
+type LeaderRole = 'streak' | 'rising' | 'hot'
+
+type ThemeRoleRanks = Partial<Record<LeaderRole, number>>
 
 type BoardLeader = AtlasLeader & {
   roles: LeaderRole[]
+  themeRoles: Record<string, ThemeRoleRanks>
   themes: AtlasThemeTag[]
 }
 
@@ -74,9 +91,11 @@ const COLLAPSED_THEME_LIMIT = 6
 
 const FILTERS: Array<[AtlasFilter, string]> = [
   ['all', '全部'],
+  ['limitup', '涨停'],
   ['streak', '连板龙头'],
+  ['rising', '领涨龙头'],
   ['hot', '人气龙头'],
-  ['both', '双龙头'],
+  ['multi', '多龙头'],
 ]
 
 const fmtPct = (value?: number | null) => {
@@ -108,6 +127,11 @@ const pctTone = (value?: number | null) => {
   return n > 0 ? 'text-stock-up' : n < 0 ? 'text-stock-down' : 'text-muted-foreground'
 }
 
+const isLimitUpLeader = (
+  leader: Pick<AtlasLeader, 'is_limit_up' | 'limit_up_time' | 'continue_day_cnt'>,
+) =>
+  leader.is_limit_up ?? Boolean(leader.limit_up_time || (leader.continue_day_cnt ?? 0) >= 1)
+
 function RankChange({ leader }: { leader: AtlasLeader }) {
   const change = leader.rank_change
   const trend = leader.rank_trend || 'flat'
@@ -128,35 +152,106 @@ function buildLeaderBoard(
   items: AtlasTheme[],
   stockThemes: Record<string, AtlasThemeTag[]>,
 ): BoardLeader[] {
-  const byCode = new Map<string, AtlasLeader & { roles: LeaderRole[] }>()
-  const add = (leader: AtlasLeader, role: LeaderRole) => {
+  const byCode = new Map<string, Omit<BoardLeader, 'themes'>>()
+  const add = (leader: AtlasLeader, role: LeaderRole, themeCode: string, rank?: number) => {
     const existing = byCode.get(leader.thscode)
     if (existing) {
-      byCode.set(leader.thscode, {
+      const mergedThemeRoles = {
+        ...existing.themeRoles,
+        [themeCode]: {
+          ...(existing.themeRoles[themeCode] || {}),
+          [role]: rank ?? existing.themeRoles[themeCode]?.[role],
+        },
+      }
+      const mergedLeader: Omit<BoardLeader, 'themes'> = {
         ...existing,
-        ...leader,
         roles: existing.roles.includes(role) ? existing.roles : [...existing.roles, role],
+        themeRoles: mergedThemeRoles,
+      }
+      for (const [key, value] of Object.entries(leader) as Array<[keyof AtlasLeader, unknown]>) {
+        if (value !== undefined && value !== null) {
+          ;(mergedLeader as Record<string, unknown>)[key] = value
+        }
+      }
+      // 同一只股票在不同题材里的涨停板/热榜数据取更强的一份
+      if ((existing.board_num ?? 0) > (mergedLeader.board_num ?? 0)) {
+        mergedLeader.board_num = existing.board_num
+        mergedLeader.continue_day_cnt = existing.continue_day_cnt
+        mergedLeader.continue_day_text = existing.continue_day_text
+        mergedLeader.limit_up_time = existing.limit_up_time
+        mergedLeader.seal_money = existing.seal_money
+        mergedLeader.limit_up_reason = existing.limit_up_reason
+        mergedLeader.is_limit_up = existing.is_limit_up
+      }
+      if (
+        existing.hot_rank != null &&
+        (mergedLeader.hot_rank == null || existing.hot_rank < mergedLeader.hot_rank)
+      ) {
+        mergedLeader.hot_rank = existing.hot_rank
+        mergedLeader.heat = existing.heat
+        mergedLeader.rank_change = existing.rank_change
+        mergedLeader.rank_trend = existing.rank_trend
+      }
+      byCode.set(leader.thscode, {
+        ...mergedLeader,
       })
       return
     }
-    byCode.set(leader.thscode, { ...leader, roles: [role] })
+    byCode.set(leader.thscode, {
+      ...leader,
+      roles: [role],
+      themeRoles: { [themeCode]: { [role]: rank } },
+    })
   }
   for (const item of items) {
-    for (const leader of item.streak_leaders) add(leader, 'streak')
-    if (item.hot_leader) add(item.hot_leader, 'hot')
+    for (const leader of item.streak_leaders || []) add(leader, 'streak', item.code)
+    for (const [index, leader] of (item.rising_leaders || []).entries()) {
+      add(leader, 'rising', item.code, leader.rising_rank ?? index + 1)
+    }
+    const hotLeaders = item.hot_leaders?.length
+      ? item.hot_leaders
+      : item.hot_leader
+        ? [item.hot_leader]
+        : []
+    for (const [index, leader] of hotLeaders.entries()) {
+      add(leader, 'hot', item.code, leader.hot_theme_rank ?? index + 1)
+    }
   }
   return Array.from(byCode.values())
     .map(leader => ({ ...leader, themes: stockThemes[leader.thscode] || [] }))
     .sort((a, b) => {
+      const limitUpDiff = Number(isLimitUpLeader(b)) - Number(isLimitUpLeader(a))
+      if (limitUpDiff !== 0) return limitUpDiff
       const boardDiff = (b.board_num ?? 0) - (a.board_num ?? 0)
       if (boardDiff !== 0) return boardDiff
       const hotDiff =
         (a.hot_rank ?? Number.MAX_SAFE_INTEGER) - (b.hot_rank ?? Number.MAX_SAFE_INTEGER)
       if (hotDiff !== 0) return hotDiff
+      const risingDiff =
+        (b.change_5d_pct ?? -Number.MAX_SAFE_INTEGER) -
+        (a.change_5d_pct ?? -Number.MAX_SAFE_INTEGER)
+      if (risingDiff !== 0) return risingDiff
       const dayDiff = (b.continue_day_cnt ?? 0) - (a.continue_day_cnt ?? 0)
       if (dayDiff !== 0) return dayDiff
       return a.name.localeCompare(b.name, 'zh-CN')
     })
+}
+
+function bestRoleRank(
+  leader: BoardLeader,
+  role: LeaderRole,
+  activeThemeCode?: string,
+): number | undefined {
+  if (activeThemeCode) {
+    const rank = leader.themeRoles[activeThemeCode]?.[role]
+    if (rank != null) return rank
+  }
+  let best: number | undefined
+  for (const ranks of Object.values(leader.themeRoles)) {
+    const rank = ranks[role]
+    if (rank != null && (best == null || rank < best)) best = rank
+  }
+  return best
 }
 
 function LeaderRow({
@@ -170,7 +265,11 @@ function LeaderRow({
 }) {
   const [expanded, setExpanded] = useState(false)
   const hasStreak = leader.roles.includes('streak')
+  const hasRising = leader.roles.includes('rising')
   const hasHot = leader.roles.includes('hot')
+  const risingRank = hasRising ? bestRoleRank(leader, 'rising', activeThemeCode) : undefined
+  const hotThemeRank = hasHot ? bestRoleRank(leader, 'hot', activeThemeCode) : undefined
+  const isLimitUp = isLimitUpLeader(leader)
   const primaryTheme = leader.themes.find(theme => theme.most_relevant)
   const orderedThemes =
     activeThemeCode && leader.themes.some(theme => theme.code === activeThemeCode)
@@ -183,7 +282,10 @@ function LeaderRow({
   const singleLineThemes = !expanded && hasMoreThemes
   const detailTitle = [
     leader.limit_up_reason ? `涨停原因：${leader.limit_up_reason}` : '',
-    `首次涨停 ${leader.limit_up_time || '—'} · 封单 ${fmtMoney(leader.seal_money)}`,
+    leader.change_5d_pct != null ? `5日涨幅 ${fmtPct(leader.change_5d_pct)}` : '',
+    isLimitUp
+      ? `首次涨停 ${leader.limit_up_time || '—'} · 封单 ${fmtMoney(leader.seal_money)}`
+      : `当日 ${fmtPct(leader.price_change_ratio_pct)} · 未涨停`,
     hasHot ? `热榜 #${leader.hot_rank ?? '—'} · 热度 ${fmtHeat(leader.heat)}` : '',
   ]
     .filter(Boolean)
@@ -220,6 +322,11 @@ function LeaderRow({
                       : 'border-border/50 bg-background/40 text-muted-foreground'
                 } ${isFilterMatch ? 'ring-1 ring-inset ring-primary/40' : ''}`}
               >
+                {theme.kind === 'industry' && (
+                  <span className="shrink-0 rounded-sm bg-sky-500/15 px-1 text-[8.5px] leading-[13px] text-sky-300">
+                    行业
+                  </span>
+                )}
                 <span className="truncate">{theme.name}</span>
                 {isMost && (
                   <span className="shrink-0 rounded-sm bg-amber-400/20 px-1 text-[9px] font-medium leading-[13px] text-amber-200">
@@ -265,9 +372,14 @@ function LeaderRow({
               连板龙头
             </span>
           )}
+          {hasRising && (
+            <span className="shrink-0 rounded bg-orange-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-orange-200">
+              领涨龙头{risingRank ?? ''}
+            </span>
+          )}
           {hasHot && (
             <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-amber-200">
-              人气龙头
+              人气龙头{hotThemeRank ?? ''}
             </span>
           )}
           <span className={`ml-auto shrink-0 text-[13px] font-semibold leading-none tabular-nums ${pctTone(leader.price_change_ratio_pct)}`}>
@@ -275,16 +387,27 @@ function LeaderRow({
           </span>
         </span>
         <span className="mt-1.5 flex w-full items-center gap-1.5 overflow-hidden whitespace-nowrap text-[10px] leading-none text-muted-foreground">
-          <span
-            className={`shrink-0 font-medium ${
-              leader.continue_day_cnt >= 2 ? 'text-rose-200' : 'text-sky-300'
-            }`}
-          >
-            {leader.continue_day_text ||
-              (leader.continue_day_cnt >= 2 ? `${leader.continue_day_cnt}连板` : '首板')}
-          </span>
-          <span className="shrink-0">首封 {leader.limit_up_time || '—'}</span>
-          <span className="shrink-0">封单 {fmtMoney(leader.seal_money)}</span>
+          {isLimitUp ? (
+            <>
+              <span
+                className={`shrink-0 font-medium ${
+                  leader.continue_day_cnt >= 2 ? 'text-rose-200' : 'text-sky-300'
+                }`}
+              >
+                {leader.continue_day_text ||
+                  (leader.continue_day_cnt >= 2 ? `${leader.continue_day_cnt}连板` : '首板')}
+              </span>
+              <span className="shrink-0">首封 {leader.limit_up_time || '—'}</span>
+              <span className="shrink-0">封单 {fmtMoney(leader.seal_money)}</span>
+            </>
+          ) : (
+            <span className="shrink-0 font-medium text-sky-300">未涨停</span>
+          )}
+          {leader.change_5d_pct != null && (
+            <span className={`shrink-0 font-medium ${pctTone(leader.change_5d_pct)}`}>
+              5日 {fmtPct(leader.change_5d_pct)}
+            </span>
+          )}
           {hasHot && leader.hot_rank != null && (
             <span className="shrink-0 font-medium text-amber-300">热榜 #{leader.hot_rank}</span>
           )}
@@ -353,12 +476,19 @@ export default function ThemeAtlas() {
   )
 
   const themeOptions = useMemo(() => {
-    const counts = new Map<string, { code: string; name: string; count: number }>()
+    const counts = new Map<string, { code: string; name: string; kind?: ThemeKind; count: number }>()
     for (const leader of leaders) {
       for (const theme of leader.themes) {
         const existing = counts.get(theme.code)
         if (existing) existing.count += 1
-        else counts.set(theme.code, { code: theme.code, name: theme.name, count: 1 })
+        else {
+          counts.set(theme.code, {
+            code: theme.code,
+            name: theme.name,
+            kind: theme.kind,
+            count: 1,
+          })
+        }
       }
     }
     return Array.from(counts.values()).sort(
@@ -375,9 +505,11 @@ export default function ThemeAtlas() {
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase()
     return leaders.filter(leader => {
+      if (filter === 'limitup' && !isLimitUpLeader(leader)) return false
       if (filter === 'streak' && !leader.roles.includes('streak')) return false
+      if (filter === 'rising' && !leader.roles.includes('rising')) return false
       if (filter === 'hot' && !leader.roles.includes('hot')) return false
-      if (filter === 'both' && !(leader.roles.includes('streak') && leader.roles.includes('hot'))) return false
+      if (filter === 'multi' && leader.roles.length < 2) return false
       if (themeFilter && !leader.themes.some(theme => theme.code === themeFilter)) return false
       if (!keyword) return true
       return (
@@ -404,7 +536,7 @@ export default function ThemeAtlas() {
           <div className="min-w-0">
             <h2 className="text-[15px] font-semibold leading-none">题材版图</h2>
             <p className="mt-1.5 text-[10.5px] leading-none text-muted-foreground">
-              左题材 · 右龙头 ｜ 同一龙头所属全部题材写在左侧并标注最相关 ｜ 官方 API
+              左题材 · 右龙头 ｜ 概念＋行业 ｜ 连板 · 5日领涨 · 热榜人气 ｜ 官方 API
             </p>
           </div>
         </div>
@@ -414,6 +546,7 @@ export default function ThemeAtlas() {
               <span>龙头 <b className="font-medium text-foreground">{leaders.length}</b> 只</span>
               <span>题材 <b className="font-medium text-foreground">{stats.themes ?? 0}</b></span>
               <span>连板 <b className="font-medium text-foreground">{stats.streak_themes ?? 0}</b></span>
+              <span>领涨 <b className="font-medium text-foreground">{stats.rising_themes ?? 0}</b></span>
               <span>人气 <b className="font-medium text-foreground">{stats.hot_themes ?? 0}</b></span>
             </span>
           )}
@@ -489,7 +622,8 @@ export default function ThemeAtlas() {
                 <option value="">全部题材</option>
                 {themeOptions.map(option => (
                   <option key={option.code} value={option.code}>
-                    {option.name}（{option.count}）
+                    {option.name}
+                    {option.kind === 'industry' ? ' · 行业' : ''}（{option.count}）
                   </option>
                 ))}
               </select>
@@ -543,12 +677,14 @@ export default function ThemeAtlas() {
           )}
 
           <p className="border-t border-border/40 px-3 py-3 text-[10.5px] leading-5 text-muted-foreground">
-            按龙头归并：左侧列出该股所属全部概念题材，右侧展示龙头信息。{' '}
+            按龙头归并：左侧列出该股所属全部概念/行业题材，右侧展示龙头信息。{' '}
             <b className="font-medium text-foreground/80">最相关</b>＝与官方涨停原因文本直接匹配的所属题材（匹配更长、原因中更靠前者优先，支持常见同义说法）；
             原因未命中且属于多题材时不强行标注，仅单一所属题材时自动标注。
             <b className="font-medium text-foreground/80">连板龙头</b>＝当日连板天梯中该题材最高板位的涨停股；
-            <b className="font-medium text-foreground/80">人气龙头</b>＝该题材今日涨停股中 24h 热榜排名最高的一只。
-            已剔除 ST／未开板新股及融资融券、陆股通、指数成份等交易属性概念。盘后展示最近交易日数据，不计算评分。
+            <b className="font-medium text-foreground/80">领涨龙头</b>＝该题材成分股中近 5 个交易日涨幅前 3（非交易所官方标签，按公开行情计算）；
+            <b className="font-medium text-foreground/80">人气龙头</b>＝该题材成分股中同花顺 24h 热榜排名前 3（不再限定今日涨停）。
+            领涨/人气排名为公开数据计算口径，不等同同花顺 App 原始标签；已剔除 ST／未开板新股及融资融券、陆股通、指数成份等交易属性概念。
+            盘后展示最近交易日数据，不计算评分。
           </p>
         </>
       )}

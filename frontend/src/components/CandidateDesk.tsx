@@ -1,13 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { fetchAPI, type CandidateItem, type CandidatesResponse } from '@panwatch/api'
+import { fetchAPI, type CandidateItem, type CandidateLeaderTag, type CandidatesResponse } from '@panwatch/api'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@panwatch/base-ui/components/ui/dialog'
 import { CandleSpark, type SparkBar } from './CandleSpark'
 import IntradayMini from './IntradayMini'
 import CandidateAnalysis from './CandidateAnalysis'
+import LeaderTags from './LeaderTags'
+import {
+  buildCandidateRows,
+  candidateModes as modes,
+  groupCandidateEntries,
+  type CandidateMode,
+} from './candidateRows'
 import './candidate-desk.css'
 
-type Mode = 'yijiner' | 'erjinsan' | 'weak_to_strong' | 'weak_pullback'
-const modes: Mode[] = ['yijiner', 'erjinsan', 'weak_to_strong', 'weak_pullback']
+type Mode = CandidateMode
 const labels = { yijiner: '一进二', erjinsan: '二进三', weak_to_strong: '弱转强', weak_pullback: '回调弱转强' }
 type Quote = {pct: number; price: number; at_limit: boolean; time?:string; open?:number; high?:number; low?:number; amount?:number; volume?:number; seal_events?:{at:string;event:string}[]; events: {at:string;event:string}[]}
 type Evidence = {status:string;cycle:string;quotes:Record<string,Quote>;reconstructed?:boolean;covered?:number;theme_count?:number;follow:Record<string,{before:number;after:number;at:string;market_after?:number}|null>}
@@ -39,7 +45,7 @@ type Props = {data:CandidatesResponse; onDay:(day:string)=>void; openChart:(s:st
  openStock:(s:{symbol:string;name:string})=>void; watched:Set<string>; busy:string|null; target?:CandidateTarget; toggle:(r:CandidateItem,m:Mode,groupKey:string)=>void}
 
 export default function CandidateDesk({data,onDay,openChart,openStock,watched,busy,target,toggle}:Props) {
-  const [mode, setMode] = useState('全部')
+  const [mode, setMode] = useState<'全部' | Mode>('全部')
   const [theme, setTheme] = useState('')
   const [query, setQuery] = useState('')
   const [selected, select] = useState('')
@@ -51,7 +57,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   const [detailTab,setDetailTab]=useState<'evidence'|'ai'>('evidence')
   const [showAll,setShowAll]=useState(false)
   const requestId=useRef(0)
-  const all = useMemo(() => modes.flatMap(m => data[m].map(r => ({ r, m }))), [data])
+  const candidateGroups = useMemo(() => groupCandidateEntries(data), [data])
   const search = query.trim().toLocaleLowerCase()
   const themes = useMemo(() => {
     const counts = new Map<string, Set<string>>()
@@ -67,20 +73,30 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     })).sort((a,b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'))
   }, [data])
   const activeTheme = themes.some(t => t.code === theme) ? theme : ''
-  const filtered = all.filter(({r,m}) => (mode === '全部' || m === mode) &&
-    (!search || r.symbol.includes(search) || r.name.toLocaleLowerCase().includes(search)))
   const matchingGroups = data.groups.filter(g => (!activeTheme || (g.theme_code || 'unknown') === activeTheme) &&
     (node === '全部节点' || (node === '首次分歧' ? g.cycle === node : g.members.length >= 2)))
-  const groupsByStock = new Map<string, CandidatesResponse['groups'][number]>()
+  const groupsBySymbol = new Map<string, CandidatesResponse['groups'][number][]>()
   for (const candidateGroup of matchingGroups) {
     for (const symbol of candidateGroup.candidates) {
-      if (!groupsByStock.has(symbol) || candidateGroup.key === groupKey) groupsByStock.set(symbol, candidateGroup)
+      const groups = groupsBySymbol.get(symbol)
+      if (groups) groups.push(candidateGroup)
+      else groupsBySymbol.set(symbol, [candidateGroup])
     }
   }
-  const rows = filtered.filter(({r}) => groupsByStock.has(r.symbol))
+  const groupFor = (symbol: string, wantedMode?: Mode) => {
+    const groups = groupsBySymbol.get(symbol) || []
+    const saved = groups.find(candidateGroup => candidateGroup.key === groupKey)
+    if (wantedMode) {
+      const modeGroup = groups.find(candidateGroup => candidateGroup.mode === wantedMode)
+      if (modeGroup) return saved?.mode === modeGroup.mode ? saved : modeGroup
+    }
+    return saved || groups[0]
+  }
+  const rows = buildCandidateRows(candidateGroups, mode, search)
+    .filter(row => groupsBySymbol.has(row.r.symbol))
   const item = rows.find(({r}) => r.symbol === selected) || rows[0]
   const sym = item?.r.symbol
-  const group = sym ? groupsByStock.get(sym) : undefined
+  const group = sym ? groupFor(sym, item?.m) : undefined
   const key = group?.key
   const [capturing, setCapturing] = useState(false)
   const [baseAuctionOpen, setBaseAuctionOpen] = useState<Record<string, { open: number | null; pct: number | null }>>({})
@@ -126,7 +142,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     const savedGroup = data.groups.find(g => g.key === target.groupKey && g.candidates.includes(target.symbol)) ||
       data.groups.find(g => g.candidates.includes(target.symbol))
     if (!savedGroup) return
-    setMode('全部')
+    setMode(savedGroup.mode && modes.includes(savedGroup.mode) ? savedGroup.mode : '全部')
     setTheme(savedGroup.theme_code || 'unknown')
     setQuery('')
     setNode('全部节点')
@@ -204,7 +220,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
   }
   events.sort((a,b)=>clockText(a.at).localeCompare(clockText(b.at)))
   const comparableRows = showAll ? members : members.slice(0, 8)
-  const [peers, setPeers] = useState<{ symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null }[] | null>(null)
+  const [peers, setPeers] = useState<{ symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null; leader_tags?: CandidateLeaderTag[] }[] | null>(null)
   const peersLoaded = useRef(false)
 
   const [sparks, setSparks] = useState<Record<string, SparkBar[]>>({})
@@ -241,7 +257,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     if (peersLoaded.current || !group?.theme_code) return
     peersLoaded.current = true
     try {
-      const result = await fetchAPI<{ items: { symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null }[] }>(
+      const result = await fetchAPI<{ items: { symbol: string; name: string; change_pct: number; amount?: number | null; observe_pct?: number | null; observe_amount?: number | null; leader_tags?: CandidateLeaderTag[] }[] }>(
         `/screener/desk/strong-peers?date=${data.trade_date}&theme=${encodeURIComponent(group.theme_code)}&exclude=${members.map(m => m.symbol).join(',')}&observe=${data.observation_date}&limit=8`
       )
       setPeers(result.items || [])
@@ -260,7 +276,11 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
 
   const detail = item && group ? <div className="cd-detail">
     <header className="cd-heading">
-      <div><small>当前选中</small><h2>{item.r.name} <small>{sym}</small></h2></div>
+      <div>
+        <small>当前选中</small>
+        <h2>{item.r.name} <small>{sym}</small></h2>
+        <LeaderTags tags={item.r.leader_tags} className="cd-detail-tags" />
+      </div>
       <div className="cd-actions">
         <button className="cd-accent" onClick={() => openStock(item.r)}>个股详情</button>
         <button disabled={busy !== null} aria-pressed={watched.has(sym!)} title={watched.has(sym!) ? "归档本次跟踪" : undefined} onClick={() => toggle(item.r,item.m,group.key)}>{watched.has(sym!) ? '✓ 已跟踪' : '＋ 跟踪本次候选'}</button>
@@ -353,6 +373,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                   {shownPct != null && <span className={`tabular-nums ${color(shownPct)}`}>{pct(shownPct)}</span>}
                 </span>
                 <small>{m.symbol}{m.symbol === sym ? ' · 所选票' : ''}</small>
+                <LeaderTags tags={m.leader_tags} />
               </th>
               <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} auctionPct={auctionPct} sealTime={sealTime} pct={shownPct} showPattern /></td>
               {showObservation ? <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}</small></td> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
@@ -379,6 +400,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                     {peerPct != null && <span className={`tabular-nums ${color(peerPct)}`}>{pct(peerPct)}</span>}
                   </span>
                   <small>{peer.symbol}</small>
+                  <LeaderTags tags={peer.leader_tags} />
                 </th>
                 <td data-label="分时图">
                   <IntradayMini
@@ -413,7 +435,10 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
     </>}
   </div>:<p className="cd-empty">当前筛选下没有候选。</p>
   return <section className="candidate-desk">
-    <header className="cd-heading"><div><h2>接力候选池</h2><p>选一只收盘候选，对比它与同题材、同板位个股在下一交易日的表现。</p></div>
+    <header className="cd-heading"><div><h2>接力候选池</h2><p>选一只收盘候选，对比它与同题材、同板位个股在下一交易日的表现。</p>
+      <small className="cd-leader-tags-note">{data.leader_tags_date
+        ? `龙头标签：${data.leader_tags_date} 题材版图口径（连板 / 5日领涨 / 24h热榜人气）`
+        : '龙头标签仅在候选日与题材版图同一交易日时展示'}</small></div>
     <label>候选日期<select aria-label="候选日期" value={data.trade_date} onChange={e=>onDay(e.target.value)}>{data.dates.map(d=><option key={d}>{d}</option>)}</select></label></header>
     <div className="cd-dates"><span><small>入池日 · 收盘筛选</small><strong>{data.trade_date}</strong></span>
       <span><small>观察日 · 竞价和晋级</small><strong>{data.observation_date}</strong></span>
@@ -427,20 +452,21 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             <label>题材<select aria-label="题材筛选" value={activeTheme} onChange={e => {setTheme(e.target.value);setShowAll(false)}}>
               <option value="">全部题材</option>{themes.map(t=><option key={t.code} value={t.code}>{t.name} · {t.count} 只</option>)}
             </select></label>
-            <label>模式<select aria-label="候选模式" value={mode} onChange={e=>setMode(e.target.value)}><option>全部</option>{modes.map(m=><option key={m} value={m}>{labels[m]}</option>)}</select></label>
+            <label>模式<select aria-label="候选模式" value={mode} onChange={e=>setMode(e.target.value as '全部' | Mode)}><option>全部</option>{modes.map(m=><option key={m} value={m}>{labels[m]}</option>)}</select></label>
             <label>节点<select aria-label="研究节点" value={node} onChange={e=>setNode(e.target.value)}>{['全部节点','首次分歧','同身位竞争'].map(n=><option key={n}>{n}</option>)}</select></label>
           </div>
         </header>
         <div className="cd-stock-list">
-          {rows.map(({r,m}) => {
+          {rows.map(({r,m,modes: applicableModes}) => {
             const change = data.observation_changes?.[r.symbol]
-            const membership = groupsByStock.get(r.symbol)
+            const membership = groupFor(r.symbol, m)
             const blockName = membership?.theme_code ? membership.theme : (r.concept || '板块待确认')
             const changeTime = change?.source === 'close' ? '收盘' : change?.time || (beforeObservation ? '待观察' : '暂无行情')
             return <button className="cd-row" key={r.symbol} aria-pressed={sym === r.symbol} onClick={() => pick(r.symbol)}>
               <span className="cd-row-stock">
                 <strong>{r.name}</strong>
-                <small>{r.symbol} · {labels[m]}{m === 'weak_pullback' && r.pullback?.actionable ? ' · 可买' : ''}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
+                <small>{r.symbol} · {applicableModes.map(itemMode => labels[itemMode]).join(' / ')}{m === 'weak_pullback' && r.pullback?.actionable ? ' · 可买' : ''}{watched.has(r.symbol) ? ' · 已跟踪' : ''}</small>
+                <LeaderTags tags={r.leader_tags} />
                 <span className="cd-row-theme" title={blockName}>{blockName}</span>
               </span>
               <span className="cd-row-kpis">

@@ -440,6 +440,12 @@ export interface CandidatePullbackEvidence {
   next_limit_up: boolean | null
 }
 
+export interface CandidateLeaderTag {
+  kind: 'streak' | 'rising' | 'hot'
+  label: string
+  rank?: number
+}
+
 export interface CandidateItem {
   symbol: string
   name: string
@@ -457,6 +463,7 @@ export interface CandidateItem {
   auction_fetched_at?: string
   auction_status?: string
   pullback?: CandidatePullbackEvidence
+  leader_tags?: CandidateLeaderTag[]
 }
 
 export interface CandidatesResponse {
@@ -465,8 +472,9 @@ export interface CandidatesResponse {
   market_stage: string
   reconstructed: boolean
   concept_date: string|null
+  leader_tags_date?: string | null
   dates: string[]
-  groups: Array<{key:string;theme:string;theme_code?:string|null;cycle?:string;level:number;candidates:string[];members:{symbol:string;name:string}[];auctions?:Record<string,{pct:number|null;amount?:number|null;open_price?:number|null;fetched_at?:string}>}>
+  groups: Array<{key:string;theme:string;theme_code?:string|null;cycle?:string;mode?:'yijiner'|'erjinsan'|'weak_to_strong'|'weak_pullback';level:number;candidates:string[];members:{symbol:string;name:string;leader_tags?:CandidateLeaderTag[]}[];auctions?:Record<string,{pct:number|null;amount?:number|null;open_price?:number|null;fetched_at?:string}>}>
 
   trade_date: string
   yijiner: CandidateItem[]

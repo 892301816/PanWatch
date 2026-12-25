@@ -257,10 +257,15 @@ def get_desk_strong_peers(
     from src.modules.screener import desk
 
     excluded = [item.strip() for item in str(exclude or "").split(",") if item.strip()]
+    items = desk.strong_peers(date, theme, excluded, limit=limit, observe=observe)
+    leader_tags, _ = _candidate_leader_tags(date)
+    for item in items:
+        tags = leader_tags.get(str(item.get("symbol") or ""))
+        item["leader_tags"] = [dict(tag) for tag in tags] if tags else []
     return {
         "trade_date": date,
         "theme_code": theme,
-        "items": desk.strong_peers(date, theme, excluded, limit=limit, observe=observe),
+        "items": items,
     }
 
 
@@ -691,9 +696,21 @@ def post_auction_capture(date: str | None = Query(default=None)):
     }
 
 
+def _candidate_leader_tags(day: str) -> tuple[dict[str, list[dict]], str | None]:
+    """候选池龙头标签：只在候选日与题材版图交易日一致时附加，避免把最新标签贴到历史候选上。"""
+    try:
+        atlas = theme_atlas.get_theme_atlas()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[候选池] 读取题材版图龙头标签失败: %s", exc)
+        return {}, None
+    if not isinstance(atlas, dict) or atlas.get("trade_date") != day:
+        return {}, None
+    return theme_atlas.leader_tags_by_symbol(atlas), day
+
+
 @router.get("/candidates")
 def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-DD")):
-    """盘后候选池：一进二 / 二进三 / 弱转强观察（附竞价数据）。"""
+    """盘后候选池：一进二 / 二进三 / 弱转强观察（附竞价数据和龙头标签）。"""
     from datetime import date as Date
     from src.modules.screener import candidates
     from src.modules.screener.desk_rounds import candidate_changes
@@ -720,6 +737,16 @@ def get_candidates(date: str | None = Query(default=None, description="YYYY-MM-D
     result["auction_count"] = len(snaps)
     result["observation_changes"] = candidate_changes(pool, now)
     result["dates"] = sorted(set(candidates.available_days(40)) | {day}, reverse=True)
+    leader_tags, leader_tags_date = _candidate_leader_tags(day)
+    for mode in desk.GROUPS:
+        for row in result.get(mode) or []:
+            tags = leader_tags.get(str(row.get("symbol") or ""))
+            row["leader_tags"] = [dict(tag) for tag in tags] if tags else []
+    for group in result.get("groups") or []:
+        for member in group.get("members") or []:
+            tags = leader_tags.get(str(member.get("symbol") or ""))
+            member["leader_tags"] = [dict(tag) for tag in tags] if tags else []
+    result["leader_tags_date"] = leader_tags_date
     return result
 
 

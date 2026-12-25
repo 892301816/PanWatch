@@ -163,6 +163,15 @@ class FuyaoClient:
         rows = data.get("item")
         return rows if isinstance(rows, list) else []
 
+    def a_share_tickers(self, limit: int = 10000, offset: int = 0) -> list[dict]:
+        """全部 A 股代码、名称与上市日期（代码表快照）。"""
+        data = self._get(
+            "/api/meta/tickers/list",
+            {"asset_type": "a-share", "limit": int(limit), "offset": int(offset)},
+        )
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
     # ---- dump ----
     def dump_download_url(self, kind: str) -> dict:
         return self._get(f"/api/dump/market-dumps/{kind}/download-url", {})
