@@ -63,6 +63,18 @@ class TestQuoteSourceTestPath(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not_a_real_vendor", result.error)
         self.assertEqual(result.count, 0)
 
+    async def test_mootdx_missing_dependency_reports_clear_error(self):
+        """未安装可选 mootdx 时测试应给出明确安装提示，不能只报无数据。"""
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error",
+            return_value="mootdx 未安装或不可用；请先安装可选依赖 requirements-mootdx.txt",
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(type="quote", provider="mootdx", test_symbols=["600519"])
+            result = await manager._test_quote_source(source, source.test_symbols)
+        self.assertFalse(result.success)
+        self.assertIn("requirements-mootdx.txt", result.error)
+
 
 class TestKlineSourceTestPath(unittest.IsolatedAsyncioTestCase):
     async def test_partial_results_include_symbol_level_errors(self):
@@ -154,6 +166,163 @@ class TestKlineSourceTestPath(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertIn("tushare", result.error)
         self.assertEqual(result.count, 0)
+
+    async def test_mootdx_test_uses_minute_endpoint_not_daily(self):
+        """mootdx 只提供分钟K：数据源页测试应走 minute_klines(m5)，不能误测日线。"""
+        from marketdata import Bar
+
+        fixed_bar = Bar(
+            date="2026-12-25 10:30", open=1.0, close=1.1, high=1.2, low=0.9,
+            volume=100.0, amount=110000.0,
+        )
+        seen = {}
+
+        def fake_fetch(self, symbols, config):
+            seen.update(symbols=[s.code for s in symbols], config=config)
+            return [fixed_bar] if symbols[0].code == "600519" else []
+
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error", return_value=""
+        ), mock.patch(
+            "marketdata.vendors.mootdx.MootdxKlineVendor.fetch", fake_fetch
+        ), mock.patch(
+            "marketdata.MarketData.klines",
+            side_effect=AssertionError("mootdx kline test must not call daily klines"),
+        ), mock.patch(
+            "marketdata.MarketData.minute_klines",
+            side_effect=AssertionError("mootdx test should call its vendor directly"),
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(
+                type="kline", provider="mootdx", config={"server": "127.0.0.1:7709"},
+                test_symbols=["600519"],
+            )
+            result = await manager._test_kline_source(source, source.test_symbols)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.count, 1)
+        self.assertEqual(result.data[0]["last_close"], 1.1)
+        self.assertEqual(result.data[0]["last_date"], "2026-12-25 10:30")
+        self.assertEqual(seen["symbols"], ["600519"])
+        self.assertEqual(seen["config"]["period"], "m5")
+        self.assertEqual(seen["config"]["days"], 5)
+        self.assertEqual(seen["config"]["server"], "127.0.0.1:7709")
+
+    async def test_mootdx_kline_test_only_uses_a_share_samples(self):
+        """数据源测试面板对 mootdx 只测 A 股，不再把港股/美股报成无数据。"""
+        from marketdata import Bar
+
+        fixed_bar = Bar(
+            date="2026-12-25 10:30", open=1.0, close=1.1, high=1.2, low=0.9,
+            volume=100.0, amount=110000.0,
+        )
+        seen = []
+
+        def fake_fetch(self, symbols, config):
+            seen.append([s.code for s in symbols])
+            return [fixed_bar]
+
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error", return_value=""
+        ), mock.patch(
+            "marketdata.vendors.mootdx.MootdxKlineVendor.fetch", fake_fetch
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(
+                type="kline", provider="mootdx", test_symbols=[]
+            )
+            result = await manager.test_source(source)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.test_symbols, ["600519", "601127"])
+        self.assertEqual(seen, [["600519"], ["601127"]])
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.count, 2)
+
+    async def test_mootdx_kline_failure_reason_is_exposed(self):
+        from marketdata.vendors.mootdx import MootdxError
+
+        def fake_fetch(self, symbols, config):
+            raise MootdxError("parse", "节点 10.0.0.1:7709 返回数据解析失败（struct.error）")
+
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error", return_value=""
+        ), mock.patch(
+            "marketdata.vendors.mootdx.MootdxKlineVendor.fetch", fake_fetch
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(
+                type="kline", provider="mootdx", test_symbols=["600519", "601127"]
+            )
+            result = await manager.test_source(source)
+
+        self.assertFalse(result.success)
+        self.assertIn("解析错误", result.error)
+        self.assertEqual(result.test_symbols, ["600519", "601127"])
+        self.assertEqual({item["error"] for item in result.errors}, {str(MootdxError("parse", "节点 10.0.0.1:7709 返回数据解析失败（struct.error）"))})
+
+    async def test_mootdx_quote_test_only_uses_a_share_samples(self):
+        from marketdata import Quote
+
+        seen = []
+
+        def fake_fetch(self, symbols, config):
+            seen.append([s.code for s in symbols])
+            return [
+                Quote(symbol=s.code, market="CN", current_price=10.0, change_pct=1.0, name="")
+                for s in symbols
+            ]
+
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error", return_value=""
+        ), mock.patch(
+            "marketdata.vendors.mootdx.MootdxQuoteVendor.fetch", fake_fetch
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(
+                type="quote", provider="mootdx", test_symbols=[]
+            )
+            result = await manager.test_source(source)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.test_symbols, ["600519", "601127"])
+        self.assertEqual(seen, [["600519", "601127"]])
+        self.assertEqual(result.count, 2)
+        self.assertEqual(result.errors, [])
+
+    async def test_mootdx_quote_failure_reason_is_exposed(self):
+        from marketdata.vendors.mootdx import MootdxError
+
+        def fake_fetch(self, symbols, config):
+            raise MootdxError("timeout", "节点 10.0.0.1:7709 请求超时（TimeoutError: timed out）")
+
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error", return_value=""
+        ), mock.patch(
+            "marketdata.vendors.mootdx.MootdxQuoteVendor.fetch", fake_fetch
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(
+                type="quote", provider="mootdx", test_symbols=["600519", "00700", "AAPL"]
+            )
+            result = await manager.test_source(source)
+
+        self.assertFalse(result.success)
+        self.assertIn("超时", result.error)
+        self.assertEqual(result.test_symbols, ["600519"])
+        self.assertEqual(result.errors[0]["symbol"], "600519")
+        self.assertIn("超时", result.errors[0]["error"])
+
+    async def test_mootdx_kline_missing_dependency_reports_clear_error(self):
+        with mock.patch(
+            "marketdata.vendors.mootdx.missing_dependency_error",
+            return_value="mootdx 未安装或不可用；请先安装可选依赖 requirements-mootdx.txt",
+        ):
+            manager = DataCollectorManager()
+            source = _make_source(type="kline", provider="mootdx", test_symbols=["600519"])
+            result = await manager._test_kline_source(source, source.test_symbols)
+        self.assertFalse(result.success)
+        self.assertIn("requirements-mootdx.txt", result.error)
 
 
 if __name__ == "__main__":

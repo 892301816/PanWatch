@@ -1,0 +1,9 @@
+# 可选：通达信 mootdx 分钟K线 / 实时快照 provider（数据源页 provider=mootdx）
+#
+# 2026-09-10 起通达信公共行情服务器已停用旧 mootdx/tdxpy 协议（bars/quotes 返回空壳
+# 或 struct.error）。mootdx provider 的底层取数已改用适配 2026-09 新协议的 tdxdata
+# 0.2.15（纯 Python、零依赖、MIT）。
+#
+# 安装：
+#   python -m pip install --no-deps -r requirements-mootdx.txt
+tdxdata==0.2.15

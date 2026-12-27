@@ -73,27 +73,27 @@ export default function HomeScreenerOverview() {
   const summaryStatus = failed ? readError : summary ? '暂无已保存记录' : '正在读取…'
   const trend = (history?.points || []).map(point => point.score).filter((score): score is number => typeof score === 'number')
 
-  return <section className="mb-3 grid min-w-0 gap-3 md:grid-cols-3" aria-label="选股速览">
-    <article className="card min-w-0 overflow-hidden p-4" aria-label="接力情绪温度">
-      <header className="flex items-center justify-between gap-2">
+  return <section className="dashboard-overview" aria-label="选股速览">
+    <article className="card dashboard-overview-card dashboard-overview-sentiment" aria-label="接力情绪温度">
+      <header className="dashboard-overview-head flex items-center justify-between gap-2">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold"><Activity className="h-4 w-4 text-rose-400" aria-hidden="true" />情绪温度</h2>
         <Link className={linkClass} to="/screener#market-sentiment">查看趋势 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></Link>
       </header>
       {sentiment ? <>
-        <div className="mt-1 flex flex-wrap items-baseline gap-2">
-          <strong className="text-4xl font-semibold leading-none tabular-nums">{sentiment.score ?? '--'}</strong>
+        <div className="dashboard-score-row mt-1 flex flex-wrap items-baseline gap-2">
+          <strong className="dashboard-score-big text-4xl font-semibold leading-none tabular-nums">{sentiment.score ?? '--'}</strong>
           <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${String(sentiment.stage || '').includes('退潮') ? 'bg-emerald-500/15 text-emerald-500' : 'bg-accent text-foreground'}`}>{sentiment.stage}</span>
           <time className="ml-auto text-xs tabular-nums text-muted-foreground">{sentiment.trade_date}</time>
         </div>
         {trend.length >= 2 && <Sparkline values={trend} className={String(sentiment.stage || '').includes('退潮') ? 'text-emerald-400' : 'text-rose-400'} />}
-        <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+        <div className="dashboard-chip-row mt-2 flex flex-wrap gap-1.5 text-[11px]">
           <span className="rounded bg-rose-500/10 px-1.5 py-0.5 text-rose-300">涨停 {sentiment.zt_count ?? '--'}</span>
           <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">跌停 {sentiment.dt_count ?? '--'}</span>
           <span className="rounded bg-accent px-1.5 py-0.5 text-muted-foreground">炸板 {sentiment.zhaban_rate == null ? '--' : `${sentiment.zhaban_rate}%`}</span>
           <span className="rounded bg-accent px-1.5 py-0.5 text-muted-foreground">最高 {sentiment.max_height ?? '--'} 板</span>
           <span className="rounded bg-accent px-1.5 py-0.5 text-muted-foreground">溢价 {formatChange(sentiment.prev_zt_premium)}</span>
         </div>
-        {sentiment.board_env && <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-2 py-1.5 text-[11px]">
+        {sentiment.board_env && <div className="dashboard-env-row mt-2 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-2 py-1.5 text-[11px]">
           <span className="text-muted-foreground">打板环境</span>
           <b className={sentiment.board_env.level === 'avoid' ? 'text-amber-400' : sentiment.board_env.level === 'normal' ? 'text-rose-400' : 'text-sky-400'}>{sentiment.board_env.label}</b>
         </div>}
@@ -101,16 +101,16 @@ export default function HomeScreenerOverview() {
       </> : <p role="status" className="mt-2 text-xs text-muted-foreground">{status === 'loading' ? '正在读取…' : status === 'error' ? readError : '暂无情绪记录'}</p>}
     </article>
 
-    <article className="card min-w-0 overflow-hidden p-4" aria-label="接力候选池速览">
-      <header className="flex items-center justify-between gap-2">
+    <article className="card dashboard-overview-card dashboard-overview-candidates" aria-label="接力候选池速览">
+      <header className="dashboard-overview-head flex items-center justify-between gap-2">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold"><Flame className="h-4 w-4 text-amber-400" aria-hidden="true" />接力候选池</h2>
         <Link className={linkClass} to={candidatePath}>打开候选池 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></Link>
       </header>
       {candidates ? <>
-        <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+        <p className="dashboard-overview-meta mt-1 text-xs tabular-nums text-muted-foreground">
           <b className="text-foreground">{candidates.count} 只</b> · {candidates.trade_date.slice(5)} 入池 · {candidates.observation_date.slice(5)} 观察
         </p>
-        <ul className="mt-2 space-y-2">
+        <ul className="dashboard-candidate-list mt-2 space-y-2">
           {candidates.items.map(item => <li key={item.symbol}>
             <Link className="group block rounded px-1 py-0.5 hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring" to={`${candidatePath}&symbol=${encodeURIComponent(item.symbol)}`}>
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -126,14 +126,14 @@ export default function HomeScreenerOverview() {
       </> : <p role="status" className="mt-2 text-xs text-muted-foreground">{summaryStatus}</p>}
     </article>
 
-    <article className="card min-w-0 overflow-hidden p-4" aria-label="连涨天梯速览">
-      <header className="flex items-center justify-between gap-2">
+    <article className="card dashboard-overview-card dashboard-overview-ladder" aria-label="连涨天梯速览">
+      <header className="dashboard-overview-head flex items-center justify-between gap-2">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold"><Layers className="h-4 w-4 text-sky-400" aria-hidden="true" />连涨天梯</h2>
         <Link className={linkClass} to="/screener?view=ladder">打开天梯 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></Link>
       </header>
       {ladder ? <>
-        <p className="mt-1 text-xs tabular-nums text-muted-foreground">{ladder.trade_date.slice(5)} · 天梯 <b className="text-foreground">{ladder.limit_up} 只</b> · 最高 <b className="text-foreground">{ladder.max_days} 板</b></p>
-        <ul className="mt-2 space-y-1.5 text-xs">
+        <p className="dashboard-overview-meta mt-1 text-xs tabular-nums text-muted-foreground">{ladder.trade_date.slice(5)} · 天梯 <b className="text-foreground">{ladder.limit_up} 只</b> · 最高 <b className="text-foreground">{ladder.max_days} 板</b></p>
+        <ul className="dashboard-ladder-list mt-2 space-y-1.5 text-xs">
           {ladder.levels.map(level => <li key={level.days} className="flex items-start gap-2">
             <span className="w-11 shrink-0 rounded bg-accent/60 px-1.5 py-0.5 text-center text-[10.5px] font-medium">{level.days > 1 ? `${level.days} 板` : '首板'}</span>
             <span className="min-w-0 flex-1 truncate text-muted-foreground" title={level.names.join('、')}>{level.names.length ? level.names.join('、') : '—'}</span>

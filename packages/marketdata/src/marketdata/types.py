@@ -67,7 +67,11 @@ class IntradayPoint:
 
 @dataclass(frozen=True)
 class Bar:
-    """标准化日K(对齐 PanWatch KlineData:date/open/close/high/low/volume)。"""
+    """标准化 K 线(对齐 PanWatch KlineData:date/open/close/high/low/volume)。
+
+    ``amount`` 为可选的成交额（元）；日线/不提供成交额的源保持 None。
+    分钟 K 线支持成交额的数据源（如 mootdx）会填充，旧构造与旧 API 不受影响。
+    """
 
     date: str
     open: float
@@ -75,6 +79,7 @@ class Bar:
     high: float
     low: float
     volume: float = 0.0
+    amount: float | None = None
 
 
 @dataclass

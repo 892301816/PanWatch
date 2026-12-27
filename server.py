@@ -27,6 +27,7 @@ from src.platform.ai.ai_failover import build_failover_client
 from src.platform.notifications.notifier import NotifierManager
 from src.modules.automation.agent_scheduler import AgentScheduler
 from src.modules.market.news_brief_scheduler import NewsBriefScheduler
+from src.modules.market.news_radar_scheduler import NewsRadarScheduler
 from src.modules.market.price_alert_scheduler import PriceAlertScheduler
 from src.modules.paper_trading.paper_trading_scheduler import PaperTradingScheduler
 from src.modules.research.context_scheduler import ContextMaintenanceScheduler
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 scheduler: AgentScheduler | None = None
 price_alert_scheduler: PriceAlertScheduler | None = None
 news_brief_scheduler: NewsBriefScheduler | None = None
+news_radar_scheduler: NewsRadarScheduler | None = None
 paper_trading_scheduler: PaperTradingScheduler | None = None
 context_maintenance_scheduler: ContextMaintenanceScheduler | None = None
 
@@ -375,7 +377,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "东方财富资讯",
             "type": "news",
             "provider": "eastmoney_news",
-            "config": {},
+            "config": {
+                "description": "个股新闻：东方财富资讯搜索，返回标题、摘要、发布时间、原文链接，并关联所查股票代码；覆盖 A 股。",
+            },
             "enabled": True,
             "priority": 1,
             "supports_batch": False,  # 每只股票单独请求
@@ -385,7 +389,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "东方财富公告",
             "type": "news",
             "provider": "eastmoney",
-            "config": {},
+            "config": {
+                "description": "公司公告：东方财富公告库，返回公告标题、公告类型、发布时间、证券代码与公告原文链接；覆盖 A 股。",
+            },
             "enabled": True,
             "priority": 2,
             "supports_batch": True,  # 支持批量查询
@@ -408,7 +414,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "腾讯K线",
             "type": "kline",
             "provider": "tencent",
-            "config": {},
+            "config": {
+                "description": "日 K、分钟 K（1/5/15/30/60 分钟）与当日分时：A 股/港股/美股，含 OHLC、成交量、成交额（美股为复权口径）。",
+            },
             "enabled": True,
             "priority": 0,
             "supports_batch": False,
@@ -488,12 +496,28 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
+        {
+            "name": "通达信mootdx分钟K",
+            "type": "kline",
+            "provider": "mootdx",
+            "config": {
+                "description": "通达信公共行情服务器(TCP)的 A 股 1/5/15/30/60 分钟K线，含成交量/成交额；通过 tdxdata 新协议取数（需安装 requirements-mootdx.txt），失败自动回退下一数据源。",
+                "server": "",
+                "timeout": 3,
+            },
+            "enabled": True,
+            "priority": 15,  # 分钟K优先于腾讯(20)；日K请求该源返回空，仍走后续日线源
+            "supports_batch": False,
+            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
+        },
         # 资金流向数据源
         {
             "name": "东方财富资金流",
             "type": "capital_flow",
             "provider": "eastmoney",
-            "config": {},
+            "config": {
+                "description": "A 股个股资金流向：主力净流入/占比、超大单/大单/中单/小单净流入及占比。",
+            },
             "enabled": True,
             "priority": 0,
             "supports_batch": False,
@@ -517,7 +541,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "腾讯行情",
             "type": "quote",
             "provider": "tencent",
-            "config": {},
+            "config": {
+                "description": "A 股/港股/美股实时快照：现价、涨跌额/幅、开高低、昨收、成交量/额、换手率、量比、PE、市值等。",
+            },
             "enabled": True,
             "priority": 0,
             "supports_batch": True,
@@ -577,6 +603,20 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
         {
+            "name": "通达信mootdx行情",
+            "type": "quote",
+            "provider": "mootdx",
+            "config": {
+                "description": "通达信公共行情服务器(TCP)的 A 股实时快照：现价/开高低/昨收/累计成交量额；不含PE、换手率。通过 tdxdata 新协议取数（需安装 requirements-mootdx.txt），默认排在腾讯之后，可在数据源页上移作为量能主源。",
+                "server": "",
+                "timeout": 3,
+            },
+            "enabled": True,
+            "priority": 35,  # 默认在腾讯(30)之后；调高优先级即可接管实时量能快照
+            "supports_batch": True,
+            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
+        },
+        {
             "name": "TickFlow 行情",
             "type": "quote",
             "provider": "tickflow",
@@ -591,7 +631,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "东方财富事件日历",
             "type": "events",
             "provider": "eastmoney",
-            "config": {},
+            "config": {
+                "description": "A 股公告事件日历：业绩预告/快报、分红、停复牌、回购、增发、减持、诉讼处罚、重组等事件，含重要性、证券代码与链接。",
+            },
             "enabled": True,
             "priority": 0,
             "supports_batch": True,
@@ -736,6 +778,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "type": "chart",
             "provider": "xueqiu",
             "config": {
+                "description": "K 线截图：雪球个股日 K 页面截图（可配置视口与等待时间），用于分享/记录；需可访问雪球页面。",
                 "viewport": {"width": 1280, "height": 900},
                 "extra_wait_ms": 3000,
             },
@@ -749,6 +792,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "type": "chart",
             "provider": "eastmoney",
             "config": {
+                "description": "K 线截图：东方财富个股日 K 页面截图（可配置视口与等待时间），用于分享/记录；需可访问东财页面。",
                 "viewport": {"width": 1280, "height": 900},
                 "extra_wait_ms": 2000,
             },
@@ -850,10 +894,12 @@ def _seed_providers_by_type() -> dict[str, set[str]]:
 _MARKET_PRIORITY: dict[str, dict[str, int]] = {
     "kline": {
         "fuyao": 0, "tickflow": 5, "tdxquant": 10,
+        "mootdx": 15,
         "tencent": 20, "eastmoney": 30, "stooq": 40, "yahoo": 50,
     },
     "quote": {
         "fuyao": 0, "tdxquant": 10, "tickflow": 20,
+        "mootdx": 35,
         "tencent": 30, "eastmoney": 40, "sina": 50, "yfinance": 60,
     },
 }
@@ -1809,7 +1855,7 @@ async def lifespan(app):
         logger.warning(f"交易日历预热调度失败(降级为只判周末): {e}")
 
     global scheduler, price_alert_scheduler, paper_trading_scheduler, context_maintenance_scheduler
-    global news_brief_scheduler
+    global news_brief_scheduler, news_radar_scheduler
     scheduler = build_scheduler()
     scheduler.start()
     logger.info("Agent 调度器已启动")
@@ -1846,6 +1892,16 @@ async def lifespan(app):
         logger.error(f"早间消息汇总调度器启动失败: {e}")
     try:
         settings = Settings()
+        news_radar_scheduler = NewsRadarScheduler(
+            timezone=settings.app_timezone,
+            interval_seconds=180,
+        )
+        news_radar_scheduler.start()
+        logger.info("重要消息雷达调度器已启动")
+    except Exception as e:
+        logger.error(f"重要消息雷达调度器启动失败: {e}")
+    try:
+        settings = Settings()
         context_maintenance_scheduler = ContextMaintenanceScheduler(
             timezone=settings.app_timezone,
             evaluation_hour=4,
@@ -1878,6 +1934,9 @@ async def lifespan(app):
     if news_brief_scheduler:
         news_brief_scheduler.shutdown()
         logger.info("早间消息汇总调度器已关闭")
+    if news_radar_scheduler:
+        news_radar_scheduler.shutdown()
+        logger.info("重要消息雷达调度器已关闭")
     try:
         from src.platform.dataset import scheduler as dataset_scheduler
 

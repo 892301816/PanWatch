@@ -38,6 +38,7 @@ import BenchmarkShareCard from '@/components/BenchmarkShareCard'
 import DiagnosticsShareCard from '@/components/DiagnosticsShareCard'
 import DigestShareCard from '@/components/DigestShareCard'
 import HomeScreenerOverview from '@/components/HomeScreenerOverview'
+import './dashboard.css'
 
 function pct(v?: number | null, digits = 2): string {
   if (v == null || !isFinite(v)) return '--'
@@ -424,30 +425,57 @@ export default function DashboardPage() {
   }, [brief])
 
   return (
-    <div className="page-container pb-10">
+    <div className="dashboard-v2 dark">
       {/* 顶部:标题 + 刷新 + 日期/市场状态 pills */}
-      <div className="mb-3 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-        <div className="flex items-center gap-2">
+      <header className="dashboard-masthead">
+        <div className="dashboard-title-group">
           <h1 className="text-[20px] font-bold tracking-tight text-foreground md:text-[22px]">今日该看什么</h1>
-          <Button onClick={load} disabled={loading} size="sm" variant="ghost" className="h-7 px-2">
+          <Button onClick={load} disabled={loading} size="sm" variant="ghost" className="dashboard-refresh h-7 px-2" aria-label="刷新首页">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </Button>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          {refreshedAt && <span className="text-muted-foreground">{formatHeaderTime(refreshedAt)}</span>}
+        <div className="dashboard-status-group">
+          {refreshedAt && <span className="dashboard-refreshed-at">{formatHeaderTime(refreshedAt)}</span>}
           {marketStatus.map((m) => (
-            <span key={m.code} className="inline-flex items-center gap-1.5 rounded-full bg-accent/40 px-2 py-0.5">
+            <span key={m.code} className="dashboard-market-pill inline-flex items-center gap-1.5 rounded-full bg-accent/40 px-2 py-0.5">
               <span className={`h-1.5 w-1.5 rounded-full ${m.is_trading ? 'bg-amber-500' : 'bg-muted-foreground/40'}`} />
               <span className="text-muted-foreground">{m.name}</span>
             </span>
           ))}
         </div>
-      </div>
+      </header>
+
+      {/* 指数走势：置于首页顶部，作为市场温度条的视觉锚点 */}
+      <section className="dashboard-indices" aria-label="指数走势">
+        {indices.slice(0, 8).map((ix) => {
+          const dir = ix.change_pct == null ? '' : ix.change_pct > 0 ? 'is-up' : ix.change_pct < 0 ? 'is-down' : ''
+          return (
+            <article key={`${ix.market}:${ix.symbol}`} className={`dashboard-index ${dir}`}>
+              <div className="dashboard-index-top flex items-start justify-between gap-1">
+                <div className="min-w-0">
+                  <div className="dashboard-index-name truncate text-[11px] text-muted-foreground">{ix.name}</div>
+                  <div className="dashboard-index-value font-mono text-[15px] text-foreground">
+                    {ix.current_price != null ? ix.current_price.toFixed(2) : '--'}
+                  </div>
+                </div>
+                <span className={`dashboard-index-chip shrink-0 rounded px-1 py-0.5 font-mono text-[10px] ${pctChipCls(ix.change_pct)}`}>
+                  {ix.change_pct != null ? pct(ix.change_pct) : '--'}
+                </span>
+              </div>
+              {ix.spark && ix.spark.length >= 2 && (
+                <div className="dashboard-index-spark mt-1.5">
+                  <Sparkline data={ix.spark} height={26} className={moveColor(ix.change_pct)} />
+                </div>
+              )}
+            </article>
+          )
+        })}
+      </section>
 
       <HomeScreenerOverview />
 
-      <div className="mb-3 grid items-start gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
-        <div className="card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3 text-[11px]">
+      <div className="dashboard-strategy-row">
+        <div className="dashboard-strategy card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3 text-[11px]">
         <ShieldCheck className="h-4 w-4 shrink-0 text-primary" />
         <span className="text-[12px] font-medium text-foreground">交易策略</span>
         {globalStrategy ? (
@@ -484,8 +512,8 @@ export default function DashboardPage() {
       </div>
 
       {/* 组合速览条:今日盈亏 hero + 累计浮盈 + 60日超额 + 仓位% + mini 净值走势 */}
-      <div className="card mb-3 p-4">
-        <div className="mb-3 flex items-center gap-2">
+      <div className="card dashboard-panel dashboard-portfolio">
+        <div className="dashboard-panel-head mb-3 flex items-center gap-2">
           <Wallet className="h-4 w-4 shrink-0 text-primary" />
           <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">组合总览</h2>
           <span className="hidden min-w-0 truncate text-[11px] text-muted-foreground sm:inline">今日盈亏 · 累计浮盈 · 组合体检</span>
@@ -495,7 +523,7 @@ export default function DashboardPage() {
             {summaryLoading ? '加载中…' : '暂无持仓,添加持仓后这里展示今日盈亏与组合走势'}
           </div>
         ) : (
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div className="dashboard-portfolio-summary flex flex-wrap items-center gap-x-6 gap-y-3">
             <div>
               <div className="text-[11px] text-muted-foreground">今日盈亏</div>
               <div className={`font-mono text-[22px] font-bold leading-tight ${moveColor(dailyPnl)}`}>{fmtMoney(dailyPnl)}</div>
@@ -532,8 +560,8 @@ export default function DashboardPage() {
             </div>
           </div>
         )}
-          {hasHoldings && <div className="mt-4 border-t border-border/60 pt-4">
-          <div className="mb-2 flex items-center gap-2">
+          {hasHoldings && <div className="dashboard-health mt-4 border-t border-border/60 pt-4">
+          <div className="dashboard-subhead mb-2 flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0 text-primary" />
             <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">组合体检</h2>
             {benchReady && (
@@ -677,35 +705,13 @@ export default function DashboardPage() {
           </div>}
       </div>
 
-      {/* 指数走势 pills */}
-      <div className="mb-3 grid grid-cols-2 gap-2.5 md:grid-cols-4">
-        {indices.slice(0, 8).map((ix) => (
-          <div key={`${ix.market}:${ix.symbol}`} className="card-subtle relative p-2.5">
-            <div className="flex items-start justify-between gap-1">
-              <div className="min-w-0">
-                <div className="truncate text-[11px] text-muted-foreground">{ix.name}</div>
-                <div className="font-mono text-[15px] text-foreground">
-                  {ix.current_price != null ? ix.current_price.toFixed(2) : '--'}
-                </div>
-              </div>
-              <span className={`shrink-0 rounded px-1 py-0.5 font-mono text-[10px] ${pctChipCls(ix.change_pct)}`}>
-                {ix.change_pct != null ? pct(ix.change_pct) : '--'}
-              </span>
-            </div>
-            {ix.spark && ix.spark.length >= 2 && (
-              <div className="mt-1.5">
-                <Sparkline data={ix.spark} height={26} className={moveColor(ix.change_pct)} />
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-
       {/* 主体:要紧事(7) | 体检(5);机会(5) | 简报(7) */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      <div className="dashboard-main-grid">
+        <HomeThemeStrength />
+
         {/* 今日要紧事(主角) */}
-        <div className="card p-3 lg:col-span-7 sm:p-4">
-          <div className="mb-2 flex items-center gap-2">
+        <div className="card dashboard-panel dashboard-today">
+          <div className="dashboard-panel-head mb-2 flex items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-primary" />
             <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold">今日要紧事</h2>
             {/* 窄屏放不下副标题和按钮文案,只留主标题与图标 */}
@@ -725,7 +731,7 @@ export default function DashboardPage() {
             )}
           </div>
           {strategyHits.length > 0 && (
-            <div className="mb-2.5 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
+            <div className="dashboard-callout dashboard-callout-amber mb-2.5 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
               <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                 策略信号
                 <span className="font-normal text-muted-foreground">按你的策略卡自动检查</span>
@@ -767,7 +773,7 @@ export default function DashboardPage() {
           )}
 
           {/* 早间消息汇总：每个交易日 08:00 生成并推送 */}
-          <div className="mb-2.5 rounded-lg border border-primary/25 bg-primary/5 p-2.5">
+          <div className="dashboard-callout dashboard-callout-blue mb-2.5 rounded-lg border border-primary/25 bg-primary/5 p-2.5">
             <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-primary">
               <Sparkles className="h-3.5 w-3.5" />
               早间消息汇总
@@ -831,7 +837,7 @@ export default function DashboardPage() {
               <div className="py-6 text-center text-[12px] text-muted-foreground">今日暂无明显异动或触发信号 ✓</div>
             )
           ) : (
-            <div className="divide-y divide-border/40">
+            <div className="dashboard-feed divide-y divide-border/40">
               {feed.map((it, i) => {
                 const badge = FEED_BADGE[it.type] || { label: it.type, cls: 'bg-accent text-muted-foreground' }
                 return (
@@ -856,8 +862,8 @@ export default function DashboardPage() {
         </div>
 
         {/* 机会精选 */}
-        <div className="card p-4 lg:col-span-5">
-          <div className="mb-2 flex items-center justify-between">
+        <div className="card dashboard-panel dashboard-opportunities">
+          <div className="dashboard-panel-head mb-2 flex items-center justify-between">
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <Sparkles className="h-4 w-4 text-primary" />
               机会精选
@@ -873,7 +879,7 @@ export default function DashboardPage() {
           {opportunities.length === 0 ? (
             <div className="py-6 text-center text-[12px] text-muted-foreground">{overviewLoading ? '加载中…' : '暂无活跃机会信号'}</div>
           ) : (
-            <div className="divide-y divide-border/40">
+            <div className="dashboard-opportunity-list divide-y divide-border/40">
               {opportunities.slice(0, 3).map((o) => {
                 const score = Math.max(0, Math.min(100, o.rank_score ?? o.score ?? 0))
                 return (
@@ -905,8 +911,8 @@ export default function DashboardPage() {
 
         {/* 盘前/盘后简报 */}
         {brief && (brief.title || brief.content) && (
-          <div className="card p-4 lg:col-span-7">
-            <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="card dashboard-panel dashboard-brief">
+            <div className="dashboard-panel-head mb-1 flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 text-sm font-semibold">
                 <Newspaper className="h-4 w-4 text-primary" />
                 {brief.agent_label}
@@ -935,7 +941,6 @@ export default function DashboardPage() {
             )}
           </div>
         )}
-        <HomeThemeStrength />
       </div>
 
       <DiscoveryPanel monitorStocks={scan} onOpenStock={openStock} />

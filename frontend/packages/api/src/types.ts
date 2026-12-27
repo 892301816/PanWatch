@@ -36,6 +36,8 @@ export interface DataSource {
   name: string
   type: string
   provider: string
+  /** 可获取的数据范围说明（后端按 type + provider 生成）。 */
+  capability?: string
   config: Record<string, unknown>
   enabled: boolean
   priority: number

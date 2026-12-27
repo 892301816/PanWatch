@@ -121,6 +121,9 @@ const PROVIDER_CREDENTIAL_FIELDS: Record<string, CredentialFieldDef[]> = {
   tdxquant: [
     { key: 'api_key', label: 'TdxQuant API Key', placeholder: 'TDX...（留空则读 TDXQUANT_API_KEY）', secret: true, help: '通达信商城创建，按积分计费' },
   ],
+  mootdx: [
+    { key: 'server', label: '通达信节点（可选）', placeholder: 'ip:port，多个节点用逗号分隔；留空自动选择公共节点', help: 'A股分钟K/实时快照（tdxdata 新协议）；例如 101.35.121.35:7709，不可达时会自动切换/回退下一数据源' },
+  ],
 }
 
 const emptyForm: DataSourceForm = {
@@ -336,6 +339,10 @@ export default function DataSourcesPage() {
                           </span>
                         )}
                       </div>
+                      <p className="mt-1 max-w-3xl text-[11px] leading-relaxed text-muted-foreground/90">
+                        <span className="mr-1 text-muted-foreground/70">可获取：</span>
+                        {source.capability || String((source.config || {}).description || '能力说明待补充')}
+                      </p>
                     </div>
                   </div>
                   <div className="flex items-center gap-1 flex-shrink-0">
@@ -432,7 +439,14 @@ export default function DataSourcesPage() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>数据源设置 - {form.name}</DialogTitle>
-            <DialogDescription>{form.provider}</DialogDescription>
+            <DialogDescription>
+              {form.provider}
+              {(() => {
+                const current = sources.find(s => s.id === editId)
+                const capability = current?.capability || String((form.config || {}).description || '')
+                return capability ? ` · 可获取：${capability}` : ''
+              })()}
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 mt-2">
             <div className="grid grid-cols-2 gap-4">

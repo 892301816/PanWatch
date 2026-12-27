@@ -187,6 +187,20 @@ cd frontend && pnpm install && pnpm dev       # 前端 :5183
 前端 dev server 跑在 `http://localhost:5183`，并把 `/api` 代理到 `127.0.0.1:8000`。
 前端用 `:5183` 而非默认 `:5173`，是为了和 BeeCount-Cloud 等本地常驻前端错开。
 
+**可选：通达信 mootdx 分钟行情**（不装也能启动，数据源页自动回退到其他源）：
+
+```bash
+# 2026-09 起通达信公共服务器停用旧 mootdx/tdxpy 协议，这里改用 tdxdata 新协议客户端（纯 Python、零依赖）
+python -m pip install --no-deps -r requirements-mootdx.txt
+```
+
+安装后重启后端，在「数据源」页的「行情 & K线」分组会看到两个内置源：
+
+- **通达信mootdx分钟K**（`type=kline provider=mootdx`）：A 股 `1/5/15/30/60` 分钟 K 线，返回每根 K 的成交量（手）与成交额（元）；默认排在分钟链腾讯之前，日 K 请求返回空，仍走后续日线源。可在页面用上下箭头调整优先级，或在设置里改 `config.server`（如 `101.35.121.35:7709`）与 `timeout`。数据源页测试只取 A 股样本，失败时显示真实原因（超时/解析错误/空数据/连接失败）。
+- **通达信mootdx行情**（`type=quote provider=mootdx`）：A 股实时快照（现价/开高低/昨收/累计成交量额），默认排在腾讯之后，需要实时量能时可上移。它不提供 PE/PB/换手率/量比；若把这些字段放在首位，缺失字段不会由后面的腾讯自动补齐，依赖这些字段的话请保留腾讯在前。
+
+容器化部署若使用 `/app/extra-deps`（`PYTHONPATH`）机制，可用 `pip install --target ../python-deps --no-deps -r requirements-mootdx.txt` 把 `tdxdata` 装到 extra-deps 后重启容器，无需重建镜像。公共通达信节点无 SLA，首次使用请在数据源页点「测试」核对返回；不可达时请求会自动回退腾讯/其他已启用源。
+
 </details>
 
 <details>

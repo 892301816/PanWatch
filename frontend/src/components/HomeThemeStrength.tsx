@@ -78,8 +78,8 @@ export default function HomeThemeStrength() {
   const items = (data?.items || []).slice(0, 10)
 
   return <>
-    <section className="card min-w-0 p-4 lg:col-span-12" aria-label="题材强度速览">
-      <header className="flex flex-wrap items-center gap-2">
+    <section className="card dashboard-panel dashboard-theme-panel min-w-0" aria-label="题材强度速览">
+      <header className="dashboard-panel-head flex flex-wrap items-center gap-2">
         <Flame className="h-4 w-4 text-orange-400" aria-hidden="true" />
         <h2 className="text-sm font-semibold">题材强度</h2>
         {data?.trade_date && <span className="text-[11px] text-muted-foreground">{data.trade_date} · 取选股题材强度前 10</span>}
@@ -88,22 +88,22 @@ export default function HomeThemeStrength() {
         </Link>
       </header>
 
-      {items.length > 0 ? <ol className="mt-3 grid min-w-0 gap-1.5 lg:grid-cols-2">
+      {items.length > 0 ? <ol className="dashboard-theme-list mt-3 grid min-w-0 gap-1.5 lg:grid-cols-2">
         {items.map((item, index) => <li key={item.code} className="min-w-0">
           <button
             type="button"
             onClick={() => setSelected(item)}
-            className="flex w-full min-w-0 items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="dashboard-theme-row flex w-full min-w-0 items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={`查看 ${item.name} 题材详情`}
           >
-            <span className="w-5 shrink-0 text-center text-[10px] font-semibold tabular-nums text-muted-foreground">#{index + 1}</span>
+            <span className="dashboard-theme-rank w-5 shrink-0 text-center text-[10px] font-semibold tabular-nums text-muted-foreground">#{index + 1}</span>
             <span className="min-w-0 flex-1">
               <span className="flex min-w-0 items-center gap-1.5 text-xs">
                 <span className="min-w-0 flex-1 truncate font-medium" title={item.name}>{item.name}</span>
                 <span className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] ${stageTone(item.stage || '')}`}>{item.stage}</span>
-                <b className="w-7 shrink-0 text-right text-sm font-semibold tabular-nums">{item.score.toFixed(0)}</b>
+                <b className="dashboard-theme-score w-7 shrink-0 text-right text-sm font-semibold tabular-nums">{item.score.toFixed(0)}</b>
               </span>
-              <span className="mt-1 block h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+              <span className="dashboard-theme-bar mt-1 block h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
                 <span className="block h-full rounded-full bg-gradient-to-r from-orange-400 to-rose-500" style={{ width: `${Math.max(4, Math.min(100, item.score))}%` }} />
               </span>
               <span className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-muted-foreground">
@@ -116,7 +116,7 @@ export default function HomeThemeStrength() {
         </li>)}
       </ol> : <p role="status" className="mt-2 text-xs text-muted-foreground">{failed ? '题材强度读取失败' : '正在读取题材强度…'}</p>}
 
-      {ai?.available && ai.summary && <p className="mt-2 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
+      {ai?.available && ai.summary && <p className="dashboard-theme-ai mt-2 line-clamp-2 text-[11px] leading-5 text-muted-foreground">
         <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">AI</span>{ai.summary}
       </p>}
     </section>

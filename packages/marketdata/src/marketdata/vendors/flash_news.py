@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from marketdata.http import market_get
 from marketdata.symbol import Symbol
@@ -21,6 +21,7 @@ from marketdata.types import FlashNews
 from marketdata.vendors.base import FlashNewsVendor as _FlashNewsVendorBase
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_CN_TZ = timezone(timedelta(hours=8))
 
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -54,6 +55,29 @@ def _parse_datetime_str(s, fmt: str = "%Y-%m-%d %H:%M:%S") -> datetime:
         return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
         return _EPOCH
+
+
+def _parse_cn_datetime_str(s, fmt: str = "%Y-%m-%d %H:%M:%S") -> datetime:
+    """中文快讯接口返回的北京时间字符串 → aware UTC datetime。
+
+    实测新浪 create_time、东财 showTime、金十 time 都是不带时区的北京时间；
+    之前按 UTC 解析会让这些消息整体偏移 +8 小时（在消息页显示成未来时间）。
+    纯数字字符串仍按秒级 epoch 解析；解析失败回退 EPOCH。
+    """
+    if s is None:
+        return _EPOCH
+    text = str(s).strip()
+    if not text:
+        return _EPOCH
+    if text.isdigit():
+        return _parse_epoch_seconds(text)
+    for candidate_fmt, candidate in ((fmt, text), ("%Y-%m-%d %H:%M:%S", text[:19])):
+        try:
+            local = datetime.strptime(candidate, candidate_fmt)
+            return local.replace(tzinfo=_CN_TZ).astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            continue
+    return _EPOCH
 
 
 def _extract_symbol_code(entry) -> str:
@@ -243,7 +267,7 @@ class SinaFlashNewsVendor(_FlashNewsVendorBase):
                 content = (item.get("rich_text") or item.get("content") or item.get("text") or "").strip()
                 if not content:
                     continue
-                publish_time = _parse_datetime_str(item.get("create_time"))
+                publish_time = _parse_cn_datetime_str(item.get("create_time"))
                 result.append(
                     FlashNews(
                         source="sina",
@@ -307,7 +331,7 @@ class EastmoneyFlashNewsVendor(_FlashNewsVendorBase):
                 content = (item.get("summary") or "").strip()
                 if not title and not content:
                     continue
-                publish_time = _parse_datetime_str(item.get("showTime"))
+                publish_time = _parse_cn_datetime_str(item.get("showTime"))
                 result.append(
                     FlashNews(
                         source="eastmoney",
@@ -455,7 +479,7 @@ class Jin10FlashNewsVendor(_FlashNewsVendorBase):
                         external_id=str(item.get("id", "")),
                         title=title,
                         content=content,
-                        publish_time=_parse_datetime_str(item.get("time")),
+                        publish_time=_parse_cn_datetime_str(item.get("time")),
                         symbols=[],
                         importance=max(0, min(importance, 3)),
                         url="",

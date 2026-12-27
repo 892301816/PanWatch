@@ -133,3 +133,34 @@ def test_reconcile_refreshes_legacy_seed_test_symbols_but_keeps_custom_values():
     assert seeded.test_symbols == ["600519", "601127", "00700", "00386", "AAPL", "NVDA"]
     assert custom.test_symbols == ["688981"]
     db.close()
+
+
+def test_reconcile_seeds_mootdx_for_minute_kline_and_quote():
+    """新库/老库都会补齐 mootdx provider，且默认排在腾讯分钟链之前/行情腾讯之后。"""
+    db = _make_session()
+    server.reconcile_data_sources(db)
+    rows = {
+        (row.type, row.provider): row
+        for row in db.query(DataSource).filter(DataSource.provider == "mootdx").all()
+    }
+    assert set(rows) == {("kline", "mootdx"), ("quote", "mootdx")}
+
+    kline = rows[("kline", "mootdx")]
+    quote = rows[("quote", "mootdx")]
+    assert kline.enabled is True and kline.priority == 15
+    assert quote.enabled is True and quote.priority == 35
+    assert quote.supports_batch is True
+    assert "server" in (kline.config or {}) and "timeout" in (quote.config or {})
+    assert kline.test_symbols and len(kline.test_symbols) == 6
+
+    # 对账的合法性判断：mootdx 属于包内已注册 provider，不是孤儿
+    from src.modules.administration.api.datasources import _is_orphan
+
+    assert _is_orphan("kline", "mootdx") is False
+    assert _is_orphan("quote", "mootdx") is False
+
+    from server import _MARKET_PRIORITY
+
+    assert _MARKET_PRIORITY["kline"]["mootdx"] < _MARKET_PRIORITY["kline"]["tencent"]
+    assert _MARKET_PRIORITY["quote"]["mootdx"] > _MARKET_PRIORITY["quote"]["tencent"]
+    db.close()

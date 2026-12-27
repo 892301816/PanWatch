@@ -1,4 +1,4 @@
-"""消息聚合服务 —— **只做收集与分类，不产出任何交易信号**。
+"""消息聚合服务 —— 收集、分类，并用可解释规则标出重要线索（不产出交易信号）。
 
 这个页面的用途是"观察最近发生了什么"，不是找买卖点。所以这里不做评分、不建议、
 不排成"机会榜"，只把信息按用户的四个维度摆清楚：
@@ -59,6 +59,7 @@ CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "涨价", "提价", "涨价函", "量产", "技术突破", "投产", "扩产", "产能",
         "专利", "中标", "供货", "商业化", "订单", "产能利用率", "新产线",
         "签约", "开工", "下线", "交付", "首批", "量产", "上市申请", "获批",
+        "稀土", "永磁", "氧化镨钕", "镨钕", "现货走高", "供需缺口",
     )),
 )
 
@@ -83,16 +84,37 @@ class Message:
     symbols: list[str] = field(default_factory=list)   # 消息提到/关联的股票
     in_watchlist: bool = False                          # 是否命中自选股
     in_position: bool = False                           # 是否命中持仓股
+    # 重要消息雷达（规则标签，仅提示研究线索）
+    event: str = ""
+    sectors: list[str] = field(default_factory=list)
+    valuable: bool = False
+    push_worthy: bool = False
+    digest: bool = False
+    valuable_reason: str = ""
+    radar_score: int = 0
+    related_symbols: list[str] = field(default_factory=list)
+
+    @property
+    def time_str(self) -> str:
+        return self.time
 
 
 def classify_category(title: str, content: str = "") -> str:
-    """按关键词把消息分桶。先匹配 CATEGORY_RULES 的顺序,都不中归"其他"。"""
-    text = f"{title or ''} {content or ''}"
-    if not text.strip():
+    """按关键词把消息分桶。先看标题再看正文，先匹配到的桶胜出。
+
+    标题通常点明主体（如“商务部就美方…”应归政策监管，而不是因为正文出现
+    “美国总统”就被归到海外地缘）；标题没有任何规则命中时再回退到全文。
+    """
+    title_text = (title or "").strip()
+    full_text = f"{title_text} {content or ''}".strip()
+    if not full_text:
         return CATEGORY_OTHER
-    for name, words in CATEGORY_RULES:
-        if any(w in text for w in words):
-            return name
+    for text in (title_text, full_text):
+        if not text:
+            continue
+        for name, words in CATEGORY_RULES:
+            if any(w in text for w in words):
+                return name
     return CATEGORY_OTHER
 
 
@@ -281,6 +303,118 @@ def _start_news_refresh(tracked: list[str], *, force: bool = False) -> None:
     _RAW_CACHE["task"] = asyncio.create_task(_refresh_cached_news(tracked))
 
 
+def build_message_objects(
+    raw_rows: list[dict],
+    *,
+    watch: set[str],
+    positions: set[str],
+    hours: int = 24,
+    now=None,
+) -> list[Message]:
+    """把原始新闻行转换成带分类/雷达标签的 Message 列表。
+
+    消息页（collect_messages）与重要消息雷达（news_radar）共用这一层，保证
+    页面看到的标签与推送/触发 Agent 使用的判断完全一致。
+    """
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    from src.modules.market import news_radar
+
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cutoff = current.astimezone(timezone.utc) - timedelta(hours=max(1, hours))
+    messages: list[Message] = []
+    seen: set[str] = set()
+    for raw in raw_rows or []:
+        dt = raw.get("datetime")
+        if dt is None:
+            continue
+        # publish_time 是 aware(UTC)；naive 的按 UTC 处理
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt < cutoff:
+            continue
+        mid = raw.get("id") or ""
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+
+        title = raw.get("title") or ""
+        content = raw.get("content") or ""
+        symbols = [str(s).strip() for s in (raw.get("symbols") or []) if s]
+        hit_watch = bool(watch and any(s in watch for s in symbols))
+        hit_position = bool(positions and any(s in positions for s in symbols))
+        base_importance = raw.get("importance") or 0
+        importance = compute_importance(title, base_importance)
+        analysis = news_radar.analyze_message(
+            title,
+            content,
+            source_importance=importance,
+            symbols=symbols,
+            in_watchlist=hit_watch,
+            in_position=hit_position,
+        )
+        messages.append(
+            Message(
+                id=mid,
+                source=raw.get("source") or "",
+                title=title,
+                content=content,
+                time=dt.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M"),
+                ts=dt.timestamp(),
+                url=raw.get("url") or "",
+                category=classify_category(title, content),
+                importance=importance,
+                symbols=symbols,
+                in_watchlist=hit_watch,
+                in_position=hit_position,
+                event=analysis["event"],
+                sectors=analysis["sectors"],
+                valuable=analysis["valuable"],
+                push_worthy=analysis["push_worthy"],
+                digest=analysis["digest"],
+                valuable_reason=analysis["valuable_reason"],
+                radar_score=analysis["radar_score"],
+            )
+        )
+
+    # 板块 → 关联股票池（只取自选/持仓，避免把全市场蹭热点标的都列出来）。
+    sector_symbols: dict[str, list[str]] = {}
+    for m in messages:
+        if m.digest:
+            continue
+        for sector in m.sectors[:2]:
+            for sym in m.symbols:
+                if sym in watch or sym in positions:
+                    bucket = sector_symbols.setdefault(sector, [])
+                    if sym not in bucket:
+                        bucket.append(sym)
+    for m in messages:
+        related: list[str] = []
+        for sector in m.sectors[:2]:
+            for sym in sector_symbols.get(sector, []):
+                if sym not in related:
+                    related.append(sym)
+        for sym in m.symbols:
+            if (sym in watch or sym in positions) and sym not in related:
+                related.append(sym)
+        m.related_symbols = related[:8]
+
+    # 命中持仓(◆)最优先，其次自选(★)，再是重要线索、评分、重要性、时间
+    messages.sort(
+        key=lambda m: (
+            not m.in_position,
+            not m.in_watchlist,
+            not m.valuable,
+            -m.radar_score,
+            -m.importance,
+            -m.ts,
+        )
+    )
+    return messages
+
+
 async def collect_messages(
     *,
     hours: int = 24,
@@ -308,49 +442,9 @@ async def collect_messages(
     _start_news_refresh(sorted(tracked), force=refresh)
     flash, stock_news = list(_RAW_CACHE["rows"] or []), []
 
-    from datetime import datetime, timedelta, timezone
-
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, hours))
-    messages: list[Message] = []
-    seen: set[str] = set()
-
-    for raw in flash + stock_news:
-        dt = raw.get("datetime")
-        if dt is None:
-            continue
-        # publish_time 是 aware(UTC);naive 的按 UTC 处理
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if dt < cutoff:
-            continue
-
-        mid = raw["id"]
-        if mid in seen:
-            continue
-        seen.add(mid)
-
-        title = raw["title"]
-        symbols = [str(s).strip() for s in (raw.get("symbols") or []) if s]
-        hit_watch = bool(watch and any(s in watch for s in symbols))
-        hit_position = bool(positions and any(s in positions for s in symbols))
-
-        messages.append(Message(
-            id=mid,
-            source=raw["source"],
-            title=title,
-            content=raw["content"],
-            time=dt.astimezone(__import__("zoneinfo").ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M"),
-            ts=dt.timestamp(),
-            url=raw["url"],
-            category=classify_category(title, raw["content"]),
-            importance=compute_importance(title, raw["importance"]),
-            symbols=symbols,
-            in_watchlist=hit_watch,
-            in_position=hit_position,
-        ))
-
-    # 第 3 层:命中持仓(◆)优先,其次自选(★);第 4 层:重要性;再按时间
-    messages.sort(key=lambda m: (not m.in_position, not m.in_watchlist, -m.importance, -m.ts))
+    messages = build_message_objects(
+        flash + stock_news, watch=watch, positions=positions, hours=hours
+    )
 
     # 分类统计在过滤前算,这样切到某个分类时还能看到全貌
     counts: dict[str, int] = {}
@@ -358,6 +452,7 @@ async def collect_messages(
         counts[m.category] = counts.get(m.category, 0) + 1
     watch_count = sum(1 for m in messages if m.in_watchlist)
     position_count = sum(1 for m in messages if m.in_position)
+    valuable_count = sum(1 for m in messages if m.valuable)
     source_counts: dict[str, int] = {}
     for m in messages:
         source_counts[m.source] = source_counts.get(m.source, 0) + 1
@@ -385,6 +480,7 @@ async def collect_messages(
         "watchlist_hits": watch_count,
         "position_size": len(positions),
         "position_hits": position_count,
+        "valuable_count": valuable_count,
         "category_counts": counts,
         "source_counts": source_counts,
         "items": [
@@ -400,6 +496,13 @@ async def collect_messages(
                 "symbols": m.symbols,
                 "in_watchlist": m.in_watchlist,
                 "in_position": m.in_position,
+                "event": m.event,
+                "sectors": m.sectors,
+                "valuable": m.valuable,
+                "push_worthy": m.push_worthy,
+                "valuable_reason": m.valuable_reason,
+                "radar_score": m.radar_score,
+                "related_symbols": m.related_symbols,
             }
             for m in messages
         ],
@@ -476,7 +579,18 @@ def _build_brief_payload(messages: list[dict], category_counts: dict) -> str:
                         break
                 if labels:
                     hint = f"〔标的: {'、'.join(labels)}〕"
-            lines.append(f"- [{m['time']}][{m['source']}]{marks}{hint} {m['title']}")
+            extras: list[str] = []
+            if m.get("valuable"):
+                extras.append("重要线索")
+            if m.get("sectors"):
+                extras.append("板块:" + "/".join(m["sectors"][:4]))
+            if m.get("valuable_reason"):
+                extras.append("理由:" + m["valuable_reason"][:80])
+            content = str(m.get("content") or "").replace("\n", " ").strip()
+            if content and content not in str(m.get("title") or ""):
+                extras.append("正文:" + content[:80])
+            extra = (" ｜ " + "；".join(extras)) if extras else ""
+            lines.append(f"- [{m['time']}][{m['source']}]{marks}{hint} {m['title']}{extra}")
         lines.append("")
     return "\n".join(lines)
 

@@ -175,8 +175,8 @@ export default function DiscoveryPanel({ monitorStocks, onOpenStock }: Props) {
 
   return (
     <>
-      <div className="mt-3">
-        <div className="mb-2 flex items-center justify-between">
+      <div className="dashboard-discovery">
+        <div className="dashboard-panel-head dashboard-discovery-head mb-2 flex items-center justify-between">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
             <Layers className="h-4 w-4 text-primary" />
             机会发现
@@ -212,8 +212,8 @@ export default function DiscoveryPanel({ monitorStocks, onOpenStock }: Props) {
           </div>
         </div>
 
-        <div className="card p-4">
-          <div className="mb-3 flex items-center gap-1.5">
+        <div className="card dashboard-panel dashboard-discovery-panel p-4">
+          <div className="dashboard-discovery-tabs mb-3 flex items-center gap-1.5">
             <button
               onClick={() => {
                 setDiscoverTab('boards')

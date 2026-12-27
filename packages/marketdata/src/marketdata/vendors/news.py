@@ -19,7 +19,7 @@ from __future__ import annotations
 import json as json_module
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from marketdata.http import market_get, market_post, record_error
 from marketdata.symbol import Symbol
@@ -33,6 +33,7 @@ _UA = (
 )
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_CN_TZ = timezone(timedelta(hours=8))
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -60,6 +61,29 @@ def _parse_datetime_str(s, fmt: str = "%Y-%m-%d %H:%M:%S") -> datetime:
         pass
     try:
         return datetime.strptime(text[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return _EPOCH
+
+
+def _parse_cn_datetime_str(s, fmt: str = "%Y-%m-%d %H:%M:%S") -> datetime:
+    """东财/公告接口返回的北京时间字符串 → aware UTC datetime。
+
+    东财个股资讯的 date、公告的 notice_date 都是不带时区的北京时间；之前按
+    UTC 解析会使消息时间晚 8 小时。纯日期按北京时间当日 00:00 处理；解析失败
+    沿用原逻辑回退 EPOCH。
+    """
+    text = str(s or "").strip()
+    if not text:
+        return _EPOCH
+    for candidate_fmt, candidate in ((fmt, text), (fmt, text[:19])):
+        try:
+            local = datetime.strptime(candidate, candidate_fmt)
+            return local.replace(tzinfo=_CN_TZ).astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            continue
+    try:
+        local = datetime.strptime(text[:10], "%Y-%m-%d")
+        return local.replace(tzinfo=_CN_TZ).astimezone(timezone.utc)
     except (ValueError, TypeError):
         return _EPOCH
 
@@ -319,7 +343,7 @@ def _parse_eastmoney_news_item(item: dict, symbol: str) -> NewsArticle | None:
     content = _strip_html(item.get("content", ""))
 
     url = item.get("url", "") or f"https://finance.eastmoney.com/a/{external_id}.html"
-    publish_time = _parse_datetime_str(item.get("date", ""))
+    publish_time = _parse_cn_datetime_str(item.get("date", ""))
 
     return NewsArticle(
         source="eastmoney_news",
@@ -411,7 +435,7 @@ def _parse_ann_item(item: dict, symbols: list[str]) -> NewsArticle | None:
     if not title:
         return None
 
-    publish_time = _parse_datetime_str(item.get("notice_date", ""))
+    publish_time = _parse_cn_datetime_str(item.get("notice_date", ""))
 
     columns = item.get("columns", []) or []
     column_names = [str(c.get("column_name") or "") for c in columns]

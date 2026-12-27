@@ -43,6 +43,7 @@ from marketdata.vendors.news import (
     EastmoneyStockNewsVendor,
     XueqiuNewsVendor,
 )
+from marketdata.vendors.mootdx import MootdxKlineVendor, MootdxQuoteVendor
 from marketdata.vendors.northbound import HexinNorthboundVendor
 from marketdata.vendors.sina import SinaQuoteVendor
 from marketdata.vendors.tencent import TencentQuoteVendor
@@ -55,6 +56,7 @@ VENDOR_CLASSES_BY_TYPE: dict[str, dict[str, type]] = {
         "fuyao": FuyaoQuoteVendor,
         "tdxquant": TdxQuantQuoteVendor,
         "tickflow": TickFlowQuoteVendor,
+        "mootdx": MootdxQuoteVendor,
         "tencent": TencentQuoteVendor,
         "sina": SinaQuoteVendor,
         "eastmoney": EastmoneyQuoteVendor,
@@ -64,6 +66,7 @@ VENDOR_CLASSES_BY_TYPE: dict[str, dict[str, type]] = {
         "fuyao": FuyaoKlineVendor,
         "tickflow": TickFlowKlineVendor,
         "tdxquant": TdxQuantKlineVendor,
+        "mootdx": MootdxKlineVendor,
         "tencent": TencentKlineVendor,
         "stooq": StooqKlineVendor,
         "eastmoney": EastmoneyKlineVendor,

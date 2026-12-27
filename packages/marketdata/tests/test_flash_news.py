@@ -143,7 +143,8 @@ def test_sina_parses_ext_stocks_and_time(monkeypatch):
     assert first.source == "sina"
     assert first.external_id == "2001"
     assert first.content == "沪指高开0.5%,两市成交额破万亿"
-    assert first.publish_time == datetime(2026, 7, 16, 9, 31, 0, tzinfo=timezone.utc)
+    # 接口返回的是北京时间（UTC+8），统一存为 aware UTC
+    assert first.publish_time == datetime(2026, 7, 16, 1, 31, 0, tzinfo=timezone.utc)
     assert first.symbols == ["sh600519", "000001"]
 
     second = out[1]
@@ -211,7 +212,8 @@ def test_eastmoney_parses_title_summary_time(monkeypatch):
     assert first.source == "eastmoney"
     assert first.title == "机构:三季度A股有望震荡上行"
     assert first.content == "多家机构发布三季度策略展望"
-    assert first.publish_time == datetime(2026, 7, 16, 11, 20, 0, tzinfo=timezone.utc)
+    # showTime 为北京时间 11:20 → UTC 03:20
+    assert first.publish_time == datetime(2026, 7, 16, 3, 20, 0, tzinfo=timezone.utc)
     assert first.symbols == []
     assert first.importance == 0
 
@@ -352,7 +354,8 @@ def test_jin10_parses_content_time_and_importance(monkeypatch):
     assert n.external_id == "20261011162350281800"
     assert n.title == "哈药股份：公司董事兼总裁被立案"
     assert n.content.startswith("【哈药股份")
-    assert n.publish_time == datetime(2026, 10, 11, 16, 23, 50, tzinfo=timezone.utc)
+    # 金十 time 为北京时间 16:23:50 → UTC 08:23:50
+    assert n.publish_time == datetime(2026, 10, 11, 8, 23, 50, tzinfo=timezone.utc)
     assert n.importance == 2
 
 

@@ -38,8 +38,9 @@ def _parse_market(market: str) -> MarketCode:
 
 
 def _serialize_klines(klines) -> list[dict]:
-    return [
-        {
+    rows: list[dict] = []
+    for k in klines:
+        row = {
             "date": k.date,
             "open": k.open,
             "close": k.close,
@@ -47,8 +48,12 @@ def _serialize_klines(klines) -> list[dict]:
             "low": k.low,
             "volume": k.volume,
         }
-        for k in klines
-    ]
+        # 分钟 K 可选成交额（如 mootdx）；日线/不提供成交额的源保持原响应字段不变
+        amount = getattr(k, "amount", None)
+        if amount is not None:
+            row["amount"] = amount
+        rows.append(row)
+    return rows
 
 
 def _aggregate_klines(klines, interval: str) -> list:

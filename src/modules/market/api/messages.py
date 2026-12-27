@@ -8,13 +8,20 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 
-from src.modules.market import message_service
+from src.modules.market import message_service, news_radar
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_DISCLAIMER = "本页仅汇总公开消息，按关键词规则分类，可能存在漏判或误判；不构成任何投资建议。"
+_DISCLAIMER = "本页汇总公开消息；分类、板块标签与「重要线索」由关键词/规则筛选，可能存在漏判或误判，仅供研究参考，不构成任何投资建议。"
+
+
+class RadarConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    push: bool | None = None
+    agent: bool | None = None
 
 
 @router.get("/feed")
@@ -39,7 +46,31 @@ async def get_feed(
         )
     else:
         data["brief"] = ""
+    try:
+        data["radar"] = news_radar.get_radar_config()
+    except Exception as e:  # noqa: BLE001 — 雷达状态不影响消息读取
+        logger.warning("[消息] 读取消息雷达状态失败: %s", e)
     return {**data, "disclaimer": _DISCLAIMER}
+
+
+@router.get("/radar")
+def get_radar():
+    """重要消息雷达配置与最近运行状态。"""
+    return news_radar.get_radar_config()
+
+
+@router.put("/radar")
+def put_radar(payload: RadarConfigUpdate):
+    """开启/关闭重要消息雷达、默认渠道推送、盘中 Agent 自动触发。"""
+    return news_radar.update_radar_config(
+        enabled=payload.enabled, push=payload.push, agent=payload.agent
+    )
+
+
+@router.post("/radar/scan")
+async def scan_radar():
+    """手动立即扫描一次（与后台每 3 分钟跑的是同一逻辑）。"""
+    return await news_radar.scan_once()
 
 
 @router.post("/brief")

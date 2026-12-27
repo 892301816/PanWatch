@@ -26,6 +26,32 @@ DEFAULT_TEST_SYMBOLS: tuple[str, ...] = tuple(
     for symbol in symbols
 )
 
+
+def _mootdx_a_share_symbols(symbols: list[str]) -> list[str]:
+    """mootdx 只支持 A 股：测试面板只保留沪深 A 股样本，非 A 股不再发起测试。
+
+    用户没有配置任何 A 股代码时回退到默认 A 股样本（600519 / 601127），
+    避免把全部非 A 股代码算成 mootdx 的失败。
+    """
+    from marketdata import Symbol
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        try:
+            sym = Symbol.parse(raw)
+        except Exception:  # noqa: BLE001
+            continue
+        # tdxdata 不支持北交所（4/8/92 开头），这类也跳过。
+        if sym.market.value != "CN" or not sym.code or sym.code.startswith(("4", "8", "920")):
+            continue
+        if sym.code in seen:
+            continue
+        seen.add(sym.code)
+        out.append(raw)
+    return out or list(DEFAULT_TEST_SYMBOLS_BY_MARKET["CN"])
+
+
 logger = logging.getLogger(__name__)
 
 # 数据源"测试"最多测多少个配置的 test_symbols(上限,防用户贴一大串把源打爆)。
@@ -393,6 +419,9 @@ class DataCollectorManager:
     async def test_source(self, source: DataSource) -> CollectorResult:
         """测试单个数据源"""
         test_symbols = source.test_symbols or list(DEFAULT_TEST_SYMBOLS)
+        if source.provider == "mootdx" and source.type in ("kline", "quote"):
+            # mootdx 只支持 A 股；不要拿港股/美股样本测试它，也不要在结果里报它们的"无数据"。
+            test_symbols = _mootdx_a_share_symbols(test_symbols)
 
         start_time = datetime.now()
         self._log(
@@ -629,16 +658,66 @@ class DataCollectorManager:
                 error=f"provider {source.provider} 无对应 vendor，包内未实现该 K 线源",
             )
 
+        if source.provider == "mootdx":
+            from marketdata.vendors.mootdx import missing_dependency_error
+
+            dep_error = missing_dependency_error()
+            if dep_error:
+                return CollectorResult(success=False, error=dep_error)
+
         cfg = source.config or {}
+        results = []
+        errors: list[dict[str, str]] = []
+        first_error = ""
+
+        if source.provider == "mootdx":
+            # 直接调 mootdx vendor：既能验证它自己的 m5 取数，也能把
+            # 超时/解析错误/空数据等真实原因原样带到测试面板（Engine 会把异常吞成空列表）。
+            from marketdata.vendors.mootdx import MootdxKlineVendor, last_failure
+
+            vendor = MootdxKlineVendor()
+            for symbol in test_symbols[:_TEST_SYMBOL_LIMIT]:
+                try:
+                    bars = await asyncio.to_thread(
+                        vendor.fetch,
+                        [Symbol.parse(symbol)],
+                        {**cfg, "period": "m5", "days": 5},
+                    )
+                except Exception as e:  # noqa: BLE001
+                    message = str(e) or type(e).__name__
+                    errors.append({"symbol": symbol, "market": "CN", "error": message})
+                    if not first_error:
+                        first_error = message
+                    continue
+                if bars:
+                    last = bars[-1]
+                    results.append(
+                        {
+                            "symbol": symbol,
+                            "last_close": last.close,
+                            "last_date": last.date,
+                            "count": len(bars),
+                        }
+                    )
+                else:
+                    failure = last_failure()
+                    message = str(failure) if failure else "空数据：节点未返回分钟 K 线"
+                    errors.append({"symbol": symbol, "market": "CN", "error": message})
+                    if not first_error:
+                        first_error = message
+            return CollectorResult(
+                success=len(results) > 0,
+                data=results,
+                count=len(results),
+                error="" if results else (first_error or "获取 K 线数据失败"),
+                errors=errors,
+            )
+
         md = MarketData(
             config=StaticConfigProvider(
                 {"kline": [SourceConfig(vendor=source.provider, config=cfg, enabled=True)]}
             )
         )
-
-        results = []
-        errors: list[dict[str, str]] = []
-        first_error = ""
         for symbol in test_symbols[:_TEST_SYMBOL_LIMIT]:
             market = Symbol.parse(symbol).market.value
             try:
@@ -677,7 +756,7 @@ class DataCollectorManager:
         self, source: DataSource, test_symbols: list[str]
     ) -> CollectorResult:
         """按 provider 测试行情源:走 marketdata 包的单源 Engine(仅该 vendor,不串备份链)。"""
-        from marketdata import MarketData, SourceConfig, StaticConfigProvider
+        from marketdata import MarketData, SourceConfig, StaticConfigProvider, Symbol
 
         from src.platform.marketdata.marketdata_client import _quote_to_row
 
@@ -687,7 +766,60 @@ class DataCollectorManager:
                 error=f"provider {source.provider} 无对应 vendor，包内未实现该行情源",
             )
 
+        if source.provider == "mootdx":
+            from marketdata.vendors.mootdx import missing_dependency_error
+
+            dep_error = missing_dependency_error()
+            if dep_error:
+                return CollectorResult(success=False, error=dep_error)
+
         cfg = source.config or {}
+        symbols = [Symbol.parse(s) for s in test_symbols[:_TEST_SYMBOL_LIMIT]]
+
+        if source.provider == "mootdx":
+            # 直接调 vendor 保留真实的超时/解析/空数据失败原因（Engine 会吞成空 list）。
+            from marketdata.vendors.mootdx import MootdxQuoteVendor, last_failure
+
+            vendor = MootdxQuoteVendor()
+            try:
+                quotes = await asyncio.to_thread(vendor.fetch, symbols, cfg)
+            except Exception as e:  # noqa: BLE001
+                message = str(e) or type(e).__name__
+                return CollectorResult(
+                    success=False,
+                    data=[],
+                    count=0,
+                    error=message,
+                    errors=[
+                        {"symbol": sym.code, "market": sym.market.value, "error": message}
+                        for sym in symbols
+                    ],
+                )
+            rows = [_quote_to_row(q) for q in quotes]
+            got = {row["symbol"] for row in rows}
+            failure = last_failure()
+            missing_reason = str(failure) if failure else "空数据：节点未返回报价"
+            errors = [
+                {"symbol": sym.code, "market": sym.market.value, "error": missing_reason}
+                for sym in symbols
+                if sym.code not in got
+            ]
+            return CollectorResult(
+                success=len(rows) > 0,
+                data=[
+                    {
+                        "symbol": row["symbol"],
+                        "name": row["name"],
+                        "price": row["current_price"],
+                        "change_pct": row["change_pct"],
+                    }
+                    for row in rows
+                ],
+                count=len(rows),
+                error="" if rows else (missing_reason or "获取行情失败"),
+                errors=errors,
+            )
+
         md = MarketData(
             config=StaticConfigProvider(
                 {"quote": [SourceConfig(vendor=source.provider, config=cfg, enabled=True)]}
@@ -696,9 +828,7 @@ class DataCollectorManager:
 
         try:
             # 同 _test_kline_source:同步调用下线程,避免堵住事件循环。
-            quotes = await asyncio.to_thread(
-                md.quotes, list(test_symbols[:_TEST_SYMBOL_LIMIT])
-            )
+            quotes = await asyncio.to_thread(md.quotes, list(test_symbols[:_TEST_SYMBOL_LIMIT]))
         except Exception as e:
             return CollectorResult(success=False, error=str(e))
 

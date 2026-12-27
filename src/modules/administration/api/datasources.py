@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from src.platform.persistence.database import get_db
 from src.platform.persistence.models import DataSource
+from src.modules.market.data_source_capabilities import get_source_capability
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ class DataSourceResponse(BaseModel):
     type: str
     type_label: str = ""
     provider: str
+    capability: str = ""
     config: dict
     enabled: bool
     priority: int
@@ -108,6 +110,7 @@ def _to_response(source: DataSource, health_map: dict | None = None) -> dict:
         "type": source.type,
         "type_label": TYPE_LABELS.get(source.type, source.type),
         "provider": source.provider,
+        "capability": get_source_capability(source.type, source.provider, source.config or {}),
         "config": source.config or {},
         "enabled": source.enabled,
         "priority": source.priority,

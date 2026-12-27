@@ -115,3 +115,18 @@ class TestMinuteKlineEndpoint:
         out = kl.get_minute_klines("600519", market="CN", period="M15", count=50)
         assert seen == {"symbol": "600519", "market": "CN", "period": "m15", "count": 50}
         assert out["period"] == "m15" and out["klines"] == []
+
+    def test_serialize_includes_optional_amount_only_when_present(self):
+        """mootdx 分钟K带成交额；旧源无 amount 时不额外添加字段，保持响应兼容。"""
+        from marketdata import Bar
+
+        with_amount = Bar(
+            date="2026-12-25 10:30", open=1.0, close=1.1, high=1.2, low=0.9,
+            volume=100.0, amount=110000.0,
+        )
+        without_amount = Bar(
+            date="2026-12-25 10:30", open=1.0, close=1.1, high=1.2, low=0.9, volume=100.0,
+        )
+        row = kl._serialize_klines([with_amount, without_amount])
+        assert row[0]["amount"] == 110000.0
+        assert "amount" not in row[1]
