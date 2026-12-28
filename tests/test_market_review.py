@@ -174,3 +174,24 @@ def test_build_market_maps_integration_with_temp_db(monkeypatch):
     assert len({item["symbol"] for bucket in action["buckets"] for item in bucket["items"]}) == sum(
         len(bucket["items"]) for bucket in action["buckets"]
     )
+
+
+def test_snapshot_meta_uses_stock_names_fallback_when_snapshot_name_blank():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE screener_snapshots (trade_date TEXT, symbol TEXT, name TEXT, market TEXT, industry TEXT, is_st INTEGER, is_suspended INTEGER, float_mv REAL, total_mv REAL)"
+        )
+        conn.exec_driver_sql("CREATE TABLE stock_names (symbol TEXT, name TEXT)")
+        conn.exec_driver_sql(
+            "INSERT INTO screener_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
+            ("2026-12-28", "300308", "", "CN", "", 0, 0, 1e10, 1.2e10),
+        )
+        conn.exec_driver_sql("INSERT INTO stock_names VALUES (?,?)", ("300308", "中际旭创"))
+    db = sessionmaker(bind=engine)()
+    try:
+        gaps: list[str] = []
+        meta = maps._load_snapshot_meta(db, "2026-12-28", gaps)
+        assert meta["300308"]["name"] == "中际旭创"
+    finally:
+        db.close()

@@ -121,19 +121,36 @@ def _load_snapshot_meta(db: Session, day: str, gaps: list[str]) -> dict[str, dic
         ),
         {"day": str(snap_date)},
     ).mappings().all()
+    fallback_names: dict[str, str] = {}
+    try:
+        for symbol, name in db.execute(text("SELECT symbol, name FROM stock_names")).all():
+            if symbol and str(name or "").strip():
+                fallback_names[str(symbol)] = str(name).strip()
+    except Exception:  # noqa: BLE001
+        pass
     out: dict[str, dict[str, Any]] = {}
     for row in rows:
         symbol = str(row["symbol"] or "")
         if not symbol:
             continue
         out[symbol] = {
-            "name": str(row["name"] or symbol),
+            "name": str(row["name"] or "").strip() or fallback_names.get(symbol, ""),
             "industry": str(row["industry"] or "").strip(),
             "is_st": _is_st(str(row["name"] or ""), row["is_st"]),
             "is_suspended": bool(row["is_suspended"]),
             "float_mv_yi": _num(float(row["float_mv"]) / 1e8, 2) if row["float_mv"] else None,
             "total_mv_yi": _num(float(row["total_mv"]) / 1e8, 2) if row["total_mv"] else None,
         }
+    for symbol, name in fallback_names.items():
+        if symbol not in out and name:
+            out[symbol] = {
+                "name": name,
+                "industry": "",
+                "is_st": _is_st(name),
+                "is_suspended": False,
+                "float_mv_yi": None,
+                "total_mv_yi": None,
+            }
     if str(snap_date) != day:
         gaps.append(f"全市场快照日期为 {snap_date}（复盘行情截止 {day}），名称/行业沿用最近快照")
     return out
@@ -202,7 +219,11 @@ def _build_metrics(
             continue
         meta = snap_meta.get(symbol) or {}
         limit_row = limit_names.get(symbol) or {}
-        name = str(meta.get("name") or limit_row.get("name") or symbol)
+        def _clean_name(value: Any) -> str:
+            text = str(value or "").strip()
+            return text if text and text != symbol else ""
+
+        name = _clean_name(meta.get("name")) or _clean_name(limit_row.get("name")) or symbol
         industry = str(meta.get("industry") or limit_row.get("industry") or "").strip()
         close = today["close"]
         open_ = today["open"]
