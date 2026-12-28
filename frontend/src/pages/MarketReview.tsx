@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchAPI } from '@panwatch/api'
 import { Activity, AlertTriangle, BarChart3, Brain, ChevronRight, Clock, History, RefreshCw, Sparkles, TrendingUp } from 'lucide-react'
+import MarketReviewMaps, { type MarketMaps } from '@/components/MarketReviewMaps'
 
 type NewsReview = {
   title: string
@@ -92,6 +93,23 @@ export default function MarketReview() {
   const [generating, setGenerating] = useState<'' | 'auto' | 'force'>('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [maps, setMaps] = useState<MarketMaps | null>(null)
+  const [mapsLoading, setMapsLoading] = useState(true)
+  const [mapsError, setMapsError] = useState('')
+
+  async function loadMaps(day?: string) {
+    setMapsLoading(true)
+    setMapsError('')
+    try {
+      const query = day ? `?date=${encodeURIComponent(day)}` : ''
+      const res = await fetchAPI<MarketMaps>(`/market-review/maps${query}`, { cache: 'no-store' })
+      setMaps(res)
+    } catch (err) {
+      setMapsError(err instanceof Error ? err.message : '读取复盘地图失败')
+    } finally {
+      setMapsLoading(false)
+    }
+  }
 
   async function loadHistory() {
     try {
@@ -108,8 +126,10 @@ export default function MarketReview() {
     try {
       const res = await fetchAPI<ReviewResponse>('/market-review/latest', { cache: 'no-store' })
       setLatest(res.available ? res : null)
+      void loadMaps(res.available ? res.trade_date : undefined)
     } catch (err) {
       setError(err instanceof Error ? err.message : '读取市场复盘失败')
+      void loadMaps()
     } finally {
       setLoading(false)
     }
@@ -136,6 +156,7 @@ export default function MarketReview() {
         return
       }
       setLatest(res)
+      void loadMaps(res.trade_date)
       setNotice(res.cached ? '证据没有变化，已复用最近一次报告' : force ? '已强制重新生成并保存' : '已生成并保存')
       void loadHistory()
     } catch (err) {
@@ -151,7 +172,10 @@ export default function MarketReview() {
     setNotice('')
     try {
       const res = await fetchAPI<ReviewResponse>(`/market-review/${id}`, { cache: 'no-store' })
-      if (res.available) setLatest(res)
+      if (res.available) {
+        setLatest(res)
+        void loadMaps(res.trade_date)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '读取报告失败')
     }
@@ -181,7 +205,7 @@ export default function MarketReview() {
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
         <h1 className="flex items-center gap-2 text-xl font-bold"><Brain className="h-5 w-5 text-primary" />市场全景 AI 复盘</h1>
-        <p className="mt-1 text-xs text-muted-foreground">行情结构 + 市场宽度 + 情绪周期 + 题材强度 + 新闻面 + 持仓影响 → 多情景推演</p>
+        <p className="mt-1 text-xs text-muted-foreground">三张地图（情绪 / 资金 / 风险）+ 明日行动板 + 新闻与情景推演</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <select
@@ -215,14 +239,20 @@ export default function MarketReview() {
     {error && <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{error}</span></div>}
     {notice && <p className="text-[11px] text-muted-foreground">{notice}</p>}
     {loading && <p className="py-16 text-center text-sm text-muted-foreground">正在读取最近一次市场复盘…</p>}
+    {mapsError && <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">三张地图读取失败：{mapsError}</div>}
+    <MarketReviewMaps maps={maps} loading={mapsLoading} />
 
     {!loading && !report && <section className="card p-8 text-center">
       <Brain className="mx-auto h-10 w-10 text-muted-foreground/50" />
       <h2 className="mt-3 text-base font-semibold">还没有生成过市场全景复盘</h2>
-      <p className="mx-auto mt-2 max-w-xl text-xs leading-6 text-muted-foreground">点击「生成最新研判」：系统会汇总最近一个交易日的指数、成交额、涨跌停、情绪周期、题材强度、近 72 小时新闻与过去 7/30 天主题记忆，生成三种情景与观察指标。首次生成需要几十秒。</p>
+      <p className="mx-auto mt-2 max-w-xl text-xs leading-6 text-muted-foreground">上方三张地图由本地数据实时计算；点击「生成最新研判」会让 AI 基于地图、指数、情绪、题材、新闻与历史记忆生成情景推演。首次生成需要几十秒。</p>
     </section>}
 
     {!loading && report && <div className="space-y-3">
+      <div className="flex flex-wrap items-baseline gap-2 px-1">
+        <h2 className="text-[13px] font-semibold">AI 解读与情景推演</h2>
+        <span className="text-[10px] text-muted-foreground">基于上方三张地图、新闻与历史记忆生成；地图事实优先</span>
+      </div>
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
         <span className="rounded-full bg-primary/15 px-2 py-0.5 font-medium text-primary">{modeLabel}</span>
         <span className="inline-flex items-center gap-1"><Clock className="h-3 w-3" />行情截至 <b className="text-foreground">{latest?.trade_date || evidence.meta?.trade_date || '—'}</b></span>

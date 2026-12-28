@@ -29,6 +29,12 @@ def get_history(limit: int = 20):
     return {"items": items, "count": len(items)}
 
 
+@router.get("/maps")
+def get_maps(date: str | None = None):
+    """三张地图与明日行动板（确定性计算，可独立于 AI 报告读取）。"""
+    return service.get_market_maps(date)
+
+
 @router.get("/{report_id}")
 def get_report(report_id: int):
     row = service.get_market_review(report_id)

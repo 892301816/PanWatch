@@ -24,7 +24,7 @@ from src.platform.persistence.models import MarketReviewReport, NewsCache
 
 logger = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Shanghai")
-PROMPT_VERSION = "market_review_v1"
+PROMPT_VERSION = "market_review_v2_maps"
 
 _INDEX_NAMES = {
     "000001": "上证指数",
@@ -683,6 +683,10 @@ def _allowed_refs(evidence: dict) -> list[str]:
     for item in evidence.get("news_topics") or []:
         if item.get("ref"):
             refs.append(str(item["ref"]))
+    if evidence.get("maps"):
+        refs.extend(
+            [f"maps:{key}" for key in ("sentiment", "capital", "risk", "action")]
+        )
     for item in evidence.get("indices") or []:
         if item.get("code"):
             refs.append(f"index:{item['code']}")
@@ -719,6 +723,7 @@ async def build_evidence(mode: str = "auto") -> dict:
     finally:
         db.close()
 
+    raw_maps = get_market_maps(trade_date)
     evidence = {
         "meta": {
             "requested_mode": mode,
@@ -730,6 +735,7 @@ async def build_evidence(mode: str = "auto") -> dict:
             "session_note": session_note,
             "data_source_note": "行情来自本地落库；新闻来自当前配置的新闻源缓存",
         },
+        "maps": raw_maps,
         "indices": indices,
         "breadth": breadth,
         "limit_up": limit_up,
@@ -742,6 +748,12 @@ async def build_evidence(mode: str = "auto") -> dict:
         "news_topics": topics,
         "data_gaps": list(dict.fromkeys(gaps)),
     }
+    evidence["data_gaps"] = list(
+        dict.fromkeys(
+            list(evidence.get("data_gaps") or [])
+            + list((raw_maps or {}).get("data_gaps") or [])
+        )
+    )
     evidence["meta"]["allowed_refs"] = _allowed_refs(evidence)
     return evidence
 
@@ -762,7 +774,7 @@ def _build_user_prompt(evidence: dict) -> str:
         "证据包如下（只能使用这里出现的事实和 ID）：\n"
         f"可用证据 ID：{refs_text}\n\n"
     )
-    max_chars = 24000
+    max_chars = 30000
     while True:
         payload = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
         text = base + payload
@@ -923,6 +935,27 @@ def get_latest_market_review(mode: str | None = None) -> dict:
         if row is None:
             return {"available": False, "report": None, "evidence": {}}
         return _serialize(row)
+    finally:
+        db.close()
+
+
+def get_market_maps(trade_date: str | None = None) -> dict:
+    """按交易日计算三张地图与明日行动板；不依赖 AI，也不修改数据。"""
+    from src.modules.market.review_maps import build_market_maps
+
+    db = SessionLocal()
+    try:
+        return build_market_maps(db, trade_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[市场复盘] 三张地图计算失败")
+        return {
+            "meta": {
+                "trade_date": str(trade_date or ""),
+                "version": "review_maps_v1",
+                "generated_at": _now().isoformat(timespec="seconds"),
+            },
+            "data_gaps": [f"三张地图计算失败: {str(exc)[:160]}"],
+        }
     finally:
         db.close()
 
