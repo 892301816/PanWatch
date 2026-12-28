@@ -343,6 +343,42 @@ class MarketReviewReport(Base):
     created_at = Column(DateTime, server_default=func.now())
 
 
+class IntradayMovementEvent(Base):
+    """全市场盘中异动事件：规则扫描、分钟 K 确认、冷却去重后的持久记录。"""
+
+    __tablename__ = "intraday_movement_events"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_intraday_movement_event_key"),
+        Index("ix_intraday_movement_date_created", "trade_date", "created_at"),
+        Index("ix_intraday_movement_symbol", "symbol"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_key = Column(String(96), nullable=False)
+    trade_date = Column(String(16), nullable=False)
+    symbol = Column(String(16), nullable=False)
+    name = Column(String(64), nullable=False, default="")
+    sector = Column(String(64), nullable=False, default="")
+    event_type = Column(String(32), nullable=False)
+    direction = Column(String(16), nullable=False, default="opportunity")  # opportunity / risk
+    level = Column(String(16), nullable=False, default="normal")
+    title = Column(String(160), nullable=False, default="")
+    summary = Column(Text, nullable=False, default="")
+    price = Column(Float, nullable=True)
+    change_pct = Column(Float, nullable=True)
+    move_pct = Column(Float, nullable=True)
+    amount = Column(Float, nullable=True)
+    score = Column(Integer, nullable=False, default=0)
+    confirmed = Column(Boolean, nullable=False, default=False)
+    kline_note = Column(String(160), nullable=False, default="")
+    metrics = Column(JSON, default=dict)
+    notified = Column(Boolean, nullable=False, default=False)
+    notify_error = Column(String(200), nullable=False, default="")
+    is_read = Column(Boolean, nullable=False, default=False)
+    is_muted = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class StockContextSnapshot(Base):
     """按股票/日期保存结构化上下文快照（用于跨天记忆）"""
 

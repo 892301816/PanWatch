@@ -6,6 +6,7 @@ import BoardPrefsControl from '@/components/BoardPrefsControl'
 import StockQuickSearch from '@/components/StockQuickSearch'
 import CandidateTracking from '@/components/CandidateTracking'
 import CandidateValidation from '@/components/CandidateValidation'
+import IntradayMovements from '@/components/IntradayMovements'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ExternalLink,
@@ -40,7 +41,7 @@ import {
   type ScreenerStrategy,
 } from '@panwatch/api'
 
-type View = 'screen' | 'ladder' | 'atlas' | 'boards' | 'candidates'
+type View = 'screen' | 'ladder' | 'atlas' | 'boards' | 'candidates' | 'intraday'
 
 const PAGE_SIZE = 80
 
@@ -153,7 +154,7 @@ export default function ScreenerPage() {
   const [entry] = useState(() => new URLSearchParams(window.location.search))
   const [view, setView] = useState<View>(() => {
     const initial = entry.get('view')
-    return initial === 'candidates' || initial === 'ladder' || initial === 'atlas' || initial === 'boards' ? initial : 'screen'
+    return initial === 'candidates' || initial === 'ladder' || initial === 'atlas' || initial === 'boards' || initial === 'intraday' ? initial : 'screen'
   })
 
   const [conditions, setConditions] = useState<ScreenerCondition[]>([])
@@ -537,7 +538,7 @@ export default function ScreenerPage() {
   }, [])
 
   async function changeTracking(row: {symbol:string; name:string; score?:number|null},
-    source: 'yijiner' | 'erjinsan' | 'weak' | 'weak_pullback', date: string, groupKey?: string, archiveId?: number) {
+    source: 'yijiner' | 'erjinsan' | 'weak' | 'weak_pullback' | 'intraday', date: string, groupKey?: string, archiveId?: number) {
     if (watchBusy) return
     setWatchBusy(row.symbol)
     setError('')
@@ -1008,6 +1009,7 @@ export default function ScreenerPage() {
               ['atlas', '题材版图'],
               ['boards', '题材强度'],
               ['candidates', '候选池'],
+              ['intraday', '盘中异动'],
             ] as Array<[View, string]>).map(([key, label]) => (
               <button
                 key={key}
@@ -1894,7 +1896,7 @@ export default function ScreenerPage() {
               setCandidateTab('pool')
             }}
             openStock={setCandidateStock} addStock={item => void addTrackedToWatchlist(item)}
-            change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'weak_pullback' ? 'weak_pullback' : item.source === 'erjinsan' ? 'erjinsan' : 'yijiner',
+            change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'weak_pullback' ? 'weak_pullback' : item.source === 'erjinsan' ? 'erjinsan' : item.source === 'intraday' ? 'intraday' : 'yijiner',
               item.trade_date, item.group_key, item.archived ? undefined : item.id)}
           />}
         </div>
@@ -1913,6 +1915,8 @@ export default function ScreenerPage() {
       )}
 
       {view === 'atlas' && <ThemeAtlas />}
+
+      {view === 'intraday' && <IntradayMovements />}
 
       {/* 详情抽屉 */}
       {detail && (

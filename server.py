@@ -28,6 +28,7 @@ from src.platform.notifications.notifier import NotifierManager
 from src.modules.automation.agent_scheduler import AgentScheduler
 from src.modules.market.news_brief_scheduler import NewsBriefScheduler
 from src.modules.market.news_radar_scheduler import NewsRadarScheduler
+from src.modules.market.intraday_movement_scheduler import IntradayMovementScheduler
 from src.modules.market.price_alert_scheduler import PriceAlertScheduler
 from src.modules.paper_trading.paper_trading_scheduler import PaperTradingScheduler
 from src.modules.research.context_scheduler import ContextMaintenanceScheduler
@@ -54,6 +55,7 @@ scheduler: AgentScheduler | None = None
 price_alert_scheduler: PriceAlertScheduler | None = None
 news_brief_scheduler: NewsBriefScheduler | None = None
 news_radar_scheduler: NewsRadarScheduler | None = None
+intraday_movement_scheduler: IntradayMovementScheduler | None = None
 paper_trading_scheduler: PaperTradingScheduler | None = None
 context_maintenance_scheduler: ContextMaintenanceScheduler | None = None
 
@@ -1855,7 +1857,7 @@ async def lifespan(app):
         logger.warning(f"交易日历预热调度失败(降级为只判周末): {e}")
 
     global scheduler, price_alert_scheduler, paper_trading_scheduler, context_maintenance_scheduler
-    global news_brief_scheduler, news_radar_scheduler
+    global news_brief_scheduler, news_radar_scheduler, intraday_movement_scheduler
     scheduler = build_scheduler()
     scheduler.start()
     logger.info("Agent 调度器已启动")
@@ -1902,6 +1904,16 @@ async def lifespan(app):
         logger.error(f"重要消息雷达调度器启动失败: {e}")
     try:
         settings = Settings()
+        intraday_movement_scheduler = IntradayMovementScheduler(
+            timezone=settings.app_timezone,
+            interval_seconds=15,
+        )
+        intraday_movement_scheduler.start()
+        logger.info("全市场盘中异动调度器已启动")
+    except Exception as e:
+        logger.error(f"全市场盘中异动调度器启动失败: {e}")
+    try:
+        settings = Settings()
         context_maintenance_scheduler = ContextMaintenanceScheduler(
             timezone=settings.app_timezone,
             evaluation_hour=4,
@@ -1937,6 +1949,9 @@ async def lifespan(app):
     if news_radar_scheduler:
         news_radar_scheduler.shutdown()
         logger.info("重要消息雷达调度器已关闭")
+    if intraday_movement_scheduler:
+        intraday_movement_scheduler.shutdown()
+        logger.info("全市场盘中异动调度器已关闭")
     try:
         from src.platform.dataset import scheduler as dataset_scheduler
 

@@ -948,7 +948,7 @@ def _auto_watch_ai_worker(row: dict) -> None:
 class WatchIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=16)
     name: str = ""
-    source: str = Field(default="yijiner", pattern="^(yijiner|erjinsan|weak|weak_pullback)$")
+    source: str = Field(default="yijiner", pattern="^(yijiner|erjinsan|weak|weak_pullback|intraday)$")
     score: int | None = None
     date: str | None = None
     add_to_watchlist: bool = True

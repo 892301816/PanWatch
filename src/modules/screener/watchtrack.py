@@ -19,7 +19,7 @@ from src.platform.persistence.models import Base
 
 logger = logging.getLogger(__name__)
 
-SOURCE_LABELS = {"yijiner": "一进二", "erjinsan": "二进三", "weak": "弱转强", "weak_pullback": "回调弱转强"}
+SOURCE_LABELS = {"yijiner": "一进二", "erjinsan": "二进三", "weak": "弱转强", "weak_pullback": "回调弱转强", "intraday": "盘中异动"}
 
 
 class CandidateTrack(Base):

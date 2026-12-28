@@ -27,6 +27,7 @@ from src.modules.assistant.task_runner import assistant_task_runner
 from src.modules.automation.api import agents, operation_plans, suggestions, templates
 from src.modules.market.api import (
     discovery,
+    intraday_movements,
     klines,
     market,
     market_review,
@@ -93,6 +94,12 @@ app.include_router(
     market_review.router,
     prefix="/api/market-review",
     tags=["market-review"],
+    dependencies=protected,
+)
+app.include_router(
+    intraday_movements.router,
+    prefix="/api/intraday-movements",
+    tags=["intraday-movements"],
     dependencies=protected,
 )
 app.include_router(

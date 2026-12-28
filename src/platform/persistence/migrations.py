@@ -2863,6 +2863,55 @@ CREATE TABLE IF NOT EXISTS portfolio_daily_snapshots (
         )
 
 
+def _m150_intraday_movements(conn: Connection) -> None:
+    """全市场盘中异动事件表。"""
+    conn.execute(
+        text(
+            """
+CREATE TABLE IF NOT EXISTS intraday_movement_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_key VARCHAR(96) NOT NULL,
+  trade_date VARCHAR(16) NOT NULL,
+  symbol VARCHAR(16) NOT NULL,
+  name VARCHAR(64) NOT NULL DEFAULT '',
+  sector VARCHAR(64) NOT NULL DEFAULT '',
+  event_type VARCHAR(32) NOT NULL,
+  direction VARCHAR(16) NOT NULL DEFAULT 'opportunity',
+  level VARCHAR(16) NOT NULL DEFAULT 'normal',
+  title VARCHAR(160) NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  price FLOAT,
+  change_pct FLOAT,
+  move_pct FLOAT,
+  amount FLOAT,
+  score INTEGER NOT NULL DEFAULT 0,
+  confirmed BOOLEAN NOT NULL DEFAULT 0,
+  kline_note VARCHAR(160) NOT NULL DEFAULT '',
+  metrics JSON DEFAULT '{}',
+  notified BOOLEAN NOT NULL DEFAULT 0,
+  notify_error VARCHAR(200) NOT NULL DEFAULT '',
+  is_read BOOLEAN NOT NULL DEFAULT 0,
+  is_muted BOOLEAN NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uq_intraday_movement_event_key UNIQUE(event_key)
+)
+"""
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_intraday_movement_date_created "
+            "ON intraday_movement_events(trade_date, created_at)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_intraday_movement_symbol "
+            "ON intraday_movement_events(symbol)"
+        )
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2913,6 +2962,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(147, "theme_strength_snapshots", _m147_theme_strength_snapshots),
     Migration(148, "market_review_reports", _m148_market_review_reports),
     Migration(149, "trade_ledger_review", _m149_trade_ledger_review),
+    Migration(150, "intraday_movements", _m150_intraday_movements),
 )
 
 
