@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -25,9 +26,12 @@ from src.modules.market.price_alert_service import (
     list_alert_rules,
     update_alert_rule,
 )
+from src.modules.market.market_overview import build_market_overview
 from src.modules.portfolio import build_portfolio_service
+from src.modules.strategy.sell_discipline import evaluate_sell_discipline
 from src.modules.strategy.strategy_engine import list_strategy_signals
 from src.platform.marketdata.collectors.discovery_collector import (
+    DEFAULT_DISCOVERY_PROVIDER,
     EastMoneyDiscoveryCollector,
 )
 from src.platform.marketdata.collectors.kline_collector import KlineCollector
@@ -38,8 +42,10 @@ from src.platform.marketdata.marketdata_client import (
 )
 from src.platform.marketdata.models import MARKETS, MarketCode
 from src.platform.marketdata.stock_list import search_stocks
-from src.platform.persistence.models import Stock
+from src.platform.persistence.models import DataSource, Stock, StockName
 from src.platform.runtime.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def _symbol_and_market(arguments: dict[str, Any]) -> tuple[str, MarketCode] | None:
@@ -107,6 +113,90 @@ def _market_argument(arguments: dict[str, Any]) -> MarketCode | None:
 
 def _discovery_collector() -> EastMoneyDiscoveryCollector:
     return EastMoneyDiscoveryCollector(proxy=Settings().http_proxy.strip() or None)
+
+
+def _discovery_providers(session: Session) -> list[str]:
+    """按 DataSource 优先级读取启用的发现榜单源；无配置时回落历史默认源。"""
+    try:
+        rows = (
+            session.query(DataSource.provider)
+            .filter(DataSource.type == "discovery", DataSource.enabled.is_(True))
+            .order_by(DataSource.priority.asc(), DataSource.id.asc())
+            .all()
+        )
+        ordered = list(
+            dict.fromkeys(
+                str(row[0] or "").strip() for row in rows if str(row[0] or "").strip()
+            )
+        )
+        if ordered:
+            return ordered
+    except Exception:  # noqa: BLE001
+        logger.debug("读取 discovery 数据源优先级失败", exc_info=True)
+    return [DEFAULT_DISCOVERY_PROVIDER]
+
+
+async def _first_discovery_items(session: Session, build):
+    """按数据源优先级依次尝试，返回首个非空结果及使用的 provider。"""
+    proxy = Settings().http_proxy.strip() or None
+    for provider in _discovery_providers(session):
+        collector = EastMoneyDiscoveryCollector(proxy=proxy, provider=provider)
+        try:
+            items = await build(collector)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("discovery provider=%s 获取失败: %s", provider, exc)
+            continue
+        if items:
+            return items, provider
+    return [], ""
+
+
+async def _enrich_discovery_quotes(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """bkzj 榜单只返回名称/代码/部分涨跌幅，用行情层补齐价格、量额和缺失涨跌幅。"""
+    symbols = [
+        str(row.get("symbol") or "")
+        for row in rows
+        if str(row.get("symbol") or "")
+        and str(row.get("market") or "CN") == "CN"
+        and any(row.get(key) is None for key in ("price", "change_pct", "turnover"))
+    ]
+    if not symbols:
+        return rows
+    try:
+        quotes = {
+            str(q.get("symbol") or ""): q
+            for q in await asyncio.to_thread(md_quote_rows, symbols, "CN")
+        }
+    except Exception:  # noqa: BLE001
+        return rows
+    for row in rows:
+        quote = quotes.get(str(row.get("symbol") or ""))
+        if not quote:
+            continue
+        for field, key in (
+            ("price", "current_price"),
+            ("change_pct", "change_pct"),
+            ("turnover", "turnover"),
+            ("volume", "volume"),
+        ):
+            if quote.get(key) is not None:
+                row[field] = quote[key]
+    return rows
+
+
+def _stock_name(session: Session, symbol: str, fallback: str = "") -> str:
+    if fallback:
+        return fallback
+    try:
+        row = session.query(Stock.name).filter(Stock.symbol == symbol).first()
+        if row and row[0]:
+            return str(row[0])
+        row = session.query(StockName.name).filter(StockName.symbol == symbol).first()
+        if row and row[0]:
+            return str(row[0])
+    except Exception:  # noqa: BLE001
+        pass
+    return symbol
 
 
 def _hot_stock_payload(item: object) -> dict[str, object]:
@@ -286,11 +376,17 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 "circulating_market_value",
             )
         }
-        name = data.get("name") or symbol
+        name = _stock_name(session, symbol, str(data.get("name") or "").strip())
+        data["name"] = name
+        change_pct = data.get("change_pct")
+        try:
+            change_text = f"{float(change_pct):+.2f}%" if change_pct is not None else "--"
+        except (TypeError, ValueError):
+            change_text = str(change_pct)
         return ToolResult.success(
             summary=(
                 f"{name}（{market.value}:{symbol}）最新价 {data.get('current_price')}，"
-                f"涨跌幅 {data.get('change_pct')}%。"
+                f"涨跌幅 {change_text}。"
             ),
             data=data,
             sources=[{"name": "PanWatch 行情数据"}],
@@ -441,13 +537,50 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             return ToolResult.failure(
                 summary="K 线数据暂时不可用。", error_code="kline_unavailable"
             )
-        if not isinstance(summary, dict) or not summary:
+        if not isinstance(summary, dict) or not summary or summary.get("error"):
             return ToolResult.failure(
-                summary=f"未找到 {market.value}:{symbol} 的 K 线摘要。",
+                summary=(
+                    f"未找到 {market.value}:{symbol} 的 K 线摘要"
+                    + (f"：{summary.get('error')}" if isinstance(summary, dict) and summary.get("error") else "。")
+                ),
                 error_code="kline_unavailable",
             )
+        def _fmt(value: object, digits: int = 2) -> str:
+            if value is None or value == "":
+                return "--"
+            if isinstance(value, (int, float)):
+                return f"{float(value):.{digits}f}"
+            return str(value)
+
+        trend = summary.get("trend") or "--"
+        macd = summary.get("macd_status") or summary.get("macd_cross") or "--"
+        rsi_text = (
+            f"{_fmt(summary.get('rsi6'))}（{summary.get('rsi_status') or '--'}）"
+            if summary.get("rsi6") is not None
+            else "--"
+        )
+        kdj = summary.get("kdj_status") or _fmt(summary.get("kdj_k"))
+        boll = summary.get("boll_status") or "--"
+        volume_ratio = _fmt(summary.get("volume_ratio"))
+        volume_trend = summary.get("volume_trend") or ""
+        ma_text = " / ".join(
+            f"{name} {_fmt(summary.get(key))}" for name, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20"), ("MA60", "ma60"))
+        )
+        change_text = f"5日 {_fmt(summary.get('change_5d'))}% / 20日 {_fmt(summary.get('change_20d'))}%"
+        support = summary.get("support") if summary.get("support") is not None else summary.get("support_s")
+        resistance = summary.get("resistance") if summary.get("resistance") is not None else summary.get("resistance_s")
+        parts = [
+            f"截至 {summary.get('asof') or '--'}，收盘 {_fmt(summary.get('last_close'))}",
+            f"趋势：{trend}（{ma_text}）",
+            f"MACD：{macd}，RSI：{rsi_text}，KDJ：{kdj}，BOLL：{boll}",
+            f"量能：量比 {volume_ratio} {volume_trend}".strip(),
+            change_text,
+            f"支撑 {_fmt(support)} / 压力 {_fmt(resistance)}",
+        ]
+        if summary.get("kline_pattern"):
+            parts.append(f"形态：{summary['kline_pattern']}")
         return ToolResult.success(
-            summary=f"{market.value}:{symbol} 的 K 线摘要已就绪：{summary}",
+            summary=f"{market.value}:{symbol} 日线技术摘要：" + "；".join(parts) + "。",
             data=summary,
             sources=[{"name": "PanWatch K 线数据"}],
             observed_at=datetime.now(UTC),
@@ -571,6 +704,100 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             observed_at=datetime.now(UTC),
         )
 
+    async def get_market_overview(_request: RunRequest, _arguments: dict) -> ToolResult:
+        """A 股主要指数、涨跌家数、涨跌停与成交额概览。"""
+        try:
+            data = await asyncio.to_thread(build_market_overview)
+        except Exception:  # noqa: BLE001
+            logger.exception("[助手] 大盘概览生成失败")
+            return ToolResult.failure(
+                summary="大盘概览数据暂时不可用。", error_code="market_overview_unavailable"
+            )
+        indices = [item for item in data.get("indices") or [] if item.get("available")]
+        parts: list[str] = []
+        if indices:
+            parts.append(
+                "，".join(
+                    f"{item['name']} {item['current_price']}（{float(item['change_pct']):+.2f}%）"
+                    if item.get("current_price") is not None and item.get("change_pct") is not None
+                    else f"{item['name']} 暂无行情"
+                    for item in indices
+                )
+            )
+        breadth = data.get("breadth")
+        if breadth:
+            parts.append(
+                f"A股上涨 {breadth.get('up')} 家 / 下跌 {breadth.get('down')} 家 / 平盘 {breadth.get('flat')} 家，"
+                f"涨停约 {breadth.get('limit_up')} 家 / 跌停约 {breadth.get('limit_down')} 家，"
+                f"成交额约 {breadth.get('total_amount_yi')} 亿元"
+                + (f"（涨跌家数来源：{data.get('breadth_source')}）" if data.get("breadth_source") else "")
+            )
+        issues = data.get("data_issues") or []
+        summary = (
+            f"{data.get('trade_date') or '最新交易日'} A股概览："
+            + ("；".join(parts) if parts else "暂无可用行情数据。")
+            + ("；数据缺口：" + "；".join(issues) if issues else "")
+        )
+        return ToolResult.success(
+            summary=summary,
+            data=data,
+            sources=[{"name": "PanWatch 大盘概览"}],
+            observed_at=datetime.now(UTC),
+        )
+
+    async def check_sell_discipline(_request: RunRequest, arguments: dict) -> ToolResult:
+        """按六条超短线撤退纪律检查个股。"""
+        parsed = _symbol_and_market(arguments)
+        if parsed is None:
+            return _failure_for_symbol(arguments)
+        symbol, market = parsed
+        if market is not MarketCode.CN:
+            return ToolResult.failure(
+                summary="六条超短线撤退纪律目前只支持 A 股。",
+                error_code="market_unsupported",
+            )
+        sector = str(arguments.get("sector") or "").strip() or None
+        try:
+            data = await asyncio.to_thread(
+                evaluate_sell_discipline,
+                symbol,
+                market=market.value,
+                sector_name=sector,
+            )
+        except ValueError as exc:
+            return ToolResult.failure(
+                summary=str(exc), error_code="sell_discipline_invalid"
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("[助手] 卖出纪律检查失败 symbol=%s", symbol)
+            return ToolResult.failure(
+                summary="卖出纪律检查暂时不可用。",
+                error_code="sell_discipline_unavailable",
+            )
+        signals = data.get("signals") or []
+        triggered = [item for item in signals if item.get("status") == "triggered"]
+        watches = [item for item in signals if item.get("status") == "watch"]
+        unavailable = [item for item in signals if item.get("status") == "unavailable"]
+        lines = [str(data.get("headline") or "六条撤退信号检查")]
+        for item in triggered:
+            lines.append(f"触发 · {item['label']}：{item['evidence']}")
+        if watches:
+            lines.append("观察：" + "、".join(str(item["label"]) for item in watches))
+        if unavailable:
+            lines.append("数据不足：" + "、".join(str(item["label"]) for item in unavailable))
+        if data.get("missing_data"):
+            lines.append("缺口：" + "；".join(str(item) for item in data["missing_data"]))
+        lines.append(
+            f"纪律自问：{data.get('discipline_question') or '当初买入的理由现在还成立吗？'}"
+            "（规则检查，不构成投资建议）"
+        )
+        return ToolResult.success(
+            summary="\n".join(lines)[:4000],
+            data=data,
+            sources=[{"name": "PanWatch 卖出纪律检查"}],
+            observed_at=datetime.now(UTC),
+        )
+
     async def get_hot_stocks(_request: RunRequest, arguments: dict) -> ToolResult:
         market = _market_argument(arguments)
         if market is None:
@@ -590,17 +817,41 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 summary="热门股票条数必须是数字。", error_code="limit_invalid"
             )
         try:
-            items = await _discovery_collector().fetch_hot_stocks(
-                market=market.value, mode=mode, limit=limit
+            items, provider = await _first_discovery_items(
+                session,
+                lambda collector: collector.fetch_hot_stocks(
+                    market=market.value, mode=mode, limit=limit
+                ),
             )
-        except Exception:  # noqa: BLE001 - provider failures become controlled results
+        except Exception:  # noqa: BLE001
+            logger.debug("热门股票获取异常", exc_info=True)
+            items, provider = [], ""
+        if not items:
             return ToolResult.failure(
-                summary="热门股票数据暂时不可用。", error_code="hot_stocks_unavailable"
+                summary="热门股票数据暂时不可用：已启用的实时发现源均未返回数据。",
+                error_code="hot_stocks_unavailable",
             )
         data = [_hot_stock_payload(item) for item in items]
+        data = await _enrich_discovery_quotes(data)
+        preview = "、".join(
+            f"{item.get('name') or item.get('symbol')}"
+            + (
+                f" {float(item['change_pct']):+.2f}%"
+                if isinstance(item.get("change_pct"), (int, float))
+                else ""
+            )
+            for item in data[:5]
+        )
         return ToolResult.success(
-            summary=f"找到 {len(data)} 个热门股票。",
-            data={"market": market.value, "mode": mode, "count": len(data), "items": data},
+            summary=f"找到 {len(data)} 个热门股票（来源 {provider}）"
+            + (f"：{preview}" if preview else "。"),
+            data={
+                "market": market.value,
+                "mode": mode,
+                "count": len(data),
+                "items": data,
+                "provider": provider,
+            },
             sources=[{"name": "PanWatch 热门股票"}],
             observed_at=datetime.now(UTC),
         )
@@ -624,17 +875,40 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 summary="热门板块条数必须是数字。", error_code="limit_invalid"
             )
         try:
-            items = await _discovery_collector().fetch_hot_boards(
-                market=market.value, mode=mode, limit=limit
+            items, provider = await _first_discovery_items(
+                session,
+                lambda collector: collector.fetch_hot_boards(
+                    market=market.value, mode=mode, limit=limit
+                ),
             )
-        except Exception:  # noqa: BLE001 - provider failures become controlled results
+        except Exception:  # noqa: BLE001
+            logger.debug("热门板块获取异常", exc_info=True)
+            items, provider = [], ""
+        if not items:
             return ToolResult.failure(
-                summary="热门板块数据暂时不可用。", error_code="hot_boards_unavailable"
+                summary="热门板块数据暂时不可用：已启用的实时发现源均未返回数据。",
+                error_code="hot_boards_unavailable",
             )
         data = [_hot_board_payload(item) for item in items]
+        preview = "、".join(
+            f"{item.get('name') or item.get('code')}"
+            + (
+                f" {float(item['change_pct']):+.2f}%"
+                if isinstance(item.get("change_pct"), (int, float))
+                else ""
+            )
+            for item in data[:5]
+        )
         return ToolResult.success(
-            summary=f"找到 {len(data)} 个热门板块。",
-            data={"market": market.value, "mode": mode, "count": len(data), "items": data},
+            summary=f"找到 {len(data)} 个热门板块（来源 {provider}）"
+            + (f"：{preview}" if preview else "。"),
+            data={
+                "market": market.value,
+                "mode": mode,
+                "count": len(data),
+                "items": data,
+                "provider": provider,
+            },
             sources=[{"name": "PanWatch 热门板块"}],
             observed_at=datetime.now(UTC),
         )
@@ -658,17 +932,31 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 summary="板块股票条数必须是数字。", error_code="limit_invalid"
             )
         try:
-            items = await _discovery_collector().fetch_board_stocks(
-                board_code=board_code, mode=mode, limit=limit
+            items, provider = await _first_discovery_items(
+                session,
+                lambda collector: collector.fetch_board_stocks(
+                    board_code=board_code, mode=mode, limit=limit
+                ),
             )
-        except Exception:  # noqa: BLE001 - provider failures become controlled results
+        except Exception:  # noqa: BLE001
+            logger.debug("板块成分股获取异常", exc_info=True)
+            items, provider = [], ""
+        if not items:
             return ToolResult.failure(
-                summary="板块成分股数据暂时不可用。", error_code="board_stocks_unavailable"
+                summary="板块成分股数据暂时不可用：已启用的实时发现源均未返回数据。",
+                error_code="board_stocks_unavailable",
             )
         data = [_hot_stock_payload(item) for item in items]
+        data = await _enrich_discovery_quotes(data)
         return ToolResult.success(
-            summary=f"找到 {len(data)} 个板块成分股。",
-            data={"board_code": board_code, "mode": mode, "count": len(data), "items": data},
+            summary=f"找到 {len(data)} 个板块成分股（来源 {provider}）。",
+            data={
+                "board_code": board_code,
+                "mode": mode,
+                "count": len(data),
+                "items": data,
+                "provider": provider,
+            },
             sources=[{"name": "PanWatch 板块成分股"}],
             observed_at=datetime.now(UTC),
         )
@@ -717,9 +1005,15 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 summary=f"未找到 {market.value}:{symbol} 的资金流向数据。",
                 error_code="capital_flow_unavailable",
             )
+        data = _json_safe(item)
+        if isinstance(data, dict):
+            name = _stock_name(session, symbol, str(data.get("name") or "").strip())
+            data["name"] = name
+        else:
+            name = symbol
         return ToolResult.success(
-            summary=f"已获取 {market.value}:{symbol} 的资金流向摘要。",
-            data=_json_safe(item),
+            summary=f"已获取 {name}（{market.value}:{symbol}）的资金流向摘要。",
+            data=data,
             sources=[{"name": "PanWatch 资金流向"}],
             observed_at=datetime.now(UTC),
         )
@@ -1096,7 +1390,8 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             description=(
                 "按用户配置的买入/卖出/禁买条件检查一只股票当前是否满足，"
                 "返回逐条对照、形态诊断（高开低走、放量、是否修复等）与结论。"
-                "用户问『能不能买/该不该卖/符合我的策略吗』时优先用这个工具。"
+                "用户问『能不能买/该不该卖/符合我的策略吗』时优先用这个工具；"
+                "问卖出、减仓或撤退形态时同时调用 check_sell_discipline 检查六条超短线撤退纪律。"
             ),
             risk=ToolRisk.READ,
             input_schema={
@@ -1109,6 +1404,32 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             },
         ),
         check_trade_strategy,
+    )
+    registry.register(
+        ToolSpec(
+            name="check_sell_discipline",
+            title="检查超短线撤退信号",
+            description=(
+                "按超短线六条撤退纪律检查一只 A 股：冲高回落、炸板未封、个股掉队、跌破前低、板块退潮、高开低走。"
+                "返回逐条触发/观察/数据不足、证据和需要自问的『当初买入的理由现在还成立吗』。"
+                "用户问该不该卖、要不要减仓、是不是该走、冲高回落/炸板/掉队/破前低/板块退潮/高开低走时使用；"
+                "这是规则检查，不构成确定性买卖指令。"
+            ),
+            risk=ToolRisk.READ,
+            input_schema={
+                "type": "object",
+                "required": ["symbol"],
+                "properties": {
+                    "symbol": {"type": "string", "description": "A 股代码，例如 603626"},
+                    "market": {"type": "string", "default": "CN", "description": "目前仅支持 CN"},
+                    "sector": {
+                        "type": "string",
+                        "description": "可选：指定关注的题材/板块名称；不填自动取该股所属题材",
+                    },
+                },
+            },
+        ),
+        check_sell_discipline,
     )
     registry.register(
         ToolSpec(
@@ -1234,6 +1555,19 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             input_schema={"type": "object", "properties": {}},
         ),
         get_market_status,
+    )
+    registry.register(
+        ToolSpec(
+            name="get_market_overview",
+            title="查询大盘概览",
+            description=(
+                "查询 A 股主要指数（上证指数、深证成指、创业板指）、全市场涨跌家数、涨跌停家数和成交额。"
+                "用户问大盘、指数、涨跌家数、市场情绪时优先使用；指数不要用 ETF 或单只股票代码代替。"
+            ),
+            risk=ToolRisk.READ,
+            input_schema={"type": "object", "properties": {}},
+        ),
+        get_market_overview,
     )
     registry.register(
         ToolSpec(

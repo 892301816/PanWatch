@@ -83,7 +83,7 @@ def fill_missing_names(quotes: list) -> list:
         return quotes
     try:
         from src.platform.persistence.database import SessionLocal
-        from src.platform.persistence.models import Stock
+        from src.platform.persistence.models import Stock, StockName
 
         db = SessionLocal()
         try:
@@ -95,6 +95,18 @@ def fill_missing_names(quotes: list) -> list:
         finally:
             db.close()
         names = {str(sym): (name or "") for sym, name in rows}
+        missing_after_stock = [q for q in missing if not names.get(str(q.symbol))]
+        if missing_after_stock:
+            try:
+                cache_rows = (
+                    db.query(StockName.symbol, StockName.name)
+                    .filter(StockName.symbol.in_([q.symbol for q in missing_after_stock]))
+                    .all()
+                )
+                for sym, name in cache_rows:
+                    names.setdefault(str(sym), name or "")
+            except Exception:  # noqa: BLE001 — 名称缓存不可用时仍保留原行情
+                pass
         for q in missing:
             q.name = names.get(q.symbol, "")
     except Exception:  # noqa: BLE001 — 补名失败不影响行情主体

@@ -12,6 +12,7 @@ import src.modules.assistant.tools as assistant_tools
 from src.platform.persistence.database import Base
 from src.platform.persistence.models import (
     Account,
+    DataSource,
     Position,
     PriceAlertHit,
     PriceAlertRule,
@@ -44,6 +45,7 @@ def test_panwatch_registry_keeps_core_tools_direct_and_defers_specialized_tools(
     assert {"get_stock_quote", "get_stock_news", "get_portfolio", "tool_search"} - visible == {
         "tool_search"
     }
+    assert {"get_market_overview", "check_sell_discipline"} <= visible
     assert registry.get("get_hot_stocks").spec.exposure is ToolExposure.DEFERRED
     assert registry.get("create_price_alert").spec.exposure is ToolExposure.DEFERRED
     assert registry.model_tools(
@@ -240,8 +242,9 @@ def test_market_discovery_tools_return_compact_read_only_data(monkeypatch):
     engine, session = _session()
 
     class _DiscoveryCollector:
-        def __init__(self, proxy=None):
+        def __init__(self, proxy=None, provider=None):
             self.proxy = proxy
+            self.provider = provider
 
         async def fetch_hot_stocks(self, **_kwargs):
             return [
@@ -309,6 +312,148 @@ def test_market_discovery_tools_return_compact_read_only_data(monkeypatch):
     assert hot_stocks.data["items"][0]["symbol"] == "600519"
     assert hot_boards.data["items"][0]["code"] == "BK0500"
     assert board_stocks.data["items"][0]["symbol"] == "000858"
+    session.close()
+    engine.dispose()
+
+
+def test_discovery_tools_follow_data_source_priority_and_fall_back(monkeypatch):
+    engine, session = _session()
+    session.add_all(
+        [
+            DataSource(
+                name="东财板块榜",
+                type="discovery",
+                provider="eastmoney_bkzj",
+                enabled=True,
+                priority=0,
+            ),
+            DataSource(
+                name="东财 push2",
+                type="discovery",
+                provider="eastmoney",
+                enabled=True,
+                priority=1,
+            ),
+        ]
+    )
+    session.commit()
+    calls: list[str] = []
+
+    class _Collector:
+        def __init__(self, proxy=None, provider=None):
+            self.provider = provider
+
+        async def fetch_hot_boards(self, **_kwargs):
+            calls.append(str(self.provider))
+            if self.provider == "eastmoney_bkzj":
+                return []
+            return [
+                SimpleNamespace(
+                    code="BK0500", name="白酒", change_pct=2.5,
+                    change_amount=None, turnover=888.0,
+                )
+            ]
+
+    monkeypatch.setattr(assistant_tools, "EastMoneyDiscoveryCollector", _Collector)
+    monkeypatch.setattr(
+        assistant_tools, "Settings", lambda: SimpleNamespace(http_proxy="")
+    )
+    result = asyncio.run(
+        assistant_tools.build_panwatch_tool_registry(session).execute(
+            "get_hot_boards", _request(), {"market": "CN", "mode": "gainers"}
+        )
+    )
+    assert result.ok is True
+    assert result.data["provider"] == "eastmoney"
+    assert result.data["items"][0]["name"] == "白酒"
+    assert calls == ["eastmoney_bkzj", "eastmoney"]
+
+    class _EmptyCollector:
+        def __init__(self, proxy=None, provider=None):
+            self.provider = provider
+
+        async def fetch_hot_boards(self, **_kwargs):
+            return []
+
+    monkeypatch.setattr(assistant_tools, "EastMoneyDiscoveryCollector", _EmptyCollector)
+    failed = asyncio.run(
+        assistant_tools.build_panwatch_tool_registry(session).execute(
+            "get_hot_boards", _request(), {"market": "CN"}
+        )
+    )
+    assert failed.ok is False
+    assert failed.error_code == "hot_boards_unavailable"
+    session.close()
+    engine.dispose()
+
+
+def test_market_overview_tool_formats_indices_and_breadth(monkeypatch):
+    engine, session = _session()
+    monkeypatch.setattr(
+        assistant_tools,
+        "build_market_overview",
+        lambda: {
+            "trade_date": "2026-12-29",
+            "indices": [
+                {"name": "上证指数", "current_price": 3562.5, "change_pct": 0.25, "available": True},
+                {"name": "深证成指", "current_price": 10317.81, "change_pct": 0.42, "available": True},
+            ],
+            "breadth": {
+                "up": 3471, "down": 1954, "flat": 156,
+                "limit_up": 77, "limit_down": 33, "total_amount_yi": 11712.9,
+            },
+            "breadth_source": "全市场实时快照",
+            "data_issues": [],
+        },
+    )
+    result = asyncio.run(
+        assistant_tools.build_panwatch_tool_registry(session).execute(
+            "get_market_overview", _request(), {}
+        )
+    )
+    assert result.ok is True
+    assert "上证指数 3562.5（+0.25%）" in result.summary
+    assert "A股上涨 3471 家 / 下跌 1954 家" in result.summary
+    assert "全市场实时快照" in result.summary
+    session.close()
+    engine.dispose()
+
+
+def test_check_sell_discipline_tool_formats_signals_and_question(monkeypatch):
+    engine, session = _session()
+    captured: dict = {}
+
+    def _fake_evaluate(symbol: str, **kwargs):
+        captured.update({"symbol": symbol, **kwargs})
+        return {
+            "headline": "测试股（600001）六条撤退信号：触发 1 条、观察 1 条、数据不足 0 条；触发：冲高回落",
+            "signals": [
+                {"code": "surge_fade", "label": "冲高回落", "status": "triggered", "evidence": "二次冲高未及前高后掉头"},
+                {"code": "break_prior_low", "label": "跌破前低", "status": "watch", "evidence": "跌破后反抽中"},
+            ],
+            "discipline_question": "当初买入的理由现在还成立吗？",
+            "missing_data": [],
+        }
+
+    monkeypatch.setattr(assistant_tools, "evaluate_sell_discipline", _fake_evaluate)
+    registry = assistant_tools.build_panwatch_tool_registry(session)
+    result = asyncio.run(
+        registry.execute("check_sell_discipline", _request(), {"symbol": "600001"})
+    )
+    assert result.ok is True
+    assert captured == {"symbol": "600001", "market": "CN", "sector_name": None}
+    assert "触发 · 冲高回落" in result.summary
+    assert "观察：跌破前低" in result.summary
+    assert "当初买入的理由现在还成立吗" in result.summary
+    assert "不构成投资建议" in result.summary
+
+    unsupported = asyncio.run(
+        registry.execute(
+            "check_sell_discipline", _request(), {"symbol": "AAPL", "market": "US"}
+        )
+    )
+    assert unsupported.ok is False
+    assert unsupported.error_code == "market_unsupported"
     session.close()
     engine.dispose()
 

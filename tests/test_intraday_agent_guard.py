@@ -2,8 +2,10 @@
 import asyncio
 from types import SimpleNamespace
 
+from src.modules.automation import intraday_monitor as intraday_module
 from src.modules.automation.base import AgentContext
 from src.modules.automation.intraday_monitor import IntradayMonitorAgent
+from src.platform.marketdata.models import MarketCode
 
 
 def test_class_keeps_its_overrides():
@@ -28,3 +30,44 @@ def test_skip_reason_short_circuits_without_ai(monkeypatch):
     )
     assert result.raw_data.get("skipped") is True
     assert asyncio.run(agent.should_notify(result)) is False
+
+
+def test_collect_attaches_sell_discipline_result(monkeypatch) -> None:
+    """盘中上下文要真正带上撤退纪律结果；调用签名错误不能静默丢失该段。"""
+    captured: dict[str, str] = {}
+    sentinel = {"headline": "触发 1 条", "signals": []}
+
+    class _SignalPackBuilder:
+        async def build_for_symbols(self, **kwargs):
+            return {
+                "600444": SimpleNamespace(
+                    quote=SimpleNamespace(symbol="600444"),
+                    technical={"trend": "多头排列"},
+                )
+            }
+
+    class _ContextBuilder:
+        async def build_symbol_contexts(self, **kwargs):
+            return {"symbols": {"600444": {}}, "quality_overview": {}}
+
+    def _evaluate(symbol, *, market="CN", sector_name=None, db=None):
+        captured.update(symbol=symbol, market=market)
+        return sentinel
+
+    monkeypatch.setattr(intraday_module, "is_market_trading", lambda market: True)
+    monkeypatch.setattr(intraday_module, "SignalPackBuilder", _SignalPackBuilder)
+    monkeypatch.setattr(intraday_module, "ContextBuilder", _ContextBuilder)
+    monkeypatch.setattr(intraday_module, "get_latest_analysis", lambda **kwargs: None)
+    monkeypatch.setattr(intraday_module, "get_analysis", lambda **kwargs: None)
+    monkeypatch.setattr(intraday_module, "evaluate_sell_discipline", _evaluate)
+
+    context = SimpleNamespace(
+        watchlist=[
+            SimpleNamespace(symbol="600444", market=MarketCode.CN, name="国机通用")
+        ],
+        portfolio=None,
+    )
+    data = asyncio.run(IntradayMonitorAgent().collect(context))
+
+    assert captured == {"symbol": "600444", "market": "CN"}
+    assert data["sell_discipline"] is sentinel

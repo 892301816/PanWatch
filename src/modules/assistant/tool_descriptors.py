@@ -242,4 +242,41 @@ PANWATCH_TOOL_DESCRIPTORS: tuple[ToolDescriptor, ...] = (
         confirmation_required=True,
         side_effects=["创建用户价格提醒"],
     ),
+    ToolDescriptor(
+        tool_name="get_market_overview",
+        title="查询大盘概览",
+        summary="查询 A 股主要指数、涨跌家数、涨跌停家数和成交额。",
+        use_cases=["分析今天大盘", "查看指数涨跌", "查涨跌家数", "判断市场情绪"],
+        keywords=[
+            "大盘", "指数", "上证指数", "深证成指", "创业板指",
+            "涨跌家数", "涨停", "跌停", "成交额", "市场情绪", "市场概览",
+        ],
+        aliases=["今天大盘怎么样", "指数涨跌", "涨跌家数", "市场情绪"],
+        entities=["市场"],
+        domain="market_data",
+        capabilities=["market_overview", "index_quotes", "market_breadth"],
+        data_freshness=ToolDataFreshness.NEAR_REAL_TIME,
+        estimated_latency_ms=3_500,
+        output_summary="主要指数、涨跌家数、涨停/跌停家数、成交额和领涨领跌股。",
+    ),
+    ToolDescriptor(
+        tool_name="check_sell_discipline",
+        title="检查超短线撤退信号",
+        summary=(
+            "按六条超短线撤退纪律检查个股：冲高回落、炸板未封、个股掉队、"
+            "跌破前低、板块退潮、高开低走，并回到『当初买入的理由现在还成立吗』。"
+        ),
+        use_cases=["该不该卖", "要不要减仓", "短线要不要走", "检查撤退信号"],
+        keywords=[
+            "卖出", "减仓", "止损", "撤退", "逃顶", "冲高回落", "炸板",
+            "掉队", "跌破前低", "板块退潮", "高开低走", "卖出纪律", "弱转强",
+        ],
+        aliases=["要不要卖", "该走了吗", "要不要减仓", "检查卖出信号"],
+        entities=["股票代码", "市场"],
+        domain="investment_research",
+        capabilities=["sell_discipline", "intraday_analysis", "risk_management"],
+        data_freshness=ToolDataFreshness.NEAR_REAL_TIME,
+        estimated_latency_ms=4_500,
+        output_summary="六条撤退信号的逐条状态、证据、数据缺口和纪律自问。",
+    ),
 )

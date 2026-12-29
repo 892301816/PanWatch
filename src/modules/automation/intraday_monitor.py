@@ -1,5 +1,6 @@
 """盘中监测 Agent - 实时监控持仓，AI 判断是否需要提醒"""
 
+import asyncio
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ from src.modules.research.context_store import (
 from src.modules.automation.suggestion_pool import save_suggestion
 from src.modules.research.signals import SignalPackBuilder
 from src.modules.research.signals.structured_output import try_parse_action_json
+from src.modules.strategy.sell_discipline import evaluate_sell_discipline
 from src.platform.marketdata.models import MarketCode, StockData, MARKETS
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,35 @@ def market_label(market: MarketCode) -> str:
     if market == MarketCode.US:
         return "美股"
     return market.value
+
+
+def _format_sell_discipline_context(discipline: object) -> list[str]:
+    """把六条撤退纪律的检查结果格式化为盘中 prompt 的参考段落。"""
+    if not isinstance(discipline, dict) or not discipline:
+        return []
+    lines = ["\n## 超短线撤退纪律检查"]
+    if discipline.get("headline"):
+        lines.append(f"- 概况：{discipline['headline']}")
+    status_labels = {
+        "triggered": "触发",
+        "watch": "观察",
+        "unavailable": "数据不足",
+    }
+    for sig in discipline.get("signals") or []:
+        if not isinstance(sig, dict):
+            continue
+        status = status_labels.get(sig.get("status"))
+        if not status:
+            continue
+        evidence = str(sig.get("evidence") or "").strip()
+        lines.append(f"- {sig.get('label')} · {status}：{evidence}")
+    for note in discipline.get("data_notes") or []:
+        lines.append(f"- 口径说明：{note}")
+    lines.append(
+        "- 纪律自问：当初买入的理由现在还成立吗？"
+        "以上为规则检查，不构成确定性卖出指令。"
+    )
+    return lines
 
 
 # 标准化操作建议
@@ -181,6 +212,17 @@ class IntradayMonitorAgent(BaseAgent):
             analysis_date=date.today(),
         )
 
+        # 超短线撤退纪律的规则检查结果，供 AI 结合持仓与策略上下文研判。
+        # 仅 A 股有分时/涨停等规则数据；检查失败不影响盘中监测主流程。
+        sell_discipline = None
+        if market == MarketCode.CN and symbol:
+            try:
+                sell_discipline = await asyncio.to_thread(
+                    evaluate_sell_discipline, symbol, market=market.value
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[盘中] 撤退纪律检查失败 %s: %s", symbol, exc)
+
         return {
             "stocks": [stock_data] if stock_data else [],
             "stock_data": stock_data,
@@ -192,6 +234,7 @@ class IntradayMonitorAgent(BaseAgent):
             else None,
             "symbol_context": symbol_context,
             "quality_overview": quality_overview,
+            "sell_discipline": sell_discipline,
             "timestamp": datetime.now().isoformat(),
         }
 
@@ -453,6 +496,9 @@ class IntradayMonitorAgent(BaseAgent):
                 if amplitude_avg5 is not None:
                     amp_info += f"（5日平均：{amplitude_avg5:.2f}%）"
                 lines.append(f"- {amp_info}")
+
+        # 超短线六条撤退纪律（规则检查，作为操作建议的参考证据）
+        lines.extend(_format_sell_discipline_context(data.get("sell_discipline")))
 
         # ── 估值/规模 + 财务 + 业务结构(让 AI 的判断不只看K线) ──────────
         try:
