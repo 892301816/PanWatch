@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Activity, AlertTriangle, Bell, Bot, Check, Plus, RefreshCw, Star, Zap } from 'lucide-react'
-import { fetchAPI } from '@panwatch/api'
+import { fetchAPI, type CandidateLeaderTag } from '@panwatch/api'
 import { Switch } from '@panwatch/base-ui/components/ui/switch'
 import { Button } from '@panwatch/base-ui/components/ui/button'
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import MovementIntradayChart from './MovementIntradayChart'
+import LeaderTags from './LeaderTags'
 
 interface MovementSettings {
   enabled: boolean
@@ -46,6 +47,7 @@ interface MovementEvent {
   direction: 'opportunity' | 'risk' | string
   symbol: string
   name: string
+  leader_tags?: CandidateLeaderTag[]
   board?: string
   is_st?: boolean
   sector?: string
@@ -77,6 +79,7 @@ interface MovementListResponse {
   available_dates: string[]
   settings: MovementSettings
   status: MovementStatus
+  leader_tags_date?: string | null
 }
 
 const EVENT_TYPES: Array<[string, string]> = [
@@ -105,11 +108,13 @@ const fmtTime = (value?: string) => {
   if (Number.isNaN(date.getTime())) return value.slice(0, 19).replace('T', ' ')
   return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString('zh-CN', { hour12: false })
 }
-const readFilterPreference = (key: string) => {
+const readFilterPreference = (key: string, fallback = false) => {
   try {
-    return typeof window !== 'undefined' && window.localStorage.getItem(key) === '1'
+    if (typeof window === 'undefined') return fallback
+    const value = window.localStorage.getItem(key)
+    return value == null ? fallback : value === '1'
   } catch {
-    return false
+    return fallback
   }
 }
 
@@ -131,6 +136,7 @@ export default function IntradayMovements() {
   const [unreadOnly, setUnreadOnly] = useState(false)
   const [excludeSt, setExcludeSt] = useState(() => readFilterPreference('panwatch-intraday-exclude-st'))
   const [excludeChiNext, setExcludeChiNext] = useState(() => readFilterPreference('panwatch-intraday-exclude-chinext'))
+  const [excludeStar, setExcludeStar] = useState(() => readFilterPreference('panwatch-intraday-exclude-star', true))
   const [date, setDate] = useState('')
   const [busyId, setBusyId] = useState<number | null>(null)
   const [scanning, setScanning] = useState(false)
@@ -148,6 +154,7 @@ export default function IntradayMovements() {
       if (unreadOnly) qs.set('unread_only', 'true')
       if (excludeSt) qs.set('exclude_st', 'true')
       if (excludeChiNext) qs.set('exclude_chinext', 'true')
+      if (excludeStar) qs.set('exclude_star', 'true')
       const res = await fetchAPI<MovementListResponse>(`/intraday-movements?${qs.toString()}`, { cache: 'no-store' })
       if (req !== sequence.current) return
       setData(res)
@@ -157,16 +164,17 @@ export default function IntradayMovements() {
     } finally {
       if (req === sequence.current) setLoading(false)
     }
-  }, [scope, eventType, unreadOnly, excludeSt, excludeChiNext, date])
+  }, [scope, eventType, unreadOnly, excludeSt, excludeChiNext, excludeStar, date])
 
   useEffect(() => {
     try {
       window.localStorage.setItem('panwatch-intraday-exclude-st', excludeSt ? '1' : '0')
       window.localStorage.setItem('panwatch-intraday-exclude-chinext', excludeChiNext ? '1' : '0')
+      window.localStorage.setItem('panwatch-intraday-exclude-star', excludeStar ? '1' : '0')
     } catch {
       // 隐私模式或无 localStorage 时仅本次会话生效
     }
-  }, [excludeSt, excludeChiNext])
+  }, [excludeSt, excludeChiNext, excludeStar])
 
   useEffect(() => {
     setLoading(true)
@@ -265,15 +273,16 @@ export default function IntradayMovements() {
   const status = data?.status
   const trading = Boolean(status?.is_trading)
   const events = data?.events || []
-  const hasActiveFilter = scope !== 'all' || Boolean(eventType) || unreadOnly || excludeSt || excludeChiNext
+  const hasActiveFilter = scope !== 'all' || Boolean(eventType) || unreadOnly || excludeSt || excludeChiNext || excludeStar
   const clearFilters = () => {
     setScope('all')
     setEventType('')
     setUnreadOnly(false)
     setExcludeSt(false)
     setExcludeChiNext(false)
+    setExcludeStar(false)
   }
-  const exclusionText = [excludeSt && '排除 ST', excludeChiNext && '排除创业板'].filter(Boolean).join('、')
+  const exclusionText = [excludeSt && '排除 ST', excludeChiNext && '排除创业板', excludeStar && '排除科创板'].filter(Boolean).join('、')
 
   return (
     <div className="space-y-3">
@@ -436,6 +445,15 @@ export default function IntradayMovements() {
             </button>
             <button
               type="button"
+              aria-pressed={excludeStar}
+              title="仅筛选当前列表，不改变扫描与推送（688/689 开头）"
+              onClick={() => setExcludeStar(value => !value)}
+              className={`rounded border px-2 py-1 transition ${excludeStar ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
+            >
+              排除科创板
+            </button>
+            <button
+              type="button"
               onClick={() => setUnreadOnly(value => !value)}
               className={`rounded border px-2 py-1 transition ${unreadOnly ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
             >
@@ -447,6 +465,11 @@ export default function IntradayMovements() {
         <div className="mt-1.5 text-[10px] text-muted-foreground">
           {status?.last_summary || '首次扫描前会先积累采样；规则触发后立即显示，分钟 K 确认通过才会推送。'}
           {hasActiveFilter && <span className="ml-2 text-primary/80">筛选只影响列表展示，不改扫描与推送。</span>}
+          {data?.leader_tags_date && (
+            <span className="ml-2">
+              龙头标签：{data.leader_tags_date} 题材版图口径（连板 / 5日领涨 / 24h热榜人气）
+            </span>
+          )}
         </div>
       </section>
 
@@ -491,6 +514,7 @@ export default function IntradayMovements() {
                     <span className="text-[14px] font-semibold hover:text-primary hover:underline">{event.name}</span>
                     <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">{event.symbol}</span>
                   </button>
+                  <LeaderTags tags={event.leader_tags} className="mt-0.5" />
                   {event.sector && <span className="rounded bg-accent/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">{event.sector}</span>}
                   <span className="ml-auto flex shrink-0 items-baseline gap-1.5 tabular-nums">
                     <span className="text-[13px] font-semibold">{event.price != null ? Number(event.price).toFixed(2) : '—'}</span>

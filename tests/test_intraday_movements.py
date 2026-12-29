@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from src.modules.market import intraday_movements as mv
-from src.platform.persistence.models import Base
+from src.platform.persistence.models import Base, DailyBar
 
 TZ = ZoneInfo("Asia/Shanghai")
 NOW = datetime(2026, 12, 28, 10, 30, tzinfo=TZ)
@@ -216,6 +216,8 @@ def test_list_events_filters_st_chinext_and_counts(monkeypatch):
                     level="normal",
                     title=event_type,
                     summary="",
+                    price=10.5,
+                    change_pct=5.0,
                     score=70,
                     confirmed=True,
                     metrics={},
@@ -265,6 +267,17 @@ def test_list_events_filters_st_chinext_and_counts(monkeypatch):
     assert {e["symbol"] for e in both["events"]} == {"688256", "002943"}
     assert both["counts"] == {"high_dive": 1, "weak_to_strong": 1}
 
+    no_star = mv.list_events("2026-12-28", exclude_star=True)
+    assert no_star["count"] == 3
+    assert {e["symbol"] for e in no_star["events"]} == {"300308", "002943", "600001"}
+    assert no_star["counts"] == {"straight_surge": 2, "weak_to_strong": 1}
+
+    no_growth_or_star = mv.list_events(
+        "2026-12-28", exclude_chinext=True, exclude_star=True
+    )
+    assert {e["symbol"] for e in no_growth_or_star["events"]} == {"002943", "600001"}
+    assert no_growth_or_star["counts"] == {"straight_surge": 1, "weak_to_strong": 1}
+
     watched = mv.list_events("2026-12-28", scope="watchlist", exclude_chinext=True)
     assert watched["count"] == 1
     assert [e["symbol"] for e in watched["events"]] == ["002943"]
@@ -282,3 +295,199 @@ def test_list_events_filters_st_chinext_and_counts(monkeypatch):
 
     limited = mv.list_events("2026-12-28", limit=1, exclude_st=True)
     assert [e["symbol"] for e in limited["events"]] == ["002943"]
+
+
+def test_attach_leader_tags_uses_matching_theme_atlas_day(monkeypatch):
+    from src.modules.market.api import intraday_movements as api
+    from src.modules.screener import theme_atlas
+
+    atlas = {
+        "trade_date": "2026-12-29",
+        "items": [
+            {
+                "streak_leaders": [{"ticker": "002212"}],
+                "rising_leaders": [{"ticker": "002212", "rising_rank": 1}],
+                "hot_leaders": [{"ticker": "002212", "hot_theme_rank": 1}],
+            }
+        ],
+    }
+    monkeypatch.setattr(theme_atlas, "get_theme_atlas", lambda: atlas)
+    payload = {
+        "trade_date": "2026-12-29",
+        "events": [
+            {"symbol": "002212", "name": "天融信"},
+            {"symbol": "600444", "name": "国机通用"},
+        ],
+    }
+
+    result = api._attach_leader_tags(payload)
+
+    assert result["leader_tags_date"] == "2026-12-29"
+    tagged = next(e for e in result["events"] if e["symbol"] == "002212")
+    assert [tag["label"] for tag in tagged["leader_tags"]] == [
+        "连板龙头",
+        "领涨龙头1",
+        "人气龙头1",
+    ]
+    untagged = next(e for e in result["events"] if e["symbol"] == "600444")
+    assert untagged["leader_tags"] == []
+
+    stale = api._attach_leader_tags(
+        {
+            "trade_date": "2026-12-28",
+            "events": [{"symbol": "002212", "name": "天融信"}],
+        }
+    )
+    assert stale["leader_tags_date"] is None
+    assert stale["events"][0]["leader_tags"] == []
+
+    def _fail():
+        raise RuntimeError("theme atlas unavailable")
+
+    monkeypatch.setattr(theme_atlas, "get_theme_atlas", _fail)
+    unavailable = api._attach_leader_tags(
+        {
+            "trade_date": "2026-12-29",
+            "events": [{"symbol": "002212", "name": "天融信"}],
+        }
+    )
+    assert unavailable["leader_tags_date"] is None
+    assert unavailable["events"][0]["leader_tags"] == []
+
+
+def test_prune_invalid_weak_events_uses_live_threshold(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    monkeypatch.setattr(mv, "SessionLocal", Session)
+    db = Session()
+    try:
+        for key, symbol, event_type in [
+            ("w-valid", "600001", "weak_to_strong"),
+            ("w-stale", "600002", "weak_to_strong"),
+            ("w-thin", "600003", "weak_to_strong"),
+            ("other", "600004", "straight_surge"),
+        ]:
+            db.add(
+                mv.IntradayMovementEvent(
+                    event_key=key,
+                    trade_date="2026-12-29",
+                    symbol=symbol,
+                    name=symbol,
+                    event_type=event_type,
+                    direction="opportunity",
+                    level="normal",
+                    title=event_type,
+                    summary="",
+                    price=10.5,
+                    change_pct=5.0,
+                    score=70,
+                    confirmed=True,
+                    metrics={},
+                    is_read=False,
+                    is_muted=False,
+                    notified=False,
+                    notify_error="",
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+    rows = [
+        {"symbol": "600001", "price": 10.6, "prev_close": 10.0, "change_pct": 6.0},
+        {"symbol": "600002", "price": 9.8, "prev_close": 10.0, "change_pct": -2.0},
+        {"symbol": "600003", "price": 10.05, "prev_close": 10.0, "change_pct": 0.5},
+        {"symbol": "600004", "price": 9.9, "prev_close": 10.0, "change_pct": -1.0},
+    ]
+    removed = mv.prune_invalid_weak_events(
+        "2026-12-29", rows, {**mv.DEFAULT_SETTINGS, "weak_min_change_pct": 1.0}
+    )
+    assert removed == 2
+    db = Session()
+    try:
+        keys = {row.event_key for row in db.query(mv.IntradayMovementEvent).all()}
+        assert keys == {"w-valid", "other"}
+    finally:
+        db.close()
+
+
+def test_list_events_hides_weak_events_that_closed_weak(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    monkeypatch.setattr(mv, "SessionLocal", Session)
+    from src.modules.market import message_service
+
+    monkeypatch.setattr(message_service, "_load_tracked_symbols", lambda: (set(), set()))
+    db = Session()
+    try:
+        definitions = [
+            ("w-valid", "600001", "weak_to_strong"),
+            ("w-stale", "600002", "weak_to_strong"),
+            ("w-thin", "600003", "weak_to_strong"),
+            ("other", "600004", "straight_surge"),
+        ]
+        for key, symbol, event_type in definitions:
+            db.add(
+                mv.IntradayMovementEvent(
+                    event_key=key,
+                    trade_date="2026-12-29",
+                    symbol=symbol,
+                    name=symbol,
+                    event_type=event_type,
+                    direction="opportunity",
+                    level="normal",
+                    title=event_type,
+                    summary="",
+                    price=10.5,
+                    change_pct=5.0,
+                    score=70,
+                    confirmed=True,
+                    metrics={},
+                    is_read=False,
+                    is_muted=False,
+                    notified=False,
+                    notify_error="",
+                )
+            )
+            db.add(
+                DailyBar(
+                    symbol=symbol,
+                    trade_date="2026-12-28",
+                    close=10.0,
+                )
+            )
+        for symbol, close in [
+            ("600001", 10.6),
+            ("600002", 9.8),
+            ("600003", 10.05),
+            ("600004", 9.9),
+        ]:
+            db.add(DailyBar(symbol=symbol, trade_date="2026-12-29", close=close))
+        db.commit()
+    finally:
+        db.close()
+    # 盘中不做收盘复核，只由实时扫描器按最新行情剔除。
+    monkeypatch.setattr(
+        mv, "_now", lambda: datetime(2026, 12, 29, 14, 0, tzinfo=TZ)
+    )
+    intraday = mv.list_events("2026-12-29")
+    assert intraday["count"] == 4
+    # 收盘后按当日收盘价复核：收盘跌破昨收或涨幅低于阈值的不再展示。
+    monkeypatch.setattr(
+        mv, "_now", lambda: datetime(2026, 12, 29, 16, 0, tzinfo=TZ)
+    )
+    closed = mv.list_events("2026-12-29")
+    assert closed["count"] == 2
+    assert {e["symbol"] for e in closed["events"]} == {"600001", "600004"}
+    assert closed["counts"] == {"weak_to_strong": 1, "straight_surge": 1}
+    weak_only = mv.list_events("2026-12-29", event_type="weak_to_strong")
+    assert [e["symbol"] for e in weak_only["events"]] == ["600001"]

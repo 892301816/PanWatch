@@ -921,6 +921,104 @@ def _persist_events(
     return created
 
 
+def _weak_quote_is_valid(quote: dict[str, Any] | None, settings: dict[str, Any]) -> bool:
+    """弱转强事件是否仍成立：现价在昨收上方且涨幅不低于规则阈值。"""
+    if not quote:
+        return True
+    price = _safe_float(quote.get("price"))
+    prev_close = _safe_float(quote.get("prev_close"))
+    change_pct = _safe_float(quote.get("change_pct"))
+    if not price or price <= 0 or not prev_close or prev_close <= 0:
+        return True
+    if change_pct is None:
+        change_pct = (price / prev_close - 1.0) * 100.0
+    return price > prev_close and change_pct >= float(settings.get("weak_min_change_pct") or 0.0)
+
+
+def prune_invalid_weak_events(day: str, rows: list[dict[str, Any]], settings: dict[str, Any]) -> int:
+    """实时扫描时移除已经走弱的弱转强事件。"""
+    current = {
+        str(row.get("symbol") or "").strip(): row
+        for row in rows
+        if row.get("symbol")
+    }
+    db = SessionLocal()
+    try:
+        events = (
+            db.query(IntradayMovementEvent)
+            .filter(
+                IntradayMovementEvent.trade_date == day,
+                IntradayMovementEvent.event_type == "weak_to_strong",
+            )
+            .all()
+        )
+        removed = 0
+        for event in events:
+            if not _weak_quote_is_valid(current.get(event.symbol), settings):
+                db.delete(event)
+                removed += 1
+        if removed:
+            db.commit()
+        return removed
+    finally:
+        db.close()
+
+
+def _weak_invalid_symbols_from_daily(
+    db, day: str, prev_closes: dict[str, float], settings: dict[str, Any]
+) -> set[str]:
+    """收盘后用本地日线收盘价复核已有的弱转强事件，避免旧事件一直留在列表里。"""
+    if not prev_closes:
+        return set()
+    now = _now()
+    now = now.replace(tzinfo=TZ) if now.tzinfo is None else now.astimezone(TZ)
+    today = now.date().isoformat()
+    if day > today or (day == today and now.time() < dtime(15, 5)):
+        return set()
+    try:
+        prev_day = db.execute(
+            text("SELECT MAX(trade_date) FROM daily_bars WHERE trade_date < :day"),
+            {"day": day},
+        ).scalar()
+        if not prev_day:
+            return set()
+        min_change = float(settings.get("weak_min_change_pct") or 0.0)
+        invalid: set[str] = set()
+        values = sorted(prev_closes)
+        for start in range(0, len(values), 500):
+            chunk = values[start:start + 500]
+            params: dict[str, Any] = {"day": day, "prev": prev_day}
+            placeholders: list[str] = []
+            for index, symbol in enumerate(chunk):
+                key = f"s{index}"
+                params[key] = symbol
+                placeholders.append(f":{key}")
+            rows = db.execute(
+                text(
+                    "SELECT b.symbol AS symbol, b.close AS close, p.close AS prev_close "
+                    "FROM daily_bars b LEFT JOIN daily_bars p "
+                    "ON p.symbol = b.symbol AND p.trade_date = :prev "
+                    f"WHERE b.trade_date = :day AND b.symbol IN ({','.join(placeholders)})"
+                ),
+                params,
+            ).mappings().all()
+            for row in rows:
+                close = _safe_float(row["close"])
+                prev_close = _safe_float(row["prev_close"])
+                override = prev_closes.get(str(row["symbol"]))
+                if override and override > 0:
+                    prev_close = override
+                if not close or close <= 0 or not prev_close or prev_close <= 0:
+                    continue
+                change_pct = (close / prev_close - 1.0) * 100.0
+                if close <= prev_close or change_pct < min_change:
+                    invalid.add(str(row["symbol"]))
+        return invalid
+    except Exception:  # noqa: BLE001
+        logger.debug("[盘中异动] 日线复核弱转强事件失败", exc_info=True)
+        return set()
+
+
 def serialize_event(row: IntradayMovementEvent, watch: set[str] | None = None, positions: set[str] | None = None) -> dict[str, Any]:
     meta = EVENT_TYPES.get(row.event_type or "", {"label": row.event_type or "", "direction": "opportunity"})
     name = row.name or row.symbol
@@ -1140,6 +1238,9 @@ async def scan_once(
         await asyncio.to_thread(_update_samples, rows, now, hist)
         confirmed_candidates = [c for c in candidates if c.get("confirmed")]
         created = await asyncio.to_thread(_persist_events, confirmed_candidates, now, settings)
+        pruned = await asyncio.to_thread(
+            prune_invalid_weak_events, now.date().isoformat(), rows, settings
+        )
         pushed, attempted = await _send_movement_pushes(created, settings)
         _STATUS.update(
             {
@@ -1148,7 +1249,8 @@ async def scan_once(
                 "last_summary": (
                     f"扫描 {len(rows)} 只，触发候选 {len(candidates)} 条，"
                     f"分钟确认 {len(confirmed_candidates)} 条，新增事件 {len(created)} 条，"
-                    f"推送成功 {pushed}/{attempted}"
+                    + (f"失效移除 {pruned} 条，" if pruned else "")
+                    + f"推送成功 {pushed}/{attempted}"
                 ),
             }
         )
@@ -1157,6 +1259,7 @@ async def scan_once(
             "scanned": len(rows),
             "candidates": len(candidates),
             "created": len(created),
+            "pruned": pruned,
             "pushed": pushed,
             "attempted": attempted,
             "events": created,
@@ -1194,6 +1297,7 @@ def list_events(
     unread_only: bool = False,
     exclude_st: bool = False,
     exclude_chinext: bool = False,
+    exclude_star: bool = False,
 ) -> dict[str, Any]:
     db = SessionLocal()
     try:
@@ -1211,6 +1315,24 @@ def list_events(
         if unread_only:
             query = query.filter(IntradayMovementEvent.is_read == False)  # noqa: E712
         rows = query.order_by(IntradayMovementEvent.created_at.desc(), IntradayMovementEvent.id.desc()).all()
+        settings = get_settings()
+        weak_prev_closes: dict[str, float] = {}
+        for row in rows:
+            if row.event_type != "weak_to_strong" or not row.symbol:
+                continue
+            price = _safe_float(row.price)
+            change_pct = _safe_float(row.change_pct)
+            if price and price > 0 and change_pct is not None and change_pct > -99:
+                prev = price / (1 + change_pct / 100.0)
+                if prev > 0:
+                    weak_prev_closes[str(row.symbol)] = prev
+        invalid_weak = _weak_invalid_symbols_from_daily(db, day, weak_prev_closes, settings)
+        if invalid_weak:
+            rows = [
+                row
+                for row in rows
+                if not (row.event_type == "weak_to_strong" and str(row.symbol) in invalid_weak)
+            ]
         try:
             from src.modules.market import message_service
 
@@ -1226,6 +1348,8 @@ def list_events(
             events = [e for e in events if not e.get("is_st")]
         if exclude_chinext:
             events = [e for e in events if e.get("board") != "创业板"]
+        if exclude_star:
+            events = [e for e in events if e.get("board") != "科创板"]
         # 类型计数按当前口径（范围/排除/未读）统计，但不被已选类型本身收窄。
         counts: dict[str, int] = {}
         for event in events:
@@ -1246,7 +1370,6 @@ def list_events(
         ]
         if day and day not in dates:
             dates.insert(0, day)
-        settings = get_settings()
         return {
             "trade_date": day,
             "events": events,

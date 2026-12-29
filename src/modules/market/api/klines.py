@@ -208,6 +208,108 @@ def _in_session(t: str) -> bool:
     return any(lo <= t <= hi for lo, hi in _SESSION_RANGES)
 
 
+def _to_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _minute_bar_clock(bar) -> tuple[str, str] | None:
+    raw = str(getattr(bar, "date", "") or "").strip().replace("T", " ")
+    parts = raw.split()
+    if len(parts) < 2:
+        return None
+    try:
+        hour, minute = parts[1][:5].split(":")
+        clock = f"{int(hour):02d}{int(minute):02d}"
+    except (TypeError, ValueError):
+        return None
+    return parts[0], clock
+
+
+def _intraday_from_minute_bars(
+    market_data, symbol: str, market_code: MarketCode
+) -> tuple[list[dict], float | None, str | None]:
+    """当日分时取不到时，用 1 分钟 K 合成同一形状的分时点。
+
+    分钟 K 是每分钟增量；这里累计量额以计算均价，并输出增量量柱。只保留
+    最新交易日、连续竞价时段（与腾讯分时口径一致）。
+    """
+    try:
+        bars = market_data.minute_klines(
+            symbol, market=market_code.value, period="m1", count=320
+        ) or []
+    except Exception:  # noqa: BLE001 — 回退源也不可用时保持空分时
+        return [], None, None
+
+    parsed: list[tuple[str, str, object]] = []
+    for bar in bars:
+        clock = _minute_bar_clock(bar)
+        close = _to_float(getattr(bar, "close", None))
+        if clock is None or close is None or close <= 0:
+            continue
+        parsed.append((clock[0], clock[1], bar))
+    if not parsed:
+        return [], None, None
+
+    latest_day = max(day for day, _, _ in parsed)
+    selected = sorted(
+        (clock, bar)
+        for day, clock, bar in parsed
+        if day == latest_day and _in_session(clock)
+    )
+    points: list[dict] = []
+    cum_volume = 0.0
+    cum_amount = 0.0
+    for clock, bar in selected:
+        close = _to_float(getattr(bar, "close", None))
+        if close is None or close <= 0:
+            continue
+        volume = max(0.0, _to_float(getattr(bar, "volume", None)) or 0.0)
+        amount = _to_float(getattr(bar, "amount", None))
+        if amount is None or amount <= 0:
+            amount = close * volume * 100.0
+        cum_volume += volume
+        cum_amount += amount
+        avg_price = cum_amount / (cum_volume * 100.0) if cum_volume > 0 else None
+        points.append(
+            {
+                "time": clock,
+                "price": close,
+                "avg_price": round(avg_price, 4) if avg_price else None,
+                "volume": volume,
+                "amount": amount,
+            }
+        )
+    if not points:
+        return [], None, None
+
+    prev_close: float | None = None
+    try:
+        quotes = market_data.quotes([symbol], market=market_code.value) or []
+        for quote in quotes:
+            value = _to_float(getattr(quote, "prev_close", None))
+            if value is not None and value > 0:
+                prev_close = value
+                break
+    except Exception:  # noqa: BLE001 — 昨收仅用于基准线，缺失不影响分时点
+        prev_close = None
+    return points, prev_close, latest_day
+
+
+def _intraday_trade_date(points) -> str | None:
+    """从分时点携带的 trade_date（如 20261229 / 2026-12-29）取交易日。"""
+    for point in points or []:
+        digits = "".join(ch for ch in str(getattr(point, "trade_date", "") or "") if ch.isdigit())
+        if len(digits) >= 8:
+            return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return None
+
+
 @router.get("/{symbol}/minute")
 def get_minute_klines(
     symbol: str, market: str = "CN", period: str = "m5", count: int = 320
@@ -252,9 +354,24 @@ def get_intraday(symbol: str, market: str = "CN"):
 
     from src.platform.marketdata.marketdata_client import get_market_data
 
-    raw_points, prev_close = get_market_data().intraday(
+    market_data = get_market_data()
+    raw_points, prev_close = market_data.intraday(
         symbol, market=market_code.value
     )
+    trade_date = _intraday_trade_date(raw_points)
+    if not raw_points:
+        fallback_points, fallback_prev, fallback_date = _intraday_from_minute_bars(
+            market_data, symbol, market_code
+        )
+        if fallback_points:
+            return {
+                "symbol": symbol,
+                "market": market_code.value,
+                "prev_close": fallback_prev,
+                "trade_date": fallback_date,
+                "count": len(fallback_points),
+                "points": fallback_points,
+            }
 
     points: list[dict] = []
     prev_vol = 0.0
@@ -281,6 +398,7 @@ def get_intraday(symbol: str, market: str = "CN"):
         "symbol": symbol,
         "market": market_code.value,
         "prev_close": prev_close,
+        "trade_date": trade_date,
         "count": len(points),
         "points": points,
     }

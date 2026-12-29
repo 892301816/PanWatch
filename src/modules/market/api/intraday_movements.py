@@ -42,6 +42,38 @@ class MovementReadAllIn(BaseModel):
     date: str | None = None
 
 
+def _attach_leader_tags(payload: dict) -> dict:
+    """给异动事件补上题材版图的龙头标签（只在版图交易日与列表日期一致时）。
+
+    标签口径复用题材版图：连板龙头 / 领涨龙头N / 人气龙头N。版图不可用或
+    日期不一致时保持空标签，不阻塞异动列表返回。
+    """
+    events = payload.get("events") or []
+    for event in events:
+        event["leader_tags"] = []
+    payload["leader_tags_date"] = None
+    day = str(payload.get("trade_date") or "")
+    if not day or not events:
+        return payload
+    try:
+        from src.modules.screener import theme_atlas
+
+        atlas = theme_atlas.get_theme_atlas()
+        if not isinstance(atlas, dict) or str(atlas.get("trade_date") or "") != day:
+            return payload
+        tags_by_symbol = theme_atlas.leader_tags_by_symbol(atlas)
+    except Exception as exc:  # noqa: BLE001 — 标签失败不影响异动列表
+        logger.warning("[盘中异动] 读取题材版图龙头标签失败: %s", exc)
+        return payload
+    for event in events:
+        symbol = str(event.get("symbol") or "").strip().upper()
+        tags = tags_by_symbol.get(symbol)
+        if tags:
+            event["leader_tags"] = [dict(tag) for tag in tags]
+    payload["leader_tags_date"] = day
+    return payload
+
+
 @router.get("")
 def list_movements(
     date: str | None = Query(default=None, description="YYYY-MM-DD"),
@@ -51,15 +83,19 @@ def list_movements(
     unread_only: bool = Query(default=False),
     exclude_st: bool = Query(default=False, description="排除 ST 股票"),
     exclude_chinext: bool = Query(default=False, description="排除创业板"),
+    exclude_star: bool = Query(default=False, description="排除科创板"),
 ):
-    return service.list_events(
-        date,
-        scope=scope,
-        event_type=event_type,
-        limit=limit,
-        unread_only=unread_only,
-        exclude_st=exclude_st,
-        exclude_chinext=exclude_chinext,
+    return _attach_leader_tags(
+        service.list_events(
+            date,
+            scope=scope,
+            event_type=event_type,
+            limit=limit,
+            unread_only=unread_only,
+            exclude_st=exclude_st,
+            exclude_chinext=exclude_chinext,
+            exclude_star=exclude_star,
+        )
     )
 
 

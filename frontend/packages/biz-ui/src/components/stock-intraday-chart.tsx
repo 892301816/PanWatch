@@ -14,6 +14,7 @@ export interface IntradayResponse {
   prev_close: number | null
   count: number
   points: IntradayPoint[]
+  display_date?: string | null
 }
 
 const WIDTH = 600
@@ -126,6 +127,7 @@ export default function StockIntradayChart({ data, formatAmount }: { data: Intra
         <span className="inline-flex items-center gap-1.5"><span className="h-0.5 w-3" style={{ background: lineColor }} />价格</span>
         <span className="inline-flex items-center gap-1.5"><span className="w-3 border-t border-dashed" style={{ borderColor: AVERAGE }} />均价</span>
         {prev != null && <span>昨收 <span className="tabular-nums">{displayPrice(prev, digits)}</span></span>}
+        {data.display_date && <span>数据日 <span className="tabular-nums">{data.display_date}</span></span>}
       </div>
       <time className="whitespace-nowrap font-medium tabular-nums">{selectedIndex < 0 ? '最新 ' : ''}{timeLabel(current.time)}</time>
     </div>

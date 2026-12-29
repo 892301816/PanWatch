@@ -25,6 +25,16 @@ import InteractiveKline from '@panwatch/biz-ui/components/InteractiveKline'
 import StrategyBacktest from '@panwatch/biz-ui/components/StrategyBacktest'
 import { KlineIndicators } from '@panwatch/biz-ui/components/kline-indicators'
 import { buildKlineSuggestion } from '@/lib/kline-scorer'
+import {
+  LIVE_REFRESH_MS,
+  cacheIsFresh,
+  fetchLiveSeries,
+  inPollingSession,
+  readIntradayCache,
+  todayStr,
+  writeIntradayCache,
+  type LoadedSeries,
+} from '@/components/IntradayMini'
 import StockPriceAlertPanel from '@panwatch/biz-ui/components/stock-price-alert-panel'
 import { TechnicalBadge } from '@panwatch/biz-ui/components/technical-badge'
 import AddPositionCalculator from '@panwatch/biz-ui/components/add-position-calculator'
@@ -143,6 +153,23 @@ interface PortfolioSummaryResponse {
 }
 
 type InsightTab = 'overview' | 'kline' | 'strategy' | 'suggestions' | 'news' | 'announcements' | 'reports' | 'deep'
+
+function intradayFromSeries(symbol: string, market: string, series: LoadedSeries): IntradayResponse {
+  return {
+    symbol,
+    market,
+    prev_close: series.prevClose,
+    count: series.points.length,
+    display_date: series.displayDate,
+    points: series.points.map(point => ({
+      time: point.time,
+      price: point.price,
+      avg_price: point.avg ?? null,
+      volume: Number(point.volume) || 0,
+      amount: Number(point.amount) || 0,
+    })),
+  }
+}
 
 interface StockAgentInfo {
   agent_name: string
@@ -465,12 +492,34 @@ export default function StockInsightModal(props: {
     }
   }, [symbol, market])
 
-  const loadIntraday = useCallback(async (opts?: { silent?: boolean }) => {
+  const loadIntraday = useCallback(async (opts?: { silent?: boolean; force?: boolean }) => {
     if (!symbol) return
     const silent = !!opts?.silent
     if (!silent) setIntradayLoading(true)
     try {
-      setIntraday(await insightApi.intraday<IntradayResponse>(symbol, market))
+      if (market === 'CN') {
+        const today = todayStr()
+        const cached = opts?.force ? null : readIntradayCache(symbol, today)
+        let series: LoadedSeries | null = cached && cacheIsFresh(cached, today, today) ? cached : null
+        if (!series) {
+          try {
+            const live = await fetchLiveSeries(symbol)
+            series = live
+            if (live.points.length >= 2) writeIntradayCache(symbol, today, live)
+          } catch (error) {
+            const stale = readIntradayCache(symbol, today)
+            if (stale && stale.points.length >= 2) series = stale
+            else throw error
+          }
+        }
+        setIntraday(
+          series && series.points.length >= 2
+            ? intradayFromSeries(symbol, market, series)
+            : null,
+        )
+      } else {
+        setIntraday(await insightApi.intraday<IntradayResponse>(symbol, market))
+      }
     } catch {
       setIntraday(null)
     } finally {
@@ -737,21 +786,21 @@ export default function StockInsightModal(props: {
     if (!symbol) return
     setLoading(true)
     try {
-      await Promise.allSettled([loadQuote(), loadKline(), loadMiniKline(), loadSuggestions(), loadNews(), loadAnnouncements(), loadHoldingAgg(), loadReports(), loadOperationPlan()])
+      const tasks: Promise<any>[] = [loadQuote(), loadKline(), loadMiniKline(), loadSuggestions(), loadNews(), loadAnnouncements(), loadHoldingAgg(), loadReports(), loadOperationPlan()]
+      if (miniMode === 'intraday') tasks.push(loadIntraday({ force: true }))
+      await Promise.allSettled(tasks)
     } catch (e) {
       toast(e instanceof Error ? e.message : '加载失败', 'error')
     } finally {
       setLoading(false)
     }
-  }, [symbol, loadQuote, loadKline, loadMiniKline, loadSuggestions, loadNews, loadAnnouncements, loadHoldingAgg, loadReports, loadOperationPlan, toast])
+  }, [symbol, miniMode, loadIntraday, loadQuote, loadKline, loadMiniKline, loadSuggestions, loadNews, loadAnnouncements, loadHoldingAgg, loadReports, loadOperationPlan, toast])
 
   const refreshForAuto = useCallback(async () => {
     if (!symbol) return
     const tasks: Promise<any>[] = [loadQuote(), loadHoldingAgg()]
     if (tab === 'overview' || tab === 'kline') {
       tasks.push(loadKline(), loadMiniKline({ silent: true }))
-      // 分时是当日实时数据,自动刷新时跟着走;没切过去就不拉
-      if (miniMode === 'intraday') tasks.push(loadIntraday({ silent: true }))
     }
     if (tab === 'overview' || tab === 'suggestions') {
       tasks.push(loadSuggestions())
@@ -766,7 +815,7 @@ export default function StockInsightModal(props: {
       tasks.push(loadReports())
     }
     await Promise.allSettled(tasks)
-  }, [symbol, tab, miniMode, loadQuote, loadHoldingAgg, loadKline, loadMiniKline, loadIntraday, loadSuggestions, loadNews, loadAnnouncements, loadReports])
+  }, [symbol, tab, loadQuote, loadHoldingAgg, loadKline, loadMiniKline, loadSuggestions, loadNews, loadAnnouncements, loadReports])
 
   const loadDeepResult = useCallback(async () => {
     if (!symbol) return
@@ -911,6 +960,23 @@ export default function StockInsightModal(props: {
     }, ms)
     return () => clearInterval(timer)
   }, [props.open, symbol, autoRefreshEnabled, autoRefreshSec, refreshForAuto])
+
+  // A 股分时复用盘中异动的按需缓存：只在交易时段、页面可见且已开启自动刷新时，
+  // 对当前打开的这一只股票每 30 秒更新一次；不预拉全市场，也不与其他股票共享请求。
+  useEffect(() => {
+    if (
+      !props.open
+      || !symbol
+      || market !== 'CN'
+      || miniMode !== 'intraday'
+      || !autoRefreshEnabled
+    ) return
+    const timer = window.setInterval(() => {
+      if (document.hidden || !inPollingSession()) return
+      void loadIntraday({ silent: true })
+    }, LIVE_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [props.open, symbol, market, miniMode, autoRefreshEnabled, loadIntraday])
 
   const hasHolding = !!props.hasPosition || !!holdingAgg
   const technicalScored = useMemo(() => {
@@ -1655,7 +1721,12 @@ export default function StockInsightModal(props: {
 
                   <section className="card flex h-full min-w-0 flex-col p-3 sm:p-4" aria-label="个股走势图">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-sm font-semibold">{miniMode === 'intraday' ? '分时走势' : '日 K 走势'}</h3>
+                      <div className="flex items-baseline gap-2">
+                        <h3 className="text-sm font-semibold">{miniMode === 'intraday' ? '分时走势' : '日 K 走势'}</h3>
+                        {miniMode === 'intraday' && market === 'CN' && (
+                          <span className="text-[10px] text-muted-foreground">交易时段每 30 秒刷新</span>
+                        )}
+                      </div>
                       <div className="flex items-center gap-1">
                         {([
                           { key: 'kline', label: 'K线' },

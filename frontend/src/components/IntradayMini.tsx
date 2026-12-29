@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { insightApi } from '@panwatch/api'
 
-type IntradayPoint = { time: string; price: number; avg?: number | null; volume?: number }
+export type IntradayPoint = {
+  time: string
+  price: number
+  avg?: number | null
+  volume?: number
+  amount?: number | null
+}
 
 type Props = {
   symbol: string
@@ -13,17 +19,45 @@ type Props = {
   pct?: number | null
   showPattern?: boolean
   compact?: boolean
-  /** 展开版：增加分时时间刻度、成交量柱、最新价圆点与涨跌配色 */
+  /** 展开版：固定全天时间轴，并增加时间刻度、成交量柱、最新价圆点与涨跌配色 */
   detailed?: boolean
 }
 
 const TZ = 'Asia/Shanghai'
-const todayStr = () => new Date().toLocaleDateString('sv-SE', { timeZone: TZ })
+const CACHE_PREFIX = 'panwatch:intraday:v1:'
+const CACHE_LIMIT = 120
+const LIVE_CACHE_TTL_MS = 25_000
+export const LIVE_REFRESH_MS = 30_000
+
+export type CacheEntry = {
+  points: IntradayPoint[]
+  prevClose: number | null
+  displayDate: string
+  fetchedAt: number
+}
+
+type CompactCacheEntry = {
+  v: 1
+  t: number
+  d: string
+  c: number | null
+  p: Array<[string, number, number | null, number, number | null]>
+}
+
+export type LoadedSeries = {
+  points: IntradayPoint[]
+  prevClose: number | null
+  displayDate: string
+}
+
+const memoryCache = new Map<string, CacheEntry>()
+const inFlight = new Map<string, Promise<LoadedSeries>>()
+
+export const todayStr = () => new Date().toLocaleDateString('sv-SE', { timeZone: TZ })
 const clock = (value?: string | null) => {
   const digits = String(value || '').replace(/[^0-9]/g, '')
   return digits.length >= 4 ? `${digits.slice(0, 2)}:${digits.slice(2, 4)}` : (value || '')
 }
-const timeLabel = (value?: string | null) => clock(value).slice(0, 5)
 
 const SHANGHAI_CLOCK = new Intl.DateTimeFormat('en-GB', {
   timeZone: TZ,
@@ -33,13 +67,24 @@ const SHANGHAI_CLOCK = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 })
 
-function inPollingSession() {
+export function inPollingSession() {
   const parts = SHANGHAI_CLOCK.formatToParts(new Date())
   const get = (type: string) => parts.find(part => part.type === type)?.value || ''
   const weekday = get('weekday')
   if (weekday === 'Sat' || weekday === 'Sun') return false
   const minutes = Number(get('hour')) * 60 + Number(get('minute'))
   return (minutes >= 570 && minutes <= 690) || (minutes >= 780 && minutes <= 905)
+}
+
+/** 09:30–11:30 映射到 0–120，13:00–15:00 映射到 120–240。 */
+function sessionSlot(value?: string | null): number | null {
+  const digits = String(value || '').replace(/[^0-9]/g, '')
+  if (digits.length < 4) return null
+  const minutes = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))
+  if (minutes < 570 || minutes > 900) return null
+  if (minutes <= 690) return minutes - 570
+  if (minutes >= 780) return 120 + Math.min(120, minutes - 780)
+  return null
 }
 
 function limitPct(symbol: string) {
@@ -68,15 +113,237 @@ function patternOf(points: IntradayPoint[], prevClose: number | null, symbol: st
   return '横盘震荡'
 }
 
-function withDayAverage(rows: Array<{ time: string; price: number; volume: number }>): IntradayPoint[] {
+function withDayAverage(
+  rows: Array<{ time: string; price: number; volume: number; amount?: number | null }>,
+): IntradayPoint[] {
   let volume = 0
-  let amount = 0
+  let totalAmount = 0
   return rows.map(row => {
     const vol = Math.max(0, Number(row.volume) || 0)
     volume += vol
-    amount += row.price * vol
-    return { ...row, avg: volume > 0 ? amount / volume : null }
+    const amount = row.amount != null && Number.isFinite(Number(row.amount))
+      ? Number(row.amount)
+      : row.price * vol * 100
+    totalAmount += amount
+    return {
+      ...row,
+      amount,
+      avg: volume > 0 ? totalAmount / (volume * 100) : null,
+    }
   })
+}
+
+function canUseStorage() {
+  try {
+    return typeof window !== 'undefined' && Boolean(window.localStorage)
+  } catch {
+    return false
+  }
+}
+
+const cacheKey = (symbol: string, targetDate: string) => `${CACHE_PREFIX}${symbol}:${targetDate}`
+
+export function readIntradayCache(symbol: string, targetDate: string): CacheEntry | null {
+  const key = cacheKey(symbol, targetDate)
+  const memory = memoryCache.get(key)
+  if (memory) return memory
+  if (!canUseStorage()) return null
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return null
+    const data = JSON.parse(raw) as Partial<CompactCacheEntry>
+    if (data.v !== 1 || !Array.isArray(data.p) || data.p.length < 2) {
+      window.localStorage.removeItem(key)
+      return null
+    }
+    const points: IntradayPoint[] = []
+    for (const item of data.p) {
+      if (!Array.isArray(item) || item.length < 2) continue
+      const price = Number(item[1])
+      if (!Number.isFinite(price) || price <= 0) continue
+      const avg = item[2] == null ? null : Number(item[2])
+      const amount = item[4] == null ? null : Number(item[4])
+      points.push({
+        time: String(item[0]),
+        price,
+        avg: avg != null && Number.isFinite(avg) ? avg : null,
+        volume: Number(item[3]) || 0,
+        amount: amount != null && Number.isFinite(amount) ? amount : null,
+      })
+    }
+    if (points.length < 2) {
+      window.localStorage.removeItem(key)
+      return null
+    }
+    const prevCloseValue = data.c == null ? null : Number(data.c)
+    const entry: CacheEntry = {
+      points,
+      prevClose: prevCloseValue != null && Number.isFinite(prevCloseValue) ? prevCloseValue : null,
+      displayDate: String(data.d || targetDate),
+      fetchedAt: Number(data.t) || 0,
+    }
+    memoryCache.set(key, entry)
+    return entry
+  } catch {
+    return null
+  }
+}
+
+function pruneIntradayCache(keepKey: string, maxEntries = CACHE_LIMIT) {
+  if (!canUseStorage()) return
+  try {
+    const keys: string[] = []
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index)
+      if (key?.startsWith(CACHE_PREFIX)) keys.push(key)
+    }
+    if (keys.length <= maxEntries) return
+    const ranked = keys.map(key => {
+      let fetchedAt = 0
+      try {
+        fetchedAt = Number(JSON.parse(window.localStorage.getItem(key) || '{}').t) || 0
+      } catch {
+        fetchedAt = 0
+      }
+      return { key, fetchedAt }
+    }).sort((a, b) => a.fetchedAt - b.fetchedAt)
+    for (const item of ranked.slice(0, ranked.length - maxEntries)) {
+      if (item.key !== keepKey) {
+        window.localStorage.removeItem(item.key)
+        memoryCache.delete(item.key)
+      }
+    }
+  } catch {
+    // 本地缓存失败不影响图表展示
+  }
+}
+
+export function writeIntradayCache(symbol: string, targetDate: string, entry: LoadedSeries) {
+  const key = cacheKey(symbol, targetDate)
+  const next: CacheEntry = { ...entry, fetchedAt: Date.now() }
+  memoryCache.set(key, next)
+  if (!canUseStorage()) return
+  const payload: CompactCacheEntry = {
+    v: 1,
+    t: next.fetchedAt,
+    d: next.displayDate,
+    c: next.prevClose,
+    p: next.points.map(point => [
+      point.time,
+      Number(point.price.toFixed(4)),
+      point.avg == null ? null : Number(point.avg.toFixed(4)),
+      Math.round(Number(point.volume) || 0),
+      point.amount == null ? null : Number(Number(point.amount).toFixed(2)),
+    ] as [string, number, number | null, number, number | null]),
+  }
+  try {
+    window.localStorage.setItem(key, JSON.stringify(payload))
+    pruneIntradayCache(key)
+  } catch {
+    try {
+      pruneIntradayCache(key, Math.floor(CACHE_LIMIT / 2))
+      window.localStorage.setItem(key, JSON.stringify(payload))
+    } catch {
+      // 隐私模式或配额不足时只保留内存缓存
+    }
+  }
+}
+
+export function cacheIsFresh(entry: CacheEntry, targetDate: string, today: string) {
+  if (targetDate !== today) return true
+  const now = Date.now()
+  const closeCutoff = new Date(`${today}T15:05:00+08:00`).getTime()
+  if (Number.isFinite(closeCutoff) && now >= closeCutoff) return entry.fetchedAt >= closeCutoff
+  return now - entry.fetchedAt < LIVE_CACHE_TTL_MS
+}
+
+function normalizeMinuteRows(
+  klines?: Array<{ date: string; close: number; volume?: number; amount?: number | null }>,
+) {
+  return (klines || [])
+    .map(k => ({
+      date: String(k.date || '').slice(0, 10),
+      time: String(k.date || '').slice(11, 16),
+      price: Number(k.close) || 0,
+      volume: Number(k.volume) || 0,
+      amount: k.amount != null && Number.isFinite(Number(k.amount)) ? Number(k.amount) : null,
+    }))
+    .filter(k => k.date && k.time && k.price > 0)
+}
+
+function previousDayClose(
+  all: Array<{ date: string; time: string; price: number; volume: number }>,
+  targetDate: string,
+): number | null {
+  const prevRows = all.filter(row => row.date < targetDate)
+  const prevDay = prevRows.length ? prevRows[prevRows.length - 1].date : ''
+  if (!prevDay) return null
+  return all.filter(row => row.date === prevDay).slice(-1)[0]?.price ?? null
+}
+
+export function fetchLiveSeries(symbol: string): Promise<LoadedSeries> {
+  const key = `${symbol}|live`
+  const existing = inFlight.get(key)
+  if (existing) return existing
+  const task = (async (): Promise<LoadedSeries> => {
+    const res = await insightApi.intraday<{
+      prev_close?: number | null
+      trade_date?: string | null
+      points?: Array<{
+        time: string
+        price: number
+        avg_price?: number | null
+        volume?: number
+        amount?: number | null
+      }>
+    }>(symbol, 'CN')
+    const displayDate = typeof res.trade_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(res.trade_date)
+      ? res.trade_date
+      : todayStr()
+    const livePoints: IntradayPoint[] = (res.points || []).map(point => ({
+      time: point.time,
+      price: point.price,
+      avg: point.avg_price ?? null,
+      volume: point.volume ?? 0,
+      amount: point.amount ?? null,
+    }))
+    if (livePoints.length >= 2) {
+      return { points: livePoints, prevClose: res.prev_close ?? null, displayDate }
+    }
+    // 盘前/尚未开盘：回退到最近一个有数据的交易日，避免图表空着
+    const fallback = await insightApi.minuteKlines<{
+      klines?: Array<{ date: string; close: number; volume?: number; amount?: number | null }>
+    }>(symbol, { market: 'CN', period: 'm1', count: 800 })
+    const all = normalizeMinuteRows(fallback.klines)
+    if (!all.length) return { points: [], prevClose: null, displayDate }
+    const lastDay = Array.from(new Set(all.map(k => k.date))).sort().slice(-1)[0]
+    return {
+      points: withDayAverage(all.filter(k => k.date === lastDay)),
+      prevClose: previousDayClose(all, lastDay),
+      displayDate: lastDay,
+    }
+  })().finally(() => inFlight.delete(key))
+  inFlight.set(key, task)
+  return task
+}
+
+function fetchHistoricalSeries(symbol: string, targetDate: string): Promise<LoadedSeries> {
+  const key = `${symbol}|hist|${targetDate}`
+  const existing = inFlight.get(key)
+  if (existing) return existing
+  const task = (async (): Promise<LoadedSeries> => {
+    const res = await insightApi.minuteKlines<{
+      klines?: Array<{ date: string; close: number; volume?: number }>
+    }>(symbol, { market: 'CN', period: 'm1', count: 800 })
+    const all = normalizeMinuteRows(res.klines)
+    return {
+      points: withDayAverage(all.filter(k => k.date === targetDate)),
+      prevClose: previousDayClose(all, targetDate),
+      displayDate: targetDate,
+    }
+  })().finally(() => inFlight.delete(key))
+  inFlight.set(key, task)
+  return task
 }
 
 export default function IntradayMini({
@@ -90,113 +357,71 @@ export default function IntradayMini({
   compact,
   detailed,
 }: Props) {
-  const [points, setPoints] = useState<IntradayPoint[]>([])
-  const [prevClose, setPrevClose] = useState<number | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
-  const [displayDate, setDisplayDate] = useState(date || todayStr())
-  const alive = useRef(true)
   const today = todayStr()
   const targetDate = date || today
   const isLive = targetDate === today
   const isFuture = targetDate > today
+  const [initialCache] = useState<CacheEntry | null>(() => (isFuture ? null : readIntradayCache(symbol, targetDate)))
+  const [points, setPoints] = useState<IntradayPoint[]>(() => initialCache?.points || [])
+  const [prevClose, setPrevClose] = useState<number | null>(() => initialCache?.prevClose ?? null)
+  const [loading, setLoading] = useState(() => !initialCache)
+  const [error, setError] = useState('')
+  const [displayDate, setDisplayDate] = useState(() => initialCache?.displayDate || targetDate)
 
   useEffect(() => {
-    alive.current = true
+    let cancelled = false
+    let timer: number | null = null
     if (isFuture) {
       setPoints([])
       setPrevClose(null)
       setLoading(false)
       setError('')
-      return () => { alive.current = false }
+      setDisplayDate(targetDate)
+      return () => { cancelled = true }
     }
-    let timer: number | null = null
+    const cached = readIntradayCache(symbol, targetDate)
+    if (cached) {
+      setPoints(cached.points)
+      setPrevClose(cached.prevClose)
+      setDisplayDate(cached.displayDate)
+      setLoading(false)
+    } else {
+      setPoints([])
+      setPrevClose(null)
+      setLoading(true)
+      setDisplayDate(targetDate)
+    }
     const load = async () => {
       try {
-        if (isLive) {
-          const res = await insightApi.intraday<{
-            prev_close?: number | null
-            points?: Array<{ time: string; price: number; avg_price?: number | null; volume?: number }>
-          }>(symbol, 'CN')
-          if (!alive.current) return
-          const livePoints: IntradayPoint[] = (res.points || []).map(p => ({
-            time: p.time,
-            price: p.price,
-            avg: p.avg_price ?? null,
-            volume: p.volume ?? 0,
-          }))
-          if (livePoints.length >= 2) {
-            setPrevClose(res.prev_close ?? null)
-            setPoints(livePoints)
-            setDisplayDate(today)
-            setError('')
-            return
-          }
-          // 盘前/尚未开盘：回退到最近一个有数据的交易日，避免图表空着
-          const fallback = await insightApi.minuteKlines<{
-            klines?: Array<{ date: string; close: number; volume?: number }>
-          }>(symbol, { market: 'CN', period: 'm1', count: 800 })
-          if (!alive.current) return
-          const all = (fallback.klines || [])
-            .map(k => ({
-              date: String(k.date || '').slice(0, 10),
-              time: String(k.date || '').slice(11, 16),
-              price: Number(k.close) || 0,
-              volume: Number(k.volume) || 0,
-            }))
-            .filter(k => k.date && k.time && k.price > 0)
-          const days = Array.from(new Set(all.map(k => k.date))).sort()
-          const lastDay = days[days.length - 1] || today
-          const rows = withDayAverage(all.filter(k => k.date === lastDay))
-          const prevRows = all.filter(k => k.date < lastDay)
-          const prevDay = prevRows.length ? prevRows[prevRows.length - 1].date : ''
-          const prevCloseValue = prevDay ? (all.filter(k => k.date === prevDay).slice(-1)[0]?.price ?? null) : null
-          setPrevClose(prevCloseValue)
-          setPoints(rows)
-          setDisplayDate(lastDay)
-          setError(rows.length ? '' : '该日分时暂不可用')
-        } else {
-          const res = await insightApi.minuteKlines<{
-            klines?: Array<{ date: string; close: number; volume?: number }>
-          }>(symbol, { market: 'CN', period: 'm1', count: 800 })
-          if (!alive.current) return
-          const all = (res.klines || [])
-            .map(k => ({
-              date: String(k.date || '').slice(0, 10),
-              time: String(k.date || '').slice(11, 16),
-              price: Number(k.close) || 0,
-              volume: Number(k.volume) || 0,
-            }))
-            .filter(k => k.date && k.time && k.price > 0)
-          const rows = withDayAverage(all.filter(k => k.date === targetDate))
-          const prevRows = all.filter(k => k.date < targetDate)
-          const prevDay = prevRows.length ? prevRows[prevRows.length - 1].date : ''
-          const prevCloseValue = prevDay ? (all.filter(k => k.date === prevDay).slice(-1)[0]?.price ?? null) : null
-          setPrevClose(prevCloseValue)
-          setPoints(rows)
-          setDisplayDate(targetDate)
-          setError(rows.length ? '' : '该日分时暂不可用')
+        const data = isLive ? await fetchLiveSeries(symbol) : await fetchHistoricalSeries(symbol, targetDate)
+        if (cancelled) return
+        if (data.points.length < 2) {
+          setError('该日分时暂不可用')
+          return
         }
+        setPrevClose(data.prevClose)
+        setPoints(data.points)
+        setDisplayDate(data.displayDate)
+        setError('')
+        writeIntradayCache(symbol, targetDate, data)
       } catch (err) {
-        if (!alive.current) return
-        setPoints([])
+        if (cancelled) return
         setError(err instanceof Error ? err.message : '分时读取失败')
       } finally {
-        if (alive.current) setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
-    setLoading(true)
-    void load()
+    if (!cached || !cacheIsFresh(cached, targetDate, today)) void load()
     if (isLive) {
       timer = window.setInterval(() => {
         if (!document.hidden && inPollingSession()) void load()
-      }, 30000)
+      }, LIVE_REFRESH_MS)
     }
     return () => {
-      alive.current = false
+      cancelled = true
       if (timer) window.clearInterval(timer)
     }
-  }, [symbol, targetDate, isLive, isFuture])
+  }, [symbol, targetDate, isLive, isFuture, today])
 
   const latest = points[points.length - 1]
   const livePct = latest && prevClose ? (latest.price / prevClose - 1) * 100 : (pct ?? null)
@@ -224,7 +449,15 @@ export default function IntradayMini({
     const min = Math.min(...prices, ...extras)
     const max = Math.max(...prices, ...extras)
     const span = Math.max(0.01, max - min)
-    const x = (index: number) => padX + (index / Math.max(1, n - 1)) * (W - padX * 2)
+    const slots = detailed ? points.map(point => sessionSlot(point.time)) : null
+    const useSessionAxis = Boolean(slots && slots.every(slot => slot != null))
+    const x = (index: number) => {
+      if (useSessionAxis && slots) {
+        const slot = Math.max(0, Math.min(240, slots[index] as number))
+        return padX + (slot / 240) * (W - padX * 2)
+      }
+      return padX + (index / Math.max(1, n - 1)) * (W - padX * 2)
+    }
     const y = (price: number) => top + ((max - price) / span) * priceSpan
     const coords = points.map((point, index) => [x(index), y(point.price)] as const)
     const line = coords.map(([px, py], index) => `${index ? 'L' : 'M'} ${px.toFixed(1)} ${py.toFixed(1)}`).join(' ')
@@ -242,7 +475,9 @@ export default function IntradayMini({
     const volSpan = volBottom - volTop
     const hasVolume = detailed && points.some(point => Number(point.volume) > 0)
     const maxVol = Math.max(1, ...points.map(point => Number(point.volume) || 0))
-    const barWidth = Math.max(0.7, ((W - padX * 2) / n) * 0.72)
+    const barWidth = useSessionAxis
+      ? Math.max(0.45, ((W - padX * 2) / 241) * 0.85)
+      : Math.max(0.7, ((W - padX * 2) / n) * 0.72)
     const volumeBars = hasVolume
       ? points.map((point, index) => {
         const value = Math.max(0, Number(point.volume) || 0)
@@ -259,9 +494,9 @@ export default function IntradayMini({
       })
       : []
     const axisLabels: Array<{ x: number; anchor: 'start' | 'middle' | 'end'; text: string }> = detailed ? [
-      { x: padX, anchor: 'start', text: timeLabel(points[0].time) },
-      ...(n >= 5 ? [{ x: W / 2, anchor: 'middle' as const, text: timeLabel(points[Math.floor((n - 1) / 2)].time) }] : []),
-      { x: W - padX, anchor: 'end', text: timeLabel(points[n - 1].time) },
+      { x: padX, anchor: 'start', text: '09:30' },
+      { x: W / 2, anchor: 'middle', text: '11:30/13:00' },
+      { x: W - padX, anchor: 'end', text: '15:00' },
     ] : []
     return {
       W, H, line, area, avgLine,

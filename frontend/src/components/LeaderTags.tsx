@@ -1,4 +1,5 @@
 import type { CandidateLeaderTag } from '@panwatch/api'
+import './leader-tags.css'
 
 export default function LeaderTags({
   tags,
