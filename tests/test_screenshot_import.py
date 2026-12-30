@@ -129,6 +129,49 @@ def test_normalize_trades_maps_action_and_fees():
     assert "成交价格" in rows[2]["reason"]
 
 
+def test_normalize_trades_accepts_broker_trade_page_without_code_or_fees():
+    rows = shot.normalize_trades(
+        [
+            {
+                "trade_date": None,
+                "time": "09:48:55",
+                "action": "卖出",
+                "name": "长江电力",
+                "quantity": 100,
+                "price": "21.300",
+                "amount": "2130.000",
+            },
+            {
+                "time": "09:33:15",
+                "action": "买入",
+                "name": "长江电力",
+                "quantity": 100,
+                "price": "20.400",
+            },
+        ]
+    )
+    assert [row["ok"] for row in rows] == [True, True]
+    assert [row["action"] for row in rows] == ["sell", "buy"]
+    assert [row["symbol"] for row in rows] == ["", ""]
+    assert rows[0]["amount"] == 2130.0
+    assert rows[1]["amount"] == 2040.0
+    assert rows[0]["time"] == "09:48:55"
+    assert rows[1]["fees"]["total"] == 0
+
+
+def test_detect_screenshot_mode_from_legacy_hint_without_explicit_type():
+    assert shot._detect_screenshot_mode(
+        {"rows": [], "hint": "该截图当前位于当日成交页，不是我的持仓页"}, "positions"
+    ) == "trades"
+    assert shot._detect_screenshot_mode(
+        {"rows": [], "hint": "这是持仓截图，不是成交页"}, "trades"
+    ) == "positions"
+    # 已有持仓行时，没有明确类型就不凭 hint 擅自切换，避免丢掉有效结果。
+    assert shot._detect_screenshot_mode(
+        {"rows": [{"symbol": "600900"}], "hint": "不是持仓"}, "positions"
+    ) is None
+
+
 def test_apply_positions_create_update_unchanged(book):
     db, account, _stock = book
     rows = [
@@ -250,6 +293,86 @@ def test_image_preview_trades(book, monkeypatch):
     )
     assert result["ok"] is True
     assert result["rows"][0]["status"] == "new_stock"
+
+
+def test_image_preview_auto_switches_to_trades_and_resolves_name(book, monkeypatch):
+    db, account, _stock = book
+    calls: list[str] = []
+
+    async def fake(image_bytes, mode, db, model_id):
+        calls.append(mode)
+        if mode == "positions":
+            return {
+                "screenshot_type": "trades",
+                "rows": [],
+                "summary": {"broker": "中信建投证券"},
+                "hint": "这是当日成交页，不是持仓页",
+            }
+        return {
+            "screenshot_type": "trades",
+            "broker": "中信建投证券",
+            "rows": [
+                {
+                    "trade_date": None,
+                    "time": "09:48:55",
+                    "action": "卖出",
+                    "name": "长江电力",
+                    "quantity": 100,
+                    "price": 21.3,
+                    "amount": 2130.0,
+                },
+                {
+                    "trade_date": None,
+                    "time": "09:33:15",
+                    "action": "买入",
+                    "name": "长江电力",
+                    "quantity": 100,
+                    "price": 20.4,
+                    "amount": 2040.0,
+                },
+            ],
+            "hint": "",
+        }
+
+    monkeypatch.setattr(shot, "_recognize", fake)
+    result = asyncio.run(
+        shot.extract_from_image(TINY_PNG, mode="positions", db=db, account=account)
+    )
+
+    assert calls == ["positions", "trades"]
+    assert result["mode"] == "trades"
+    assert result["requested_mode"] == "positions"
+    assert result["auto_switched"] is True
+    assert result["ok"] is True
+    assert [row["symbol"] for row in result["rows"]] == ["600900", "600900"]
+    assert [row["action"] for row in result["rows"]] == ["sell", "buy"]
+    assert all(row["ok"] and row["status"] == "ok" for row in result["rows"])
+    assert "中信建投证券" in result["broker_warning"]
+
+
+def test_image_preview_trade_rows_keep_unmatched_name_as_invalid(book, monkeypatch):
+    db, account, _stock = book
+    _mock_recognize(
+        monkeypatch,
+        {
+            "screenshot_type": "trades",
+            "rows": [
+                {
+                    "action": "buy",
+                    "name": "不存在的股票名称",
+                    "quantity": 100,
+                    "price": 10.0,
+                }
+            ],
+            "hint": "",
+        },
+    )
+    result = asyncio.run(
+        shot.extract_from_image(TINY_PNG, mode="trades", db=db, account=account)
+    )
+    assert result["ok"] is True
+    assert result["rows"][0]["status"] == "invalid"
+    assert result["rows"][0]["ok"] is False
 
 
 def test_image_api_preview_and_commit_positions(book, monkeypatch):

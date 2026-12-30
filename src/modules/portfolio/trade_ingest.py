@@ -390,6 +390,7 @@ def annotate_rows(
     """给解析后的交割单行标注状态（ok/duplicate/invalid/new_stock）。"""
     out: list[dict] = []
     stock_cache: dict[str, Stock | None] = {}
+    stock_notes: dict[str, str] = {}
     for row in rows:
         item = dict(row)
         if not item.get("ok"):
@@ -399,14 +400,27 @@ def annotate_rows(
             continue
 
         symbol = str(item.get("symbol") or "")
-        if symbol not in stock_cache:
-            stock, note = resolve_stock(db, symbol, str(item.get("name") or ""), create=False)
-            stock_cache[symbol] = stock
-        stock = stock_cache[symbol]
+        name = str(item.get("name") or "").strip()
+        cache_key = symbol or f"name:{name}"
+        if cache_key not in stock_cache:
+            stock, note = resolve_stock(db, symbol, name, create=False)
+            stock_cache[cache_key] = stock
+            stock_notes[cache_key] = note
+        stock = stock_cache[cache_key]
+        note = stock_notes.get(cache_key, "")
         if stock is not None:
-            item["name"] = item.get("name") or stock.name
+            item["symbol"] = stock.symbol
+            symbol = stock.symbol
+            item["name"] = name or stock.name
         else:
-            item["name"] = item.get("name") or ""
+            item["name"] = name
+            if not symbol:
+                item["ok"] = False
+                item["status"] = "invalid"
+                item["message"] = note or "未识别到股票代码或名称"
+                item["reason"] = item["message"]
+                out.append(item)
+                continue
 
         duplicate = find_duplicate(
             db,

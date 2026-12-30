@@ -145,6 +145,8 @@ export interface ImageRow {
 export interface ImageExtract {
   ok: boolean
   mode: 'positions' | 'trades'
+  requested_mode?: 'positions' | 'trades'
+  auto_switched?: boolean
   rows: ImageRow[]
   summary: Record<string, number>
   account_summary?: ImageAccountSummary

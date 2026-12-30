@@ -203,7 +203,17 @@ export default function SyncSection({
     setShotResult(null)
     setShotBusy(false)
     setRemoveMissing(false)
-  }, [accountId, shotMode])
+  }, [accountId])
+
+  const selectShotMode = (mode: 'positions' | 'trades') => {
+    if (mode === shotMode) return
+    shotRequest.current += 1
+    setShotMode(mode)
+    setShot(null)
+    setShotResult(null)
+    setShotBusy(false)
+    setRemoveMissing(false)
+  }
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -346,6 +356,7 @@ export default function SyncSection({
       })
       if (request !== shotRequest.current) return
       setShot(result)
+      if (result.mode !== shotMode) setShotMode(result.mode)
       setRemoveMissing(false)
       setShotDate(localToday())
       if (!result.ok) {
@@ -721,11 +732,7 @@ export default function SyncSection({
               type="button"
               className={`px-2 py-1 ${shotMode === 'positions' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'}`}
               disabled={shotBusy}
-              onClick={() => {
-                setShotMode('positions')
-                setShot(null)
-                setShotResult(null)
-              }}
+              onClick={() => selectShotMode('positions')}
             >
               持仓截图
             </button>
@@ -733,11 +740,7 @@ export default function SyncSection({
               type="button"
               className={`px-2 py-1 ${shotMode === 'trades' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'}`}
               disabled={shotBusy}
-              onClick={() => {
-                setShotMode('trades')
-                setShot(null)
-                setShotResult(null)
-              }}
+              onClick={() => selectShotMode('trades')}
             >
               成交截图
             </button>
@@ -783,7 +786,7 @@ export default function SyncSection({
           拖拽截图到这里，或点这里选择；弹窗内任意位置按 Ctrl+V 也能粘贴
         </div>
         <div className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-          截图会发送给你配置的 AI 视觉模型。持仓截图按差异同步；可生成估算流水、同步可用资金，并让 Agent 跟随持仓。
+          截图会发送给你配置的 AI 视觉模型。AI 会先判断截图类型，选错模式时自动切换到持仓/成交预览；持仓截图按差异同步并可生成估算流水、同步可用资金、让 Agent 跟随持仓，成交截图按逐笔流水导入。
         </div>
 
         {shot?.warnings?.length ? (
@@ -792,6 +795,12 @@ export default function SyncSection({
             {shot.warnings.join('；')}
           </div>
         ) : null}
+
+        {shot?.auto_switched && (
+          <div className="mt-1 text-[10px] text-sky-600">
+            已自动识别为{shot.mode === 'trades' ? '成交截图' : '持仓截图'}，并切换到对应预览。
+          </div>
+        )}
 
         {shot?.mode === 'positions' && shot.account_summary && (
           <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 rounded border border-border/60 bg-background/50 p-2 text-[11px] sm:grid-cols-4">

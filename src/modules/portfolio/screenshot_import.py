@@ -36,17 +36,26 @@ AI_TIMEOUT_SEC = 120
 
 SYSTEM_PROMPT = (
     "你是券商/同花顺截图结构化助手。只输出 JSON，不要解释、不要 markdown 代码块。"
+    "先判断截图实际类型：positions=持仓/我的持仓；trades=当日成交/历史成交/成交查询/交割单；"
+    "other=其他（含当日委托、历史委托、撤单、资产概览等）。"
+    "截图实际类型与用户所选模式不一致时，rows 返回空数组，hint 简短说明实际页面类型，不要硬套字段。"
     "看不清的字段填 null；不要编造不存在的行；忽略合计、汇总、表头行。"
 )
 
 POSITION_PROMPT = (
-    "这是券商/同花顺『我的持仓』页截图。请提取两部分，输出 JSON 对象："
-    '{"rows":[{"symbol":"6位代码（截图没有就 null）","name":"名称","quantity":持仓数量,'
-    '"available":可用数量,"cost_price":成本价,"last_price":现价,"market_value":市值}],'
+    "用户选择了『持仓截图』模式，但请先判断截图实际类型。"
+    "screenshot_type 只能是 positions（我的持仓/持仓页）、trades（当日成交/历史成交/成交查询/交割单）"
+    "或 other（其他，含当日委托/历史委托）。"
+    "若 screenshot_type 是 trades 或 other：输出 "
+    '{"screenshot_type":"trades 或 other","rows":[],"summary":{},"hint":"这是…页面，不能按持仓提取"}，'
+    "不要从成交页或委托页强行提取持仓行。"
+    "仅当 screenshot_type=positions 时，按以下结构提取："
+    '{"screenshot_type":"positions","rows":[{"symbol":"6位代码（截图没有就 null）","name":"名称",'
+    '"quantity":持仓数量,"available":可用数量,"cost_price":成本价,"last_price":现价,"market_value":市值}],'
     '"summary":{"broker":"券商名称","total_assets":总资产,"market_value":总市值,'
     '"available":可用资金,"withdrawable":可取资金,"floating_pnl":浮动盈亏,'
     '"daily_pnl":当日参考盈亏,"daily_pnl_pct":当日盈亏百分比,"position_ratio":仓位百分比},'
-    '"hint":"无法识别时的说明"}。'
+    '"hint":""}。'
     "要求："
     "1) 持仓数量是『持仓』不是『可用』；数量为 0 的清仓股也要保留一行（quantity=0），不要漏；"
     "2) 金额和数字不要带千分位、货币符号和百分号；看不清的字段填 null；"
@@ -54,12 +63,25 @@ POSITION_PROMPT = (
 )
 
 TRADE_PROMPT = (
-    "这是同花顺/券商『成交查询/交割单』截图。请逐行提取每笔成交，输出 JSON 对象："
-    '{"rows":[{"trade_date":"YYYY-MM-DD","time":"HH:MM:SS","action":"buy 或 sell",'
-    '"symbol":"6位代码","name":"名称","quantity":数量,"price":成交价,"amount":成交金额,'
-    '"commission":佣金,"stamp_duty":印花税,"transfer_fee":过户费,"external_id":"成交编号"}],'
-    '"hint":"无法识别时的说明"}。'
-    "action 只能是 buy/sell；数字不要带千分位和货币符号；没有的字段填 null。"
+    "用户选择了『成交截图』模式，但请先判断截图实际类型。"
+    "screenshot_type 只能是 trades（当日成交/历史成交/成交查询/交割单）、positions（我的持仓/持仓页）"
+    "或 other（其他）；当日委托/历史委托/未成交订单属于 other，绝不能当成成交导入。"
+    "若截图实际不是成交页：输出 "
+    '{"screenshot_type":"positions 或 other","rows":[],"broker":"券商名称（有则填）","hint":"这是…页面，不能按成交提取"}。'
+    "仅当 screenshot_type=trades 时，按以下结构逐行提取每笔成交："
+    '{"screenshot_type":"trades","broker":"券商名称（顶部或摘要可见时填，否则 null）",'
+    '"rows":[{"trade_date":"YYYY-MM-DD或null","time":"HH:MM:SS或null","action":"buy 或 sell",'
+    '"symbol":"6位代码，截图没有就 null，不要猜","name":"名称","quantity":数量,"price":成交价,"amount":成交金额,'
+    '"commission":佣金,"stamp_duty":印花税,"transfer_fee":过户费,"external_id":"成交编号或 null"}],"hint":""}。'
+    "要求："
+    "1) 每行一笔，保留页面上的每笔买入和卖出，不要合并；action 只能是 buy/sell。"
+    "2) 『当日成交』页常常只有股票名称、成交时间、成交价、成交量、成交额和『买入/卖出』方向，没有 6 位代码、日期和费用："
+    "这种截图仍属于 trades；name 必须提取，symbol 不要凭记忆猜（缺失填 null），日期缺失填 null，费用缺失填 null，"
+    "系统会把空日期按当天处理并按股票名称匹配代码。"
+    "3) 若同一列显示成『卖出 2130.000』或『买入 2040.000』，前面的『卖出/买入』是方向，后面的数值是成交额；"
+    "不要把方向看成负数，也不要漏行。"
+    "4) 数字不要带千分位、货币符号和百分号；忽略表头、汇总、合计行；"
+    "5) 截图顶部如有券商名称或账号信息也一并提取到 broker；看不清的字段填 null。"
 )
 
 
@@ -121,6 +143,63 @@ def _normalize_action(value: Any) -> str | None:
     if "卖出" in text or "sell" in text:
         return "sell"
     return None
+
+
+def _value(raw: dict, *keys: str) -> Any:
+    for key in keys:
+        value = raw.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _canonical_screen_type(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if text in {"positions", "position", "holdings", "holding", "持仓", "持仓截图", "我的持仓"}:
+        return "positions"
+    if text in {
+        "trades", "trade", "transactions", "deals", "成交", "成交截图",
+        "当日成交", "历史成交", "成交查询", "交割单", "成交明细",
+    }:
+        return "trades"
+    if text in {"other", "unknown", "其他"}:
+        return "other"
+    return None
+
+
+def _detect_screenshot_mode(payload: dict, requested_mode: str) -> str | None:
+    """判断视觉模型给出的截图类型，决定是否需要切换到另一套提示词重试。"""
+    declared = _canonical_screen_type(
+        _value(payload, "screenshot_type", "image_type", "screen_type", "type")
+    )
+    if declared in {"positions", "trades"}:
+        return declared if declared != requested_mode else None
+    # 兼容未返回 screenshot_type 的模型：仅在当前模式没有识别到行时用 hint 判断。
+    rows = payload.get("rows")
+    if isinstance(rows, list) and rows:
+        return None
+    hint = str(payload.get("hint") or "")
+    if requested_mode == "positions":
+        if (
+            any(word in hint for word in ("当日成交", "历史成交", "成交查询", "成交明细", "交割单"))
+            and any(word in hint for word in ("不是", "并非", "没有持仓", "非持仓", "不能按持仓", "没有可提取"))
+        ):
+            return "trades"
+    elif requested_mode == "trades":
+        if (
+            any(word in hint for word in ("我的持仓", "持仓页", "持仓截图"))
+            and any(word in hint for word in ("不是", "并非", "没有成交", "非成交", "不能按成交", "没有可提取"))
+        ):
+            return "positions"
+    return None
+
+
+def _extract_broker(payload: dict) -> str:
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    broker = str(summary.get("broker") or payload.get("broker") or "").strip()
+    return broker
 
 
 def parse_model_json(text: str) -> dict:
@@ -233,14 +312,15 @@ def normalize_trades(raw_rows: list[dict], today: date_cls | None = None) -> lis
         if not isinstance(raw, dict):
             continue
         symbol = _normalize_symbol(raw.get("symbol") or raw.get("code"))
-        action = _normalize_action(raw.get("action") or raw.get("direction"))
-        quantity = _to_int(raw.get("quantity") or raw.get("qty"))
-        price = _to_float(raw.get("price") or raw.get("deal_price"))
+        name = str(_value(raw, "name", "stock_name", "security_name") or "").strip()
+        action = _normalize_action(_value(raw, "action", "direction", "side"))
+        quantity = _to_int(_value(raw, "quantity", "qty", "volume", "deal_quantity"))
+        price = _to_float(_value(raw, "price", "deal_price", "trade_price", "avg_price"))
         reason = ""
         if not action:
             reason = "未识别买卖方向"
-        elif not symbol:
-            reason = "缺少证券代码"
+        elif not symbol and not name:
+            reason = "缺少证券代码和名称"
         elif not quantity or quantity <= 0:
             reason = "缺少成交数量"
         elif not price or price <= 0:
@@ -252,6 +332,9 @@ def normalize_trades(raw_rows: list[dict], today: date_cls | None = None) -> lis
             "other_fee": 0.0,
         }
         fees["total"] = round(sum(fees.values()), 2)
+        amount = _to_float(_value(raw, "amount", "turnover", "deal_amount"))
+        if amount is None and price and quantity:
+            amount = round(price * quantity, 2)
         rows.append(
             {
                 "line": len(rows) + 1,
@@ -260,13 +343,13 @@ def normalize_trades(raw_rows: list[dict], today: date_cls | None = None) -> lis
                 "status": "" if not reason else "invalid",
                 "action": action,
                 "symbol": symbol,
-                "name": str(raw.get("name") or "").strip(),
+                "name": name,
                 "quantity": quantity or 0,
                 "price": round(price or 0.0, 4),
-                "amount": _to_float(raw.get("amount")),
-                "trade_date": _normalize_date(raw.get("trade_date") or raw.get("date"), today),
-                "time": _normalize_time(raw.get("time")),
-                "external_id": str(raw.get("external_id") or "").strip(),
+                "amount": amount,
+                "trade_date": _normalize_date(_value(raw, "trade_date", "date", "deal_date"), today),
+                "time": _normalize_time(_value(raw, "time", "trade_time", "deal_time")),
+                "external_id": str(_value(raw, "external_id", "deal_id", "trade_id", "contract_no") or "").strip(),
                 "fees": fees,
                 "warnings": [],
             }
@@ -480,26 +563,46 @@ async def extract_from_image(
     model_id: int | None = None,
 ) -> dict:
     """识别截图并返回预览（不写库）。"""
-    mode = mode if mode in MODES else "positions"
+    requested_mode = mode if mode in MODES else "positions"
+    mode = requested_mode
     if not image_bytes:
         raise ScreenshotError("没有收到图片内容")
     if len(image_bytes) > MAX_IMAGE_BYTES:
         raise ScreenshotError("图片太大（上限 15MB），请压缩后再试")
 
     payload = await _recognize(image_bytes, mode, db, model_id)
+    auto_switched = False
+    first_broker = _extract_broker(payload)
+    detected = _detect_screenshot_mode(payload, mode)
+    if detected:
+        first_has_rows = isinstance(payload.get("rows"), list) and bool(payload.get("rows"))
+        retry: dict | None = None
+        try:
+            retry = await _recognize(image_bytes, detected, db, model_id)
+        except ScreenshotError as exc:
+            logger.warning("截图自动切换为 %s 识别失败: %s", detected, exc)
+        if retry is not None:
+            retry_has_rows = isinstance(retry.get("rows"), list) and bool(retry.get("rows"))
+            if retry_has_rows or not first_has_rows:
+                payload = retry
+                mode = detected
+                auto_switched = True
+
     raw_rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
     hint = str(payload.get("hint") or "").strip()
 
     account_summary: dict = {}
-    broker_warning = ""
+    broker = _extract_broker(payload) or first_broker
     if mode == "positions":
         rows = normalize_holdings(raw_rows)
         rows = _annotate_positions(db, rows, account)
         account_summary = normalize_summary(payload.get("summary"))
-        broker_warning = _broker_warning(account_summary.get("broker") or "", account)
+        if broker and not account_summary.get("broker"):
+            account_summary["broker"] = broker
     else:
         rows = normalize_trades(raw_rows)
         rows = trade_ingest.annotate_rows(db, rows, account=account)
+    broker_warning = _broker_warning(broker, account)
 
     warnings: list[str] = []
     if hint:
@@ -520,6 +623,8 @@ async def extract_from_image(
         **extra,
         "ok": bool(rows),
         "mode": mode,
+        "requested_mode": requested_mode,
+        "auto_switched": auto_switched,
         "rows": rows,
         "summary": _summary(rows),
         "account_summary": account_summary,
