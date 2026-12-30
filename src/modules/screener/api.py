@@ -245,6 +245,25 @@ def update_board_prefs(payload: dict):
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.get("/desk/custom-stocks")
+def get_desk_custom_stocks():
+    """接力候选池自定义股票列表。"""
+    from src.modules.screener import custom_stocks
+
+    return {"items": custom_stocks.get_custom_stocks()}
+
+
+@router.put("/desk/custom-stocks")
+def update_desk_custom_stocks(payload: dict):
+    """整体保存自定义股票列表（按添加顺序，最多 20 只）。"""
+    from src.modules.screener import custom_stocks
+
+    try:
+        return {"items": custom_stocks.save_custom_stocks(payload)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/desk/strong-peers")
 def get_desk_strong_peers(
     date: str = Query(description="YYYY-MM-DD"),

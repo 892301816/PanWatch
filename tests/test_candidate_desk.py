@@ -1,5 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
 from src.modules.screener import desk, desk_rounds, limitup_score
 
 
@@ -238,3 +242,33 @@ def test_frozen_pool_backfills_missing_names(monkeypatch):
 
     out2, changed2 = desk._fill_pool_names(out)
     assert changed2 is False and out2["weak_to_strong"][0]["name"] == "荣联科技"
+
+
+def test_custom_stocks_roundtrip_dedupe_and_validation(monkeypatch):
+    from src.modules.screener import custom_stocks
+    from src.platform.persistence.models import AppSettings
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    AppSettings.__table__.create(engine)
+    Session = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr("src.platform.persistence.database.SessionLocal", lambda: Session())
+
+    assert custom_stocks.get_custom_stocks() == []
+    saved = custom_stocks.save_custom_stocks({
+        "items": [
+            {"symbol": "600900", "name": " 长江电力 "},
+            {"symbol": "600900", "name": "重复"},
+            {"symbol": "002439", "name": "启明星辰"},
+        ]
+    })
+    assert saved == [
+        {"symbol": "600900", "name": "长江电力"},
+        {"symbol": "002439", "name": "启明星辰"},
+    ]
+    assert custom_stocks.get_custom_stocks() == saved
+    assert custom_stocks.save_custom_stocks([]) == []
+    assert custom_stocks.get_custom_stocks() == []
+    with pytest.raises(ValueError):
+        custom_stocks.save_custom_stocks({"items": [{"symbol": "abc", "name": "坏代码"}]})
+    with pytest.raises(ValueError):
+        custom_stocks.save_custom_stocks({"items": "not-a-list"})

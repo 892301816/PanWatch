@@ -367,7 +367,7 @@ export default function ScreenerPage() {
 
   const [detail, setDetail] = useState<ScreenerItem | null>(null)
   const [insightOpen, setInsightOpen] = useState(false)
-  const [candidateStock, setCandidateStock] = useState<{symbol:string;name:string} | null>(null)
+  const [candidateStock, setCandidateStock] = useState<{symbol:string;name:string;initialMiniMode?: 'kline' | 'intraday'} | null>(null)
   // 个股直达：不想按条件筛的时候，直接输入 6 位代码打开个股详情
   const [directStock, setDirectStock] = useState<{symbol:string;name:string} | null>(null)
   const [boardPrefsVersion, setBoardPrefsVersion] = useState(0)
@@ -1882,7 +1882,7 @@ export default function ScreenerPage() {
             {candidatesLoading && <p className="py-10 text-center text-sm text-muted-foreground">正在读取候选…</p>}
             {!candidatesLoading && !candidatesData && <p className="py-10 text-center text-sm text-muted-foreground">候选池读取失败，请稍后重试。</p>}
             {candidatesData && <CandidateDesk data={candidatesData} target={candidateTarget}
-              onDay={day => {setCandidateTarget(undefined); setCandidateDay(day)}} openChart={openStudio} openStock={setCandidateStock}
+              onDay={day => {setCandidateTarget(undefined); setCandidateDay(day)}} openChart={openStudio} openStock={(stock, initialMiniMode) => setCandidateStock({ ...stock, initialMiniMode })}
               watched={watchedSymbols} busy={watchBusy} toggle={(row,mode,groupKey)=>void changeTracking(
                 row, mode === 'weak_to_strong' ? 'weak' : mode, candidatesData.trade_date, groupKey, watchByStock.get(row.symbol)?.id
               )}/>}
@@ -1895,7 +1895,7 @@ export default function ScreenerPage() {
               setCandidateTarget({day:item.trade_date, symbol:item.symbol, groupKey:item.group_key})
               setCandidateTab('pool')
             }}
-            openStock={setCandidateStock} addStock={item => void addTrackedToWatchlist(item)}
+            openStock={item => setCandidateStock({ symbol: item.symbol, name: item.name })} addStock={item => void addTrackedToWatchlist(item)}
             change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'weak_pullback' ? 'weak_pullback' : item.source === 'erjinsan' ? 'erjinsan' : item.source === 'intraday' ? 'intraday' : 'yijiner',
               item.trade_date, item.group_key, item.archived ? undefined : item.id)}
           />}
@@ -2039,6 +2039,7 @@ export default function ScreenerPage() {
       {candidateStock && <StockInsightModal
         open onOpenChange={(open) => { if (!open) setCandidateStock(null) }}
         symbol={candidateStock.symbol} market="CN" stockName={candidateStock.name}
+        initialMiniMode={candidateStock.initialMiniMode}
       />}
 
       {detail && (

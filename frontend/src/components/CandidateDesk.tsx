@@ -3,6 +3,7 @@ import { fetchAPI, type CandidateItem, type CandidateLeaderTag, type CandidatesR
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@panwatch/base-ui/components/ui/dialog'
 import { CandleSpark, type SparkBar } from './CandleSpark'
 import IntradayMini from './IntradayMini'
+import CandidateCustomStocks from './CandidateCustomStocks'
 import CandidateAnalysis from './CandidateAnalysis'
 import LeaderTags from './LeaderTags'
 import {
@@ -42,7 +43,7 @@ const errorText = (e:unknown) => e instanceof Error ? e.message : '请求失败'
 export type CandidateTarget = { day: string; symbol: string; groupKey?: string }
 
 type Props = {data:CandidatesResponse; onDay:(day:string)=>void; openChart:(s:string,date:string)=>void;
- openStock:(s:{symbol:string;name:string})=>void; watched:Set<string>; busy:string|null; target?:CandidateTarget; toggle:(r:CandidateItem,m:Mode,groupKey:string)=>void}
+ openStock:(s:{symbol:string;name:string}, initialMiniMode?: 'kline' | 'intraday')=>void; watched:Set<string>; busy:string|null; target?:CandidateTarget; toggle:(r:CandidateItem,m:Mode,groupKey:string)=>void}
 
 export default function CandidateDesk({data,onDay,openChart,openStock,watched,busy,target,toggle}:Props) {
   const [mode, setMode] = useState<'全部' | Mode>('全部')
@@ -343,6 +344,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
         </ol>
         {sym && round?.data.follow?.[sym] && <p>同题材触板家数 · 前十分钟 {round.data.follow[sym]!.before} / 后十分钟 {round.data.follow[sym]!.after}（不含所选股）。</p>}
       </section>
+      <p className="cd-source-note">分时图盘前回退上一交易日，交易时段每 30 秒自动刷新；点击任一分时图可在个股概览中查看完整分时。</p>
       <details className="cd-comparison" open>
         <summary className="cd-heading"><h3>{isPullback ? '同题材同板位回调股对照' : '涨停板同身位对照'} <small>{isPullback ? '同题材、同回调前板位的回调弱转强候选' : '仅含当日涨停/断板的同题材同板位票'}</small></h3><small>{members.length} 只 · 所选票置顶</small></summary>
         <div className="cd-auction-actions">
@@ -375,7 +377,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                 <small>{m.symbol}{m.symbol === sym ? ' · 所选票' : ''}</small>
                 <LeaderTags tags={m.leader_tags} />
               </th>
-              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} auctionPct={auctionPct} sealTime={sealTime} pct={shownPct} showPattern /></td>
+              <td data-label="分时图"><IntradayMini symbol={m.symbol} date={chartDate} auctionPrice={auctionPrice} auctionPct={auctionPct} sealTime={sealTime} pct={shownPct} showPattern onOpen={() => openStock({ symbol: m.symbol, name: m.name }, 'intraday')} /></td>
               {showObservation ? <td data-label="成交 / 换手"><span>{money(close?.amount ?? q?.amount)}</span><small>换手 {turnover(close)}</small></td> : <td data-label="入池日成交额">{money(base?.amount)}</td>}
               <td data-label="近20日K线"><div className="cd-kline"><CandleSpark bars={sparks[m.symbol]} pending={!sparkTried[m.symbol]} /></div></td>
             </tr>
@@ -410,6 +412,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
                     auctionPct={peerAuction?.pct ?? null}
                     pct={peerPct}
                     showPattern
+                    onOpen={() => openStock({ symbol: peer.symbol, name: peer.name }, 'intraday')}
                   />
                 </td>
                 <td data-label="成交额">{money(showObservation ? (peer.observe_amount ?? undefined) : (peer.amount ?? undefined))}</td>
@@ -418,6 +421,7 @@ export default function CandidateDesk({data,onDay,openChart,openStock,watched,bu
             })}</tbody></table>
         )}
       </details>
+      <CandidateCustomStocks openStock={openStock} />
     </>:<>
       <div className="cd-controls"><span>同组研判频率</span><label>本组 AI<select aria-label="本组AI频率" disabled={!history||saving} value={history?.minutes??30} onChange={e=>void cadence(+e.target.value)}><option value={30}>每 30 分钟</option><option value={10}>每 10 分钟</option><option value={0}>关闭</option></select></label></div>
       <CandidateAnalysis

@@ -230,3 +230,44 @@
 .cd-compare-name > span { font-size: 11px; font-weight: 600; }
 .cd-leader-tags-note { display: block; margin-top: 3px; font-size: .72rem; }
 .cd-detail-tags { margin-top: 5px; }
+
+/* 分时图点击查看完整分时 */
+.cd-intraday-open { display: block; width: 100%; max-width: 300px; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.candidate-desk button.cd-intraday-open { padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.candidate-desk button.cd-intraday-open:hover { background: transparent; }
+.cd-intraday-open .cd-intraday { max-width: 300px; }
+.cd-intraday-open:hover .cd-intraday-svg { opacity: .82; }
+.cd-intraday-open:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+
+/* 自定义股票栏 */
+.cd-detail > .cd-source-note { margin: 0; }
+.cd-custom-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 8px; }
+.cd-custom-search { position: relative; flex: 1 1 250px; max-width: 420px; min-width: 0; }
+.cd-custom-search .cd-search { width: 100%; }
+.cd-custom-options {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
+  max-height: 260px; overflow-y: auto; padding: 0; margin: 0;
+  background: hsl(var(--card)); border: 1px solid var(--cd-line); border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+}
+.candidate-desk .cd-custom-options button {
+  width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  border: 0; border-radius: 0; background: transparent; color: var(--cd-ink);
+  font-size: .8rem; text-align: left;
+}
+.candidate-desk .cd-custom-options button:hover,
+.candidate-desk .cd-custom-options button[aria-selected="true"] {
+  background: hsl(var(--accent)); color: hsl(var(--accent-foreground));
+}
+.cd-custom-option-symbol { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .74rem; color: var(--cd-muted); }
+.cd-custom-option-state { padding: 7px 10px; font-size: .78rem; color: var(--cd-muted); }
+.cd-custom-hint { flex: 1 1 280px; font-size: .74rem; line-height: 1.55; color: var(--cd-muted); }
+.cd-custom-error { margin: 4px 0; color: #f87171; font-size: .78rem; }
+.cd-custom-empty { margin: 0; padding: 10px 0; color: var(--cd-muted); font-size: .82rem; line-height: 1.6; }
+.candidate-desk button.cd-custom-remove {
+  display: inline-block; min-height: 0; padding: 0 2px; border: 0; border-radius: 3px;
+  background: transparent; color: hsl(var(--muted-foreground)); font-size: .72rem;
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.candidate-desk button.cd-custom-remove:hover { background: transparent; color: hsl(var(--foreground)); }
+.candidate-desk button.cd-custom-remove:disabled { opacity: .5; cursor: default; }

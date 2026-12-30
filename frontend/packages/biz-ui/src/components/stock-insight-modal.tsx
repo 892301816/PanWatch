@@ -396,6 +396,8 @@ export default function StockInsightModal(props: {
   market: string
   stockName?: string
   hasPosition?: boolean
+  /** 打开时默认右侧走势图：默认 K 线；从分时图入口进入时直接显示分时 */
+  initialMiniMode?: 'kline' | 'intraday'
 }) {
   const { toast } = useToast()
   const symbol = String(props.symbol || '').trim()
@@ -841,6 +843,7 @@ export default function StockInsightModal(props: {
   useEffect(() => {
     if (!props.open || !symbol) return
     setTab('overview')
+    setMiniMode(props.initialMiniMode === 'intraday' ? 'intraday' : 'kline')
     setStrategyExpanded(false)
     setSuggestions([])
     setNews([])
@@ -852,7 +855,7 @@ export default function StockInsightModal(props: {
     setDeepLoaded(false)
     setDeepHistory(null)
     loadCore()
-  }, [props.open, symbol, market, loadCore])
+  }, [props.open, symbol, market, props.initialMiniMode, loadCore])
 
   useEffect(() => {
     if (!props.open || !symbol || market !== 'CN') return

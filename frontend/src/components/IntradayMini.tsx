@@ -21,6 +21,8 @@ type Props = {
   compact?: boolean
   /** 展开版：固定全天时间轴，并增加时间刻度、成交量柱、最新价圆点与涨跌配色 */
   detailed?: boolean
+  /** 点击图表（例如打开个股概览的完整分时）；不传则保持纯展示 */
+  onOpen?: () => void
 }
 
 const TZ = 'Asia/Shanghai'
@@ -356,8 +358,9 @@ export default function IntradayMini({
   showPattern,
   compact,
   detailed,
+  onOpen,
 }: Props) {
-  const today = todayStr()
+  const [today, setToday] = useState(() => todayStr())
   const targetDate = date || today
   const isLive = targetDate === today
   const isFuture = targetDate > today
@@ -367,6 +370,15 @@ export default function IntradayMini({
   const [loading, setLoading] = useState(() => !initialCache)
   const [error, setError] = useState('')
   const [displayDate, setDisplayDate] = useState(() => initialCache?.displayDate || targetDate)
+
+  // 页面跨日保持打开时，让盘前/盘后和实时分时的日期判定自动切到新交易日。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const next = todayStr()
+      setToday(previous => (previous === next ? previous : next))
+    }, LIVE_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -516,7 +528,7 @@ export default function IntradayMini({
   if (loading) return <div className="cd-intraday-placeholder">分时加载中…</div>
   if (!chart) return <div className="cd-intraday-placeholder">{error || '暂无分时数据'}</div>
 
-  return <div className={`cd-intraday ${compact ? 'is-compact' : ''} ${detailed ? 'is-detailed' : ''}`}>
+  const content = <div className={`cd-intraday ${compact ? 'is-compact' : ''} ${detailed ? 'is-detailed' : ''}`}>
     <div className="cd-intraday-badges">
       {displayDate !== today && <span>{displayDate.slice(5)}</span>}
       {(auctionPrice != null || auctionPct != null) && <span className="cd-badge-auction">
@@ -545,4 +557,12 @@ export default function IntradayMini({
       ))}
     </svg>
   </div>
+  if (!onOpen) return content
+  return <button
+    type="button"
+    className="cd-intraday-open"
+    onClick={onOpen}
+    title={`点击查看 ${symbol} 完整分时图`}
+    aria-label={`查看 ${symbol} 完整分时图`}
+  >{content}</button>
 }
