@@ -76,7 +76,7 @@ export default function PatSection() {
             <KeyRound className="w-3.5 h-3.5" /> MCP 访问令牌
           </h3>
           <p className="text-[11px] text-muted-foreground mt-1">
-            供 Claude 等 MCP 客户端连接本站 MCP 端点(<span className="font-mono">/mcp</span>),只读行情与持仓。明文仅创建时显示一次。
+            供 Claude 等 MCP 客户端连接本站 MCP 端点(<span className="font-mono">/mcp</span>)。可调用完整只读工具：持仓、行情、K 线、选股策略、六条卖出纪律、大盘/热点榜单、新闻、资金流、龙虎榜、价格提醒查询等；记录成交和改价格提醒等写操作不开放。明文仅创建时显示一次。
           </p>
         </div>
       </div>

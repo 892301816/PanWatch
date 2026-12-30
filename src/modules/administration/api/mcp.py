@@ -8,7 +8,9 @@
 - 鉴权用**独立 PAT 体系**(pwmcp_ 前缀 + sha256 存库 + 常数时间比较 + mcp:read
   scope),与登录 JWT 分流;工具全只读,天然安全;每次调用落审计日志。
 
-工具实现复用 assistant 的公开工具 schema 与 dispatcher，不重写业务逻辑。
+工具清单来自新的 assistant 工具注册表（只读 risk="read" 的工具自动纳入），
+并保留旧版只读适配器中的 3 个兼容工具；写工具（记录成交、增删改价格提醒）
+不会通过 MCP 暴露。工具实现复用 assistant 的 schema 与 executor，不重写业务逻辑。
 """
 
 import json
@@ -25,6 +27,7 @@ from src.modules.administration.pat import (
     looks_like_pat,
     verify_pat_hash,
 )
+from pan_agent import ModelMessage, RunRequest, ToolRisk
 from src.modules.assistant.tool_adapters import ASSISTANT_TOOLS, execute_tool
 from src.platform.persistence.database import SessionLocal, get_db
 from src.platform.persistence.models import MCPCallLog, PersonalAccessToken
@@ -36,8 +39,8 @@ router = APIRouter()
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "PanWatch", "version": "0.1.0"}
 
-# 只读工具白名单(复用助手工具定义,新增工具自动纳入)
-READ_TOOL_NAMES = {t["function"]["name"] for t in ASSISTANT_TOOLS}
+# 旧版只读适配器工具(仅补足新注册表中没有的 3 个兼容工具)
+LEGACY_TOOL_NAMES = {t["function"]["name"] for t in ASSISTANT_TOOLS}
 
 # last_used 写入节流窗口(秒),避免每次 tool call 都写库
 _LAST_USED_THROTTLE_S = 60
@@ -187,18 +190,61 @@ def prune_mcp_logs(retention_days: int = MCP_LOG_RETENTION_DAYS) -> int:
 # ──────────────── JSON-RPC 处理 ────────────────
 
 
-def _mcp_tools() -> list[dict]:
-    """ASSISTANT_TOOLS(OpenAI function schema)→ MCP tool 列表。"""
-    tools = []
+def _runtime_read_tools(db: Session):
+    """返回 (只读 ToolSpec 映射, 新助手注册表实例)。
+
+    MCP 是只读入口：只取 risk=read 的工具，写工具即使注册在助手里也不对外。
+    """
+    from src.modules.assistant.tools import build_panwatch_tool_registry
+
+    registry = build_panwatch_tool_registry(db)
+    specs = {
+        spec.name: spec
+        for spec in registry.registered_tools()
+        if spec.risk == ToolRisk.READ
+    }
+    return specs, registry
+
+
+def _mcp_tools(db: Session) -> list[dict]:
+    """新助手只读工具 + 旧版兼容工具 → MCP tool 列表。"""
+    specs, _registry = _runtime_read_tools(db)
+    tools: list[dict] = []
+    seen: set[str] = set()
     for t in ASSISTANT_TOOLS:
         fn = t["function"]
+        name = fn["name"]
+        if name in seen:
+            continue
+        spec = specs.get(name)
+        if spec is not None:
+            tools.append(
+                {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "inputSchema": spec.input_schema,
+                }
+            )
+        else:
+            tools.append(
+                {
+                    "name": name,
+                    "description": fn.get("description", ""),
+                    "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
+                }
+            )
+        seen.add(name)
+    for name, spec in specs.items():
+        if name in seen:
+            continue
         tools.append(
             {
-                "name": fn["name"],
-                "description": fn.get("description", ""),
-                "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
+                "name": spec.name,
+                "description": spec.description,
+                "inputSchema": spec.input_schema,
             }
         )
+        seen.add(name)
     return tools
 
 
@@ -219,13 +265,41 @@ async def _handle_tools_call(params: dict, db: Session, pat: dict, req_id) -> JS
     args = params.get("arguments") or {}
     if not name:
         return _rpc_error(req_id, -32602, "缺少工具名 name")
-    if name not in READ_TOOL_NAMES:
+    specs, registry = _runtime_read_tools(db)
+    if name not in specs and name not in LEGACY_TOOL_NAMES:
         _write_call_log(pat, str(name), "error", "unknown tool", None, 0, pat.get("client_ip"))
         return _rpc_error(req_id, -32602, f"未知或不允许的工具: {name}")
 
     start = time.perf_counter()
     err: str | None = None
     try:
+        if name in specs:
+            request = RunRequest(
+                run_id=f"mcp-{pat.get('id') or 0}-{req_id if req_id is not None else 'notify'}",
+                messages=[ModelMessage(role="user", content=str(name))],
+            )
+            result = await registry.execute(
+                name, request, args if isinstance(args, dict) else {}
+            )
+            text = result.summary
+            is_error = not result.ok
+            payload: dict = {"content": [{"type": "text", "text": text}], "isError": is_error}
+            if result.data:
+                try:
+                    payload["structuredContent"] = json.loads(
+                        json.dumps(
+                            result.data,
+                            ensure_ascii=False,
+                            default=str,
+                            allow_nan=False,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if is_error:
+                err = result.error_code or "tool_failed"
+            return _rpc_result(req_id, payload)
+
         text = await execute_tool(db, name, args if isinstance(args, dict) else {})
         is_error = text.startswith("工具执行出错")
         if is_error:
@@ -285,7 +359,7 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
     if method == "ping":
         return _rpc_result(req_id, {})
     if method == "tools/list":
-        return _rpc_result(req_id, {"tools": _mcp_tools()})
+        return _rpc_result(req_id, {"tools": _mcp_tools(db)})
     if method == "tools/call":
         return await _handle_tools_call(params, db, pat, req_id)
 

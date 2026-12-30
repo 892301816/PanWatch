@@ -16,6 +16,32 @@ from src.modules.administration.api import pats as pats_api
 from src.platform.persistence.database import Base, get_db
 
 
+EXPECTED_TOOL_NAMES = {
+    # 旧版只读兼容工具（get_portfolio / get_stock_quote 由新注册表提供）
+    "get_portfolio",
+    "get_stock_quote",
+    "get_technical_analysis",
+    "get_stock_suggestions",
+    "get_watchlist",
+    # 新助手注册表中的全部只读工具
+    "find_research_candidates",
+    "check_trade_strategy",
+    "check_sell_discipline",
+    "get_kline_summary",
+    "get_stock_news",
+    "search_stocks",
+    "get_market_status",
+    "get_market_overview",
+    "get_hot_stocks",
+    "get_hot_boards",
+    "get_board_stocks",
+    "get_stock_fundamentals",
+    "get_capital_flow",
+    "get_dragon_tiger",
+    "get_price_alerts",
+}
+
+
 @pytest.fixture()
 def client_and_session(monkeypatch):
     """内存库 + 挂 pats(/api/pats)与 mcp(/mcp)的测试应用。"""
@@ -108,7 +134,7 @@ def test_initialize_handshake(client_and_session):
 
 
 def test_tools_list_discovery(client_and_session):
-    """tools/list 暴露 5 个只读工具,含 inputSchema"""
+    """tools/list 暴露旧兼容工具 + 新助手注册表的全部只读工具,含 inputSchema"""
     client, _ = client_and_session
     token = _create_pat(client)
     r = client.post(
@@ -119,14 +145,19 @@ def test_tools_list_discovery(client_and_session):
     assert r.status_code == 200
     tools = r.json()["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {
-        "get_portfolio",
-        "get_stock_quote",
-        "get_technical_analysis",
-        "get_stock_suggestions",
-        "get_watchlist",
-    }
-    assert all("inputSchema" in t for t in tools)
+    assert names == EXPECTED_TOOL_NAMES
+    # 写工具不通过 MCP 暴露
+    assert not {
+        "record_trade",
+        "create_price_alert",
+        "update_price_alert",
+        "delete_price_alert",
+    } & names
+    assert all("inputSchema" in t and t.get("description") for t in tools)
+    check = next(t for t in tools if t["name"] == "check_sell_discipline")
+    assert "symbol" in check["inputSchema"]["properties"]
+    overview = next(t for t in tools if t["name"] == "get_market_overview")
+    assert overview["inputSchema"]["type"] == "object"
 
 
 def test_tools_call_and_audit_log(client_and_session):
@@ -168,6 +199,44 @@ def test_tools_call_unknown_tool(client_and_session):
     )
     assert r.status_code == 200
     assert r.json()["error"]["code"] == -32602
+
+
+def test_tools_call_new_runtime_read_tool(client_and_session):
+    """新助手注册表的只读工具可通过 MCP 调用（含结构化结果）。"""
+    client, _ = client_and_session
+    token = _create_pat(client)
+    r = client.post(
+        "/mcp",
+        json=_rpc(
+            "tools/call",
+            {"name": "get_price_alerts", "arguments": {"limit": 5}},
+        ),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200
+    result = r.json()["result"]
+    assert result["isError"] is False
+    assert "价格提醒" in result["content"][0]["text"]
+    assert result["structuredContent"]["count"] == 0
+    assert result["structuredContent"]["items"] == []
+
+
+def test_tools_call_write_tool_stays_forbidden(client_and_session):
+    """MCP 是只读入口：助手写工具（记录成交、价格提醒写操作）不能调用。"""
+    client, _ = client_and_session
+    token = _create_pat(client)
+    for name, arguments in (
+        ("record_trade", {"text": "29.5 买入宇晶股份 200 股"}),
+        ("create_price_alert", {"symbol": "002943", "direction": "above", "target_price": 30}),
+    ):
+        r = client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": name, "arguments": arguments}),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 200
+        assert r.json()["error"]["code"] == -32602
+        assert "不允许" in r.json()["error"]["message"]
 
 
 def test_revoked_pat_rejected(client_and_session):
