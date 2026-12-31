@@ -63,6 +63,7 @@ _MEM_LOCK = threading.Lock()
 _REFRESH_LOCK = threading.Lock()
 _MEM_CACHE: dict[str, Any] | None = None
 _REFRESHING = False
+_LAST_ATTEMPT_TS = 0.0
 
 
 def is_broad_etf(name: str) -> bool:
@@ -306,7 +307,13 @@ def _compute_payload() -> dict[str, Any]:
     session = _session()
     today = datetime.now(TZ).date()
     start = today - timedelta(days=LOOKBACK_DAYS)
-    szse = _fetch_szse_shares(session, start, today)
+    szse: dict[str, dict[str, float]] = {}
+    for attempt in range(3):
+        szse = _fetch_szse_shares(session, start, today)
+        if len(szse) >= 2:
+            break
+        logger.warning("[ETF申赎] 深交所份额为空，%.1fs 后重试（%d/3）", 1.2 * (attempt + 1), attempt + 1)
+        time.sleep(1.2 * (attempt + 1))
     dates = sorted(szse)
     if len(dates) < 2:
         raise RuntimeError("深交所 ETF 份额数据不足")
@@ -317,10 +324,18 @@ def _compute_payload() -> dict[str, Any]:
         for day, day_shares in zip(dates, pool.map(lambda d: _fetch_sse_day(session, d), dates)):
             if day_shares:
                 sse[day] = day_shares
-            else:
-                logger.warning("[ETF申赎] 上交所 %s 无份额数据，已跳过", day)
+    missing_sse = [day for day in dates if day not in sse]
+    for day in missing_sse:
+        try:
+            retried = _fetch_sse_day(session, day)
+        except Exception:  # noqa: BLE001
+            retried = {}
+        if retried:
+            sse[day] = retried
+        else:
+            logger.warning("[ETF申赎] 上交所 %s 无份额数据，已跳过", day)
     usable_dates = [d for d in dates if d in sse and d in szse]
-    if len(usable_dates) < 2:
+    if len(usable_dates) < 2 or len(usable_dates) < len(dates) - 2:
         raise RuntimeError("上交所/深交所 ETF 份额有效日期不足")
 
     shares: dict[str, dict[str, float]] = {}
@@ -437,13 +452,14 @@ def clear_caches() -> None:
 
 def refresh(*, force: bool = False, blocking: bool = True) -> dict[str, Any]:
     """Refresh cache. Non-blocking mode returns current cache when another refresh runs."""
-    global _REFRESHING
+    global _REFRESHING, _LAST_ATTEMPT_TS
     cached = _load_cache()
     if not force and _cache_fresh(cached) and cached:
         return cached["payload"]
     if not _REFRESH_LOCK.acquire(blocking=blocking):
         return (cached or {}).get("payload") or {"available": False, "status": "refreshing", "series": []}
     try:
+        _LAST_ATTEMPT_TS = time.monotonic()
         payload = _compute_payload()
         _save_cache(payload)
         return payload
@@ -467,6 +483,8 @@ def refresh(*, force: bool = False, blocking: bool = True) -> dict[str, Any]:
 
 def refresh_in_background(*, only_if_stale: bool = True) -> None:
     if only_if_stale and _cache_fresh(_load_cache()):
+        return
+    if time.monotonic() - _LAST_ATTEMPT_TS < 20:
         return
 
     def _run() -> None:
