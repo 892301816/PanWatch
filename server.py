@@ -1801,6 +1801,10 @@ async def lifespan(app):
         from src.modules.market import market_review
 
         market_review.register_market_review_jobs(dataset_scheduler._scheduler)
+        from src.modules.market import etf_flow
+
+        etf_flow.register_etf_flow_jobs(dataset_scheduler._scheduler)
+        etf_flow.refresh_in_background()
         from src.modules.screener.desk_rounds import register as register_desk
         register_desk(dataset_scheduler._scheduler)
         # 机会中心(新版)暂停自动任务:页面已回退到旧的系统候选,不再自动建观察单/推送。

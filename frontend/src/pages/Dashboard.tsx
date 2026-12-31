@@ -32,6 +32,7 @@ import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import StrategySettings from '@panwatch/biz-ui/components/StrategySettings'
 import DiscoveryPanel from '@/components/DiscoveryPanel'
 import HomeThemeStrength from '@/components/HomeThemeStrength'
+import HomeMarketPulse from '@/components/HomeMarketPulse'
 import Sparkline from '@/components/Sparkline'
 import BenchChart from '@/components/BenchChart'
 import BenchmarkShareCard from '@/components/BenchmarkShareCard'
@@ -471,6 +472,8 @@ export default function DashboardPage() {
           )
         })}
       </section>
+
+      <HomeMarketPulse />
 
       <HomeScreenerOverview />
 

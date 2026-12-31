@@ -230,3 +230,11 @@ async def get_market_indices():
 
     _INDICES_CACHE["indices"] = (now, result)
     return result
+
+
+@router.get("/home-pulse")
+def get_market_home_pulse():
+    """首页市场脉搏：个股异动池、主力资金分时和宽基 ETF 申赎估算。"""
+    from src.modules.market import home_pulse
+
+    return home_pulse.get_home_pulse()
