@@ -1895,7 +1895,7 @@ export default function ScreenerPage() {
               setCandidateTarget({day:item.trade_date, symbol:item.symbol, groupKey:item.group_key})
               setCandidateTab('pool')
             }}
-            openStock={item => setCandidateStock({ symbol: item.symbol, name: item.name })} addStock={item => void addTrackedToWatchlist(item)}
+            openStock={item => setCandidateStock({ symbol: item.symbol, name: item.name, initialMiniMode: 'intraday' })} addStock={item => void addTrackedToWatchlist(item)}
             change={item => void changeTracking(item, item.source === 'weak' ? 'weak' : item.source === 'weak_pullback' ? 'weak_pullback' : item.source === 'erjinsan' ? 'erjinsan' : item.source === 'intraday' ? 'intraday' : 'yijiner',
               item.trade_date, item.group_key, item.archived ? undefined : item.id)}
           />}

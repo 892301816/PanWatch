@@ -1,4 +1,4 @@
-"""候选池竞价决策看板：9:15–10:00 判断跟踪票是否可买。"""
+"""候选池日内跟踪看板：9:15–15:00 跟踪竞价、承接与封板。"""
 
 from __future__ import annotations
 
@@ -76,8 +76,9 @@ def _environment(db: Session) -> dict:
         except Exception:  # noqa: BLE001
             prev_env = None
 
-    # 9:25 以后用昨日涨停池的竞价样本给今日环境
-    if prev_day and time(9, 25) <= now.time() <= time(10, 0):
+    # 9:25 以后用昨日涨停池的竞价样本给今日环境；作为日内背景保留到收盘。
+    # 开盘 10:00 后不再拿竞价环境硬性拦截盘中决策，个股分时承接接管。
+    if prev_day and time(9, 25) <= now.time() <= time(15, 0):
         try:
             from src.modules.screener import auction
 
@@ -101,10 +102,10 @@ def _environment(db: Session) -> dict:
                 return {
                     "level": level,
                     "label": label,
-                    "hint": "按昨日涨停股今日竞价溢价估算，仅作开盘参考，9:35 后以盘面为准",
+                    "hint": "按昨日涨停股今日竞价溢价估算，作为日内背景；10:00 后以个股分时承接为准",
                     "detail": f"样本 {len(pcts)} 只 · 平均溢价 {avg:+.2f}% · 高开≥2% 占 {strong:.0%}",
                     "source": "auction",
-                    "gate": True,
+                    "gate": now.time() <= time(10, 0),
                     "date": today,
                 }
         except Exception:  # noqa: BLE001
@@ -187,7 +188,32 @@ def _phase(now: datetime) -> str:
         return "开盘承接"
     if clock < time(10, 0):
         return "封板确认"
-    return "决策结束"
+    if clock < time(11, 30):
+        return "盘中跟踪"
+    if clock < time(13, 0):
+        return "午间休市"
+    if clock < time(14, 30):
+        return "午后跟踪"
+    if clock < time(15, 0):
+        return "尾盘确认"
+    return "已收盘"
+
+
+def _apply_support_verdict(item: dict, support: dict | None) -> None:
+    """承接转弱时只下调买入/观察结论，不覆盖封板、排队、炸板等硬状态。"""
+    if not support:
+        return
+    if item.get("verdict") in ("封板确认", "排队", "炸板") or support.get("sealed"):
+        return
+    if support.get("level") == "poor":
+        if item.get("tone") != "sell":
+            item["verdict"] = "承接差"
+            item["tone"] = "sell"
+            item["hint"] = support.get("hint") or "分时承接差，按纪律优先控制风险"
+    elif support.get("level") == "weak" and item.get("tone") == "buy":
+        item["verdict"] = "承接偏弱"
+        item["tone"] = "watch"
+        item["hint"] = support.get("hint") or "分时承接偏弱，先观察能否重新站稳均价"
 
 
 def build_board(db: Session | None = None) -> dict:
@@ -207,9 +233,41 @@ def build_board(db: Session | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[竞价决策] 取行情失败: %s", exc)
         from src.modules.screener import auction
+        from src.modules.screener import desk, intraday_support
 
         day = now.date().isoformat()
         snaps = auction.snapshot_map(day)
+        observation_cache: dict[str, str] = {}
+        observations: list[str] = []
+        for track in tracks:
+            if track.trade_date not in observation_cache:
+                try:
+                    observation_cache[track.trade_date] = desk.following(track.trade_date)
+                except Exception:  # noqa: BLE001
+                    observation_cache[track.trade_date] = ""
+            observed = observation_cache[track.trade_date]
+            if observed and observed <= day and (now.date() - date.fromisoformat(observed)).days <= 7:
+                observations.append(observed)
+        # 与跟踪页一致：只评估活跃记录中最近一个观察日，避免为历史记录批量取分钟线。
+        support_day = max(observations, default="")
+        support_symbols = {
+            track.symbol
+            for track in tracks
+            if support_day and observation_cache.get(track.trade_date) == support_day
+        }
+        prev_closes: dict[str, float | None] = {}
+        for symbol in support_symbols:
+            try:
+                prev_closes[symbol] = float((quotes.get(symbol) or {}).get("prev_close"))
+            except (TypeError, ValueError):
+                prev_closes[symbol] = None
+        supports = (
+            intraday_support.support_for_symbols(
+                sorted(support_symbols), support_day, prev_close_map=prev_closes
+            )
+            if support_symbols
+            else {}
+        )
         items = []
         for track in tracks:
             quote = quotes.get(track.symbol) or {}
@@ -259,7 +317,7 @@ def build_board(db: Session | None = None) -> dict:
             else:
                 verdict, tone, hint = "放弃", "sell", "低开 >2%，转弱，不参与"
 
-            if phase in ("开盘承接", "封板确认", "决策结束") and verdict not in ("封板确认", "炸板", "排队"):
+            if now.time() >= time(9, 35) and verdict not in ("封板确认", "炸板", "排队"):
                 if current and open_price and float(current) < float(open_price) and (pct or 0) <= 0:
                     verdict, tone, hint = "放弃", "sell", "开盘后跌破开盘价且未收回，承接弱"
                 elif phase == "开盘承接" and -2 <= (auction_pct if auction_pct is not None else 0) <= 2 and (pct or 0) > 0 and volume_frac >= 0.06:
@@ -272,31 +330,39 @@ def build_board(db: Session | None = None) -> dict:
             if gate and env.get("level") == "avoid" and verdict in ("可打，看承接", "等弱转强"):
                 action = "只观察"
                 hint = f"{hint}；但今日打板环境为「{env.get('label')}」，不建议新开仓"
-            items.append(
-                {
-                    "symbol": track.symbol,
-                    "name": track.name or track.symbol,
-                    "source": track.source,
-                    "trade_date": track.trade_date,
-                    "score": track.score,
-                    "auction_pct": auction_pct,
-                    "auction_amount": auction_amount or None,
-                    "auction_ratio": auction_ratio,
-                    "open_pct": round((float(open_price) / float(prev_close) - 1) * 100, 2) if open_price and prev_close else None,
-                    "pct": round(pct, 2) if pct is not None else None,
-                    "high_pct": high_pct,
-                    "vwap": round(vwap, 2) if vwap else None,
-                    "volume_frac": volume_frac,
-                    "first_seal": first_seal,
-                    "break_count": breaks,
-                    "seal_fund": seal_fund,
-                    "verdict": verdict,
-                    "action": action,
-                    "tone": tone,
-                    "hint": hint,
-                    "phase": phase,
-                }
-            )
+            item = {
+                "symbol": track.symbol,
+                "name": track.name or track.symbol,
+                "source": track.source,
+                "trade_date": track.trade_date,
+                "score": track.score,
+                "auction_pct": auction_pct,
+                "auction_amount": auction_amount or None,
+                "auction_ratio": auction_ratio,
+                "open_pct": round((float(open_price) / float(prev_close) - 1) * 100, 2) if open_price and prev_close else None,
+                "pct": round(pct, 2) if pct is not None else None,
+                "high_pct": high_pct,
+                "vwap": round(vwap, 2) if vwap else None,
+                "volume_frac": volume_frac,
+                "first_seal": first_seal,
+                "break_count": breaks,
+                "seal_fund": seal_fund,
+                "verdict": verdict,
+                "action": action,
+                "tone": tone,
+                "hint": hint,
+                "phase": phase,
+            }
+            support = supports.get(track.symbol)
+            if support:
+                if sealed:
+                    support = intraday_support.as_sealed(support)
+                item["support"] = support
+                _apply_support_verdict(item, support)
+                # 承接结论可能改写 verdict/hint，action 必须同步，否则 UI 会自相矛盾。
+                if item["verdict"] != verdict:
+                    item["action"] = item["verdict"]
+            items.append(item)
         ai_state = _ai_state(db)
         for item in items:
             ai_item = (ai_state.get("items") or {}).get(item["symbol"])
@@ -407,6 +473,16 @@ def _suggest(item: dict, env: dict, ai_verdict: str | None = None, ai_reason: st
 
 
 def decision_window(now: datetime | None = None) -> bool:
+    """日内跟踪窗口：竞价开始到收盘（不含午间 11:30–13:00）。"""
+    now = now or datetime.now(TZ)
+    if not is_trading_day("CN", now.date()):
+        return False
+    clock = now.time()
+    return (time(9, 15) <= clock <= time(11, 30)) or (time(13, 0) <= clock <= time(15, 0))
+
+
+def notify_window(now: datetime | None = None) -> bool:
+    """竞价决策状态推送仍限早盘，避免与候选池盘中封板/炸板提醒重复。"""
     now = now or datetime.now(TZ)
     return is_trading_day("CN", now.date()) and time(9, 15) <= now.time() <= time(10, 0)
 
@@ -416,7 +492,7 @@ def register_decision_jobs(scheduler) -> None:
     from apscheduler.triggers.interval import IntervalTrigger
 
     def _job():
-        if not decision_window():
+        if not notify_window():
             return
         try:
             result = scan_and_notify()
@@ -437,6 +513,8 @@ def register_decision_jobs(scheduler) -> None:
     def _ai_job():
         if not decision_window():
             return
+        if datetime.now(TZ).time() < time(9, 25):
+            return
         try:
             asyncio.run(ai_review())
         except Exception:  # noqa: BLE001
@@ -444,7 +522,7 @@ def register_decision_jobs(scheduler) -> None:
 
     scheduler.add_job(
         _ai_job,
-        CronTrigger(day_of_week="mon-fri", hour=9, minute="25,35,45,55", timezone=TZ),
+        CronTrigger(day_of_week="mon-fri", hour="9-11,13-14", minute="5,15,25,35,45,55", timezone=TZ),
         id="candidate_decision_ai",
         replace_existing=True,
         coalesce=True,
@@ -478,13 +556,14 @@ def _save_ai_state(db: Session, state: dict) -> None:
 def _ai_prompt(board: dict) -> str:
     lines = [
         f"环境：{board.get('environment', {}).get('label')}（{board.get('environment', {}).get('detail')}）",
-        "代码|名称|竞价%|开盘%|现价%|最高%|量能占5日%|首封|开板|规则结论",
+        "代码|名称|竞价%|开盘%|现价%|最高%|量能占5日%|首封|开板|规则结论|承接分",
     ]
     for item in (board.get("items") or [])[:15]:
+        support = item.get("support") or {}
         lines.append(
             f"{item['symbol']}|{item['name']}|{item.get('auction_pct')}|{item.get('open_pct')}|{item.get('pct')}|"
             f"{item.get('high_pct')}|{round((item.get('volume_frac') or 0) * 100)}|{item.get('first_seal') or '-'}|"
-            f"{item.get('break_count')}|{item.get('verdict')}"
+            f"{item.get('break_count')}|{item.get('verdict')}|{support.get('score', '-')}"
         )
     return "\n".join(lines)
 
@@ -507,7 +586,7 @@ async def ai_review() -> dict:
             "只输出 JSON：{\"items\":[{\"symbol\":\"代码\",\"verdict\":\"可打|等回封|等弱转强|放弃|观察\","
             "\"action\":\"buy|watch|avoid\",\"reason\":\"一句话依据\"}]}。"
             "要求：竞价>7% 不追只等回封；2-7% 看承接；-2~2% 等弱转强；低开>2% 放弃；"
-            "环境差时只观察最强；不要编造未给出的数据。"
+            "给出承接分时，<40 不给可打、40-54 不给追高；环境差时只观察最强；不要编造未给出的数据。"
         )
         content = await asyncio.wait_for(
             client.chat(system, _ai_prompt(board), temperature=0.2),

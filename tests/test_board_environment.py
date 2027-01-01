@@ -1,9 +1,11 @@
 """打板环境与竞价决策辅助函数。"""
 
+from datetime import date
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from src.modules.screener import candidate_decision, sentiment
+from src.platform.scheduling.trading_calendar import is_trading_day
 
 
 def test_board_environment_three_levels():
@@ -22,4 +24,59 @@ def test_decision_phase_boundaries():
     assert candidate_decision._phase(datetime(2026, 12, 14, 9, 27, tzinfo=tz)) == "竞价结果"
     assert candidate_decision._phase(datetime(2026, 12, 14, 9, 32, tzinfo=tz)) == "开盘承接"
     assert candidate_decision._phase(datetime(2026, 12, 14, 9, 50, tzinfo=tz)) == "封板确认"
-    assert candidate_decision._phase(datetime(2026, 12, 14, 10, 1, tzinfo=tz)) == "决策结束"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 10, 1, tzinfo=tz)) == "盘中跟踪"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 11, 30, tzinfo=tz)) == "午间休市"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 12, 0, tzinfo=tz)) == "午间休市"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 13, 1, tzinfo=tz)) == "午后跟踪"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 14, 45, tzinfo=tz)) == "尾盘确认"
+    assert candidate_decision._phase(datetime(2026, 12, 14, 15, 1, tzinfo=tz)) == "已收盘"
+
+
+def test_decision_window_covers_auction_to_close_excluding_lunch():
+    tz = ZoneInfo("Asia/Shanghai")
+    day = date(2026, 12, 14)
+    if not is_trading_day("CN", day):
+        day = date(2026, 12, 15)
+    def at(hour: int, minute: int) -> datetime:
+        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+
+    assert candidate_decision.decision_window(at(9, 14)) is False
+    assert candidate_decision.decision_window(at(9, 15)) is True
+    assert candidate_decision.decision_window(at(10, 30)) is True
+    assert candidate_decision.decision_window(at(11, 30)) is True
+    assert candidate_decision.decision_window(at(11, 31)) is False
+    assert candidate_decision.decision_window(at(13, 0)) is True
+    assert candidate_decision.decision_window(at(15, 0)) is True
+    assert candidate_decision.decision_window(at(15, 1)) is False
+    # 原有竞价状态推送仍限早盘，避免与盘中提醒重复。
+    assert candidate_decision.notify_window(at(9, 50)) is True
+    assert candidate_decision.notify_window(at(10, 1)) is False
+
+
+def test_support_only_downgrades_buy_or_hold_decisions():
+    poor = {
+        "score": 28,
+        "level": "poor",
+        "hint": "承接差：已有仓位按纪律优先处理",
+        "sealed": False,
+    }
+    item = {"verdict": "可打，看承接", "tone": "buy", "hint": "原提示"}
+    candidate_decision._apply_support_verdict(item, poor)
+    assert item["verdict"] == "承接差"
+    assert item["tone"] == "sell"
+    assert item["hint"] == poor["hint"]
+
+    weak = {**poor, "score": 45, "level": "weak", "hint": "走弱预警"}
+    item = {"verdict": "等回封", "tone": "buy", "hint": "原提示"}
+    candidate_decision._apply_support_verdict(item, weak)
+    assert item["verdict"] == "承接偏弱"
+    assert item["tone"] == "watch"
+
+    hard = {"verdict": "封板确认", "tone": "buy", "hint": "已封板"}
+    candidate_decision._apply_support_verdict(hard, poor)
+    assert hard == {"verdict": "封板确认", "tone": "buy", "hint": "已封板"}
+
+    strong = {"score": 80, "level": "strong", "sealed": False}
+    keep = {"verdict": "可打，看承接", "tone": "buy", "hint": "原提示"}
+    candidate_decision._apply_support_verdict(keep, strong)
+    assert keep == {"verdict": "可打，看承接", "tone": "buy", "hint": "原提示"}

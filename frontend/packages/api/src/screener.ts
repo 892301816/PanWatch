@@ -278,18 +278,7 @@ export const screenerApi = {
   watchDecisionAi: () =>
     fetchAPI<{ ok: boolean; reviewed?: number; fired?: number; reason?: string }>('/screener/watch/decision-ai', { method: 'POST', timeoutMs: 120000 }),
   watchDecisionBoard: () =>
-    fetchAPI<{
-      environment: { level: string; label: string; hint: string; detail: string }
-      items: Array<{
-        symbol: string; name: string; source: string; trade_date: string; score: number | null
-        auction_pct: number | null; auction_amount: number | null; auction_ratio: number | null
-        open_pct: number | null; pct: number | null; high_pct: number | null; vwap: number | null
-        volume_frac: number; first_seal: string; break_count: number; seal_fund: number | null
-        verdict: string; action: string; tone: 'buy' | 'sell' | 'watch' | 'neutral'; hint: string; phase: string
-        ai_verdict?: string; ai_action?: string; ai_reason?: string; ai_at?: string
-      }>
-      phase: string; updated_at: string
-    }>('/screener/watch/decision-board', { timeoutMs: 60000 }),
+    fetchAPI<WatchDecisionBoard>('/screener/watch/decision-board', { timeoutMs: 60000 }),
   watchAlerts: () =>
     fetchAPI<{ items: Array<{ id: number; symbol: string; name: string; label: string; signal: string; reason: string; created_at: string; plan_id?: number; phase?: string }> }>('/screener/watch/alerts'),
   generateWatchPlan: (id: number) =>
@@ -589,6 +578,42 @@ export interface ScoreBacktestResponse {
   note: string
 }
 
+export interface IntradaySupportFactor {
+  key: string
+  label: string
+  score: number
+  detail: string
+}
+
+/** 分时承接强弱：由分钟 K / 分时点评分，规则提示、不构成投资建议。 */
+export interface IntradaySupport {
+  score: number
+  raw_score?: number
+  score_cap?: number | null
+  level: 'strong' | 'neutral' | 'weak' | 'poor'
+  label: string
+  tone: 'up' | 'neutral' | 'warn' | 'down'
+  summary: string
+  hint: string
+  reasons: string[]
+  risk_flags: string[]
+  factors: IntradaySupportFactor[]
+  levels: {
+    vwap: number | null
+    open: number | null
+    high: number | null
+    low: number | null
+    recent_low: number | null
+    prior_low?: number | null
+  }
+  metrics: Record<string, number | string | null>
+  sealed?: boolean
+  as_of: string
+  trade_date: string
+  source: string
+  bars: number
+}
+
 export interface WatchTrackItem {
   group_key?: string
   archived?: boolean
@@ -598,6 +623,8 @@ export interface WatchTrackItem {
   has_candidate?: boolean
   status?: 'waiting' | 'live' | 'result' | 'archived'
   latest?: { label: string; pct: number | null; time: string }
+  /** 最近一个观察日的分时承接判断；仅非归档且观察日为最近观察日时返回。 */
+  support?: IntradaySupport
   id: number
   trade_date: string
   symbol: string
@@ -619,6 +646,42 @@ export interface WatchTrackItem {
   settled: boolean
   watchlist_added?: boolean
   duplicated?: boolean
+}
+
+export interface WatchDecisionItem {
+  symbol: string
+  name: string
+  source: string
+  trade_date: string
+  score: number | null
+  auction_pct: number | null
+  auction_amount: number | null
+  auction_ratio: number | null
+  open_pct: number | null
+  pct: number | null
+  high_pct: number | null
+  vwap: number | null
+  volume_frac: number
+  first_seal: string
+  break_count: number
+  seal_fund: number | null
+  verdict: string
+  action: string
+  tone: 'buy' | 'sell' | 'watch' | 'neutral'
+  hint: string
+  phase: string
+  support?: IntradaySupport
+  ai_verdict?: string
+  ai_action?: string
+  ai_reason?: string
+  ai_at?: string
+}
+
+export interface WatchDecisionBoard {
+  environment: { level: string; label: string; hint: string; detail: string }
+  items: WatchDecisionItem[]
+  phase: string
+  updated_at: string
 }
 
 export interface WatchStats {

@@ -223,9 +223,11 @@ def listing(trade_date: str | None = None, days: int = 10) -> dict:
 def with_desk_context(items: list[dict]) -> list[dict]:
     """Resolve saved candidates against their original dated cohort and observations."""
     from src.modules.screener import auction, desk
+    from src.modules.screener import intraday_support
     from src.modules.screener.engine import _is_limit_up
 
     now = desk.local_now()
+    today = now.date().isoformat()
     by_date = {}
     for day in {item["trade_date"] for item in items}:
         pools = desk.records(day, "pool")
@@ -294,6 +296,35 @@ def with_desk_context(items: list[dict]) -> list[dict]:
             state, detail, pct = "waiting", "暂无观察日记录", None
         item.update(status="archived" if item["archived"] else state,
                     latest={"label": detail, "pct": pct, "time": at})
+
+    # 只评估最近一个观察日，避免为了几十条历史记录反复请求分钟行情。
+    support_day = max(
+        (
+            item.get("observation_date") or ""
+            for item in items
+            if not item.get("archived")
+            and item.get("observation_date")
+            and (item.get("observation_date") or "") <= today
+            and (now.date() - datetime.fromisoformat(item["observation_date"]).date()).days <= 7
+        ),
+        default="",
+    )
+    support_symbols = [
+        item["symbol"]
+        for item in items
+        if not item.get("archived")
+        and support_day
+        and item.get("observation_date") == support_day
+    ]
+    supports = intraday_support.support_for_symbols(support_symbols, support_day) if support_day else {}
+    sealed_labels = {"位于涨停价", "分钟价触及涨停", "收盘涨停", "收盘晋级", "触及涨停价"}
+    for item in items:
+        support = supports.get(item["symbol"])
+        if support is None:
+            continue
+        if (item.get("latest") or {}).get("label") in sealed_labels:
+            support = intraday_support.as_sealed(support)
+        item["support"] = support
     return items
 
 
