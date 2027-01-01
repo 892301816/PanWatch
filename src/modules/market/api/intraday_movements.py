@@ -18,7 +18,11 @@ _ANALYSIS_TASKS: set[asyncio.Task] = set()
 class MovementSettingsUpdate(BaseModel):
     enabled: bool | None = None
     notify: bool | None = None
+    notify_event_types: list[str] | None = None
     include_risk: bool | None = None
+    exclude_st: bool | None = None
+    exclude_chinext: bool | None = None
+    exclude_star: bool | None = None
     cooldown_minutes: int | None = Field(default=None, ge=5, le=120)
     notify_min_score: int | None = Field(default=None, ge=30, le=95)
     max_alerts_per_scan: int | None = Field(default=None, ge=1, le=10)

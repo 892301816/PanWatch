@@ -180,6 +180,153 @@ async def _noop_push(events, settings):
     return 0, 0
 
 
+def test_notify_event_types_default_subset_and_clear():
+    assert mv._normalize_settings({})["notify_event_types"] == list(mv.EVENT_TYPES)
+    selected = mv._normalize_settings(
+        {"notify_event_types": ["weak_to_strong", "unknown", "straight_surge", "weak_to_strong"]}
+    )
+    assert selected["notify_event_types"] == ["straight_surge", "weak_to_strong"]
+    cleared = mv._normalize_settings({"notify_event_types": []})
+    assert cleared["notify_event_types"] == []
+
+
+def test_board_exclusions_defaults_and_settings_normalization():
+    defaults = mv._normalize_settings({})
+    assert defaults["exclude_st"] is False
+    assert defaults["exclude_chinext"] is False
+    # 与前端列表历史默认值保持一致：新安装默认排除科创板。
+    assert defaults["exclude_star"] is True
+    normalized = mv._normalize_settings(
+        {"exclude_st": "true", "exclude_chinext": 1, "exclude_star": "0"}
+    )
+    assert normalized["exclude_st"] is True
+    assert normalized["exclude_chinext"] is True
+    assert normalized["exclude_star"] is False
+
+
+def test_push_eligibility_applies_st_and_board_exclusions_before_cap():
+    def event(symbol: str, name: str, **extra) -> dict:
+        return {
+            "id": len(symbol) + int(symbol[-1]),
+            "event_type": "straight_surge",
+            "confirmed": True,
+            "is_muted": False,
+            "score": 85,
+            "symbol": symbol,
+            "name": name,
+            **extra,
+        }
+
+    events = [
+        event("300308", "中际旭创"),
+        event("301001", "创业板样本"),
+        event("688256", "寒武纪"),
+        event("689009", "科创板样本"),
+        event("000001", "ST甲"),
+        event("600001", "主板甲", board="主板"),
+        event("002943", "主板乙"),
+    ]
+    settings = {
+        **mv.DEFAULT_SETTINGS,
+        "exclude_st": True,
+        "exclude_chinext": True,
+        "exclude_star": True,
+        "max_alerts_per_scan": 10,
+    }
+    result = mv._eligible_push_events(events, settings)
+    assert [item["symbol"] for item in result] == ["600001", "002943"]
+
+    # 排除项先于 max_alerts_per_scan 截断：关闭创业板/科创板后，不会占名额。
+    settings["max_alerts_per_scan"] = 2
+    result = mv._eligible_push_events(events, settings)
+    assert [item["symbol"] for item in result] == ["600001", "002943"]
+
+    no_chinext = {
+        **settings,
+        "max_alerts_per_scan": 10,
+        "exclude_st": False,
+        "exclude_star": False,
+        "exclude_chinext": True,
+    }
+    assert [item["symbol"] for item in mv._eligible_push_events(events, no_chinext)] == [
+        "688256", "689009", "000001", "600001", "002943",
+    ]
+    no_star = {
+        **settings,
+        "max_alerts_per_scan": 10,
+        "exclude_st": False,
+        "exclude_chinext": False,
+        "exclude_star": True,
+    }
+    assert [item["symbol"] for item in mv._eligible_push_events(events, no_star)][:2] == ["300308", "301001"]
+    # ST 以名称或事件标记判断，不依赖板块。
+    no_st = {
+        **settings,
+        "max_alerts_per_scan": 10,
+        "exclude_st": True,
+        "exclude_chinext": False,
+        "exclude_star": False,
+    }
+    assert "000001" not in [item["symbol"] for item in mv._eligible_push_events(events, no_st)]
+    flagged = [event("000002", "普通名", is_st=True)]
+    assert mv._eligible_push_events(flagged, no_st) == []
+
+    # 默认设置（只排除科创板）下，创业板和主板仍可推送，688/689 不推送。
+    defaults = {**mv.DEFAULT_SETTINGS, "max_alerts_per_scan": 10}
+    default_symbols = [
+        item["symbol"]
+        for item in mv._eligible_push_events(events, defaults)
+    ]
+    assert "688256" not in default_symbols
+    assert "689009" not in default_symbols
+    assert "300308" in default_symbols
+    assert "301001" in default_symbols
+    assert "600001" in default_symbols
+    # 事件显式带着 board 时也按 board 过滤，而不仅依赖代码前缀。
+    explicit = [event("000003", "显式板块", board="创业板")]
+    assert mv._eligible_push_events(explicit, {**defaults, "exclude_chinext": True}) == []
+
+
+def test_push_eligibility_filters_event_types_before_alert_cap():
+    def event(event_type: str, score: int, **extra) -> dict:
+        return {
+            "id": score,
+            "event_type": event_type,
+            "score": score,
+            "confirmed": True,
+            "is_muted": False,
+            **extra,
+        }
+
+    events = [
+        event("high_dive", 90),
+        event("straight_surge", 70),
+        event("weak_to_strong", 80),
+        event("volume_breakout", 90),
+    ]
+    settings = {
+        **mv.DEFAULT_SETTINGS,
+        "notify_event_types": ["straight_surge", "weak_to_strong"],
+        "max_alerts_per_scan": 1,
+    }
+    eligible = mv._eligible_push_events(events, settings)
+    assert [item["event_type"] for item in eligible] == ["straight_surge"]
+
+    settings["notify_event_types"] = ["straight_surge", "weak_to_strong", "high_dive"]
+    settings["max_alerts_per_scan"] = 3
+    eligible = mv._eligible_push_events(events, settings)
+    assert [item["event_type"] for item in eligible] == ["high_dive", "straight_surge", "weak_to_strong"]
+
+    # 旧调用方没有该字段时保持全选；显式清空则不推送。
+    legacy = {**mv.DEFAULT_SETTINGS, "max_alerts_per_scan": 3}
+    legacy.pop("notify_event_types")
+    assert len(mv._eligible_push_events(events, legacy)) == 3
+    assert mv._eligible_push_events(events, {**mv.DEFAULT_SETTINGS, "notify_event_types": []}) == []
+    rejected = [event("straight_surge", 50), event("straight_surge", 90, confirmed=False), event("straight_surge", 90, is_muted=True)]
+    assert mv._eligible_push_events(rejected, mv.DEFAULT_SETTINGS) == []
+    assert mv._eligible_push_events(events, {**mv.DEFAULT_SETTINGS, "notify": False}) == []
+
+
 def test_list_events_filters_st_chinext_and_counts(monkeypatch):
     engine = create_engine(
         "sqlite://",

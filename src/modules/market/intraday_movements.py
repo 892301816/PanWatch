@@ -44,7 +44,11 @@ EVENT_TYPES: dict[str, dict[str, str]] = {
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "notify": True,
+    "notify_event_types": list(EVENT_TYPES.keys()),
     "include_risk": True,
+    "exclude_st": False,
+    "exclude_chinext": False,
+    "exclude_star": True,
     "cooldown_minutes": 20,
     "notify_min_score": 60,
     "max_alerts_per_scan": 3,
@@ -60,7 +64,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 _INT_FIELDS = {"cooldown_minutes", "notify_min_score", "max_alerts_per_scan", "resonance_min_count"}
-_BOOL_FIELDS = {"enabled", "notify", "include_risk"}
+_BOOL_FIELDS = {
+    "enabled",
+    "notify",
+    "include_risk",
+    "exclude_st",
+    "exclude_chinext",
+    "exclude_star",
+}
 
 _SAMPLES: dict[str, deque[tuple[float, float, float, float]]] = {}
 _SCAN_IN_FLIGHT = False
@@ -179,7 +190,23 @@ def _normalize_settings(settings: dict[str, Any]) -> dict[str, Any]:
     out["weak_min_change_pct"] = max(0.0, min(10.0, float(out["weak_min_change_pct"])))
     out["breakout_min_change_pct"] = max(0.5, min(15.0, float(out["breakout_min_change_pct"])))
     out["breakout_min_vol_ratio"] = max(0.5, min(10.0, float(out["breakout_min_vol_ratio"])))
+    out["notify_event_types"] = _normalize_notify_event_types(out.get("notify_event_types"))
     return out
+
+
+def _normalize_notify_event_types(value: Any) -> list[str]:
+    """通知类型只接受已知事件；缺失/非法时保持旧版全选行为，显式 [] 表示不推送。"""
+    valid = list(EVENT_TYPES)
+    if value is None:
+        return valid
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return valid
+    selected = {str(item).strip() for item in items}
+    return [key for key in valid if key in selected]
 
 
 def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
@@ -1090,14 +1117,7 @@ async def _send_movement_pushes(events: list[dict[str, Any]], settings: dict[str
     """返回 (pushed_count, attempted_count)。仅推送已确认且评分达标的事件。"""
     if not settings.get("notify", True) or not events:
         return 0, 0
-    eligible = [
-        event
-        for event in events
-        if event.get("confirmed")
-        and int(event.get("score") or 0) >= int(settings.get("notify_min_score") or 60)
-        and not event.get("is_muted")
-    ]
-    eligible = eligible[: max(1, int(settings.get("max_alerts_per_scan") or 3))]
+    eligible = _eligible_push_events(events, settings)
     if not eligible:
         return 0, 0
     db = SessionLocal()
@@ -1155,6 +1175,41 @@ async def _send_movement_pushes(events: list[dict[str, Any]], settings: dict[str
     finally:
         db.close()
     return pushed, len(eligible)
+
+
+def _eligible_push_events(events: list[dict[str, Any]], settings: dict[str, Any]) -> list[dict[str, Any]]:
+    """按通知类型、板块排除、确认状态、评分与静音状态筛出本轮要推送的事件。"""
+    if not settings.get("notify", True) or not events:
+        return []
+    # 旧调用方可能没有该字段：保持全部类型；显式空列表表示全部关闭。
+    allowed = set(_normalize_notify_event_types(settings.get("notify_event_types")))
+    if not allowed:
+        return []
+    minimum_score = int(settings.get("notify_min_score") or 60)
+    eligible = [
+        event
+        for event in events
+        if event.get("confirmed")
+        and str(event.get("event_type") or "") in allowed
+        and not _excluded_by_board(event, settings)
+        and int(event.get("score") or 0) >= minimum_score
+        and not event.get("is_muted")
+    ]
+    return eligible[: max(1, int(settings.get("max_alerts_per_scan") or 3))]
+
+
+def _excluded_by_board(event: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """排除项和列表筛选一致：ST、创业板（300/301）、科创板（688/689）。"""
+    if settings.get("exclude_st") and (
+        event.get("is_st") or _is_st_name(event.get("name"))
+    ):
+        return True
+    board = event.get("board") or _board_of_symbol(event.get("symbol"))
+    if settings.get("exclude_chinext") and board == "创业板":
+        return True
+    if settings.get("exclude_star") and board == "科创板":
+        return True
+    return False
 
 
 async def scan_once(

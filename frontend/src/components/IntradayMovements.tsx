@@ -6,11 +6,23 @@ import { Button } from '@panwatch/base-ui/components/ui/button'
 import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import MovementIntradayChart from './MovementIntradayChart'
 import LeaderTags from './LeaderTags'
+import { PUSH_EVENT_TYPES, pushTypesSummary, selectedPushTypes, togglePushType } from './movementSettings'
+import {
+  exclusionPatchIfChanged,
+  legacyExclusionTarget,
+  legacyExclusionsPresent,
+  type ExclusionLegacyValues,
+  type ExclusionValues,
+} from './intradayExclusions'
 
 interface MovementSettings {
   enabled: boolean
   notify: boolean
+  notify_event_types?: string[]
   include_risk: boolean
+  exclude_st: boolean
+  exclude_chinext: boolean
+  exclude_star: boolean
   cooldown_minutes: number
   notify_min_score: number
   max_alerts_per_scan: number
@@ -117,6 +129,18 @@ const readFilterPreference = (key: string, fallback = false) => {
     return fallback
   }
 }
+const readExplicitFilterPreference = (key: string): boolean | null => {
+  try {
+    if (typeof window === 'undefined') return null
+    const value = window.localStorage.getItem(key)
+    if (value === '1') return true
+    if (value === '0') return false
+    return null
+  } catch {
+    return null
+  }
+}
+const EXCLUSIONS_MIGRATION_KEY = 'panwatch-intraday-excludes-global-v2'
 
 function SummaryCell({ label, value, valueClass = '' }: { label: string; value: ReactNode; valueClass?: string }) {
   return <div className="rounded-md bg-muted/20 px-2 py-1.5 min-w-0">
@@ -127,6 +151,17 @@ function SummaryCell({ label, value, valueClass = '' }: { label: string; value: 
 
 export default function IntradayMovements() {
   const sequence = useRef(0)
+  const initialExcludes = useRef<ExclusionValues>({
+    exclude_st: readFilterPreference('panwatch-intraday-exclude-st'),
+    exclude_chinext: readFilterPreference('panwatch-intraday-exclude-chinext'),
+    exclude_star: readFilterPreference('panwatch-intraday-exclude-star', true),
+  })
+  const legacyExcludes = useRef<ExclusionLegacyValues>({
+    exclude_st: readExplicitFilterPreference('panwatch-intraday-exclude-st'),
+    exclude_chinext: readExplicitFilterPreference('panwatch-intraday-exclude-chinext'),
+    exclude_star: readExplicitFilterPreference('panwatch-intraday-exclude-star'),
+  })
+  const exclusionsSynced = useRef(false)
   const [data, setData] = useState<MovementListResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -134,9 +169,9 @@ export default function IntradayMovements() {
   const [scope, setScope] = useState<'all' | 'watchlist' | 'position'>('all')
   const [eventType, setEventType] = useState('')
   const [unreadOnly, setUnreadOnly] = useState(false)
-  const [excludeSt, setExcludeSt] = useState(() => readFilterPreference('panwatch-intraday-exclude-st'))
-  const [excludeChiNext, setExcludeChiNext] = useState(() => readFilterPreference('panwatch-intraday-exclude-chinext'))
-  const [excludeStar, setExcludeStar] = useState(() => readFilterPreference('panwatch-intraday-exclude-star', true))
+  const [excludeSt, setExcludeSt] = useState(initialExcludes.current.exclude_st)
+  const [excludeChiNext, setExcludeChiNext] = useState(initialExcludes.current.exclude_chinext)
+  const [excludeStar, setExcludeStar] = useState(initialExcludes.current.exclude_star)
   const [date, setDate] = useState('')
   const [busyId, setBusyId] = useState<number | null>(null)
   const [scanning, setScanning] = useState(false)
@@ -193,8 +228,11 @@ export default function IntradayMovements() {
     window.setTimeout(() => setNotice(current => current === message ? '' : current), 5000)
   }
 
-  async function saveSettings(patch: Partial<MovementSettings>) {
-    if (!data || savingSettings) return
+  async function saveSettings(
+    patch: Partial<MovementSettings>,
+    options?: { silent?: boolean },
+  ): Promise<boolean> {
+    if (!data || savingSettings) return false
     setSavingSettings(true)
     setError('')
     try {
@@ -204,12 +242,78 @@ export default function IntradayMovements() {
       })
       setData(prev => prev ? { ...prev, settings: res.settings, status: res.status } : prev)
       setDraft(res.settings)
-      flash('规则已保存')
+      if (!options?.silent) flash('规则已保存')
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存规则失败')
+      return false
     } finally {
       setSavingSettings(false)
     }
+  }
+
+  useEffect(() => {
+    const serverSettings = data?.settings
+    if (!serverSettings || exclusionsSynced.current) return
+    exclusionsSynced.current = true
+    const server: ExclusionValues = {
+      exclude_st: Boolean(serverSettings.exclude_st),
+      exclude_chinext: Boolean(serverSettings.exclude_chinext),
+      exclude_star: Boolean(serverSettings.exclude_star),
+    }
+    let migrated = false
+    try {
+      migrated = window.localStorage.getItem(EXCLUSIONS_MIGRATION_KEY) === '1'
+    } catch {
+      migrated = false
+    }
+    const legacy = legacyExcludes.current
+    const useLegacy = !migrated && legacyExclusionsPresent(legacy)
+    const target = useLegacy ? legacyExclusionTarget(server, legacy) : server
+    setExcludeSt(target.exclude_st)
+    setExcludeChiNext(target.exclude_chinext)
+    setExcludeStar(target.exclude_star)
+    const patch = exclusionPatchIfChanged(server, target)
+    if (Object.keys(patch).length === 0) {
+      try {
+        window.localStorage.setItem(EXCLUSIONS_MIGRATION_KEY, '1')
+      } catch {
+        // 无 localStorage 时服务端设置仍是真相
+      }
+      return
+    }
+    // 旧版浏览器只把三个排除项留在 localStorage；首次升级时静默迁移到服务端，
+    // 迁移成功后用标记避免下次再用旧值覆盖用户之后在别处做的修改。
+    void saveSettings(patch, { silent: true }).then(ok => {
+      if (!ok) return
+      try {
+        window.localStorage.setItem(EXCLUSIONS_MIGRATION_KEY, '1')
+      } catch {
+        // 无 localStorage 时由服务端设置兜底
+      }
+    })
+  }, [data?.settings])
+
+  async function updateExclusions(patch: Partial<ExclusionValues>): Promise<boolean> {
+    if (!data || savingSettings) return false
+    const previous: ExclusionValues = {
+      exclude_st: excludeSt,
+      exclude_chinext: excludeChiNext,
+      exclude_star: excludeStar,
+    }
+    const next = { ...previous, ...patch }
+    setExcludeSt(next.exclude_st)
+    setExcludeChiNext(next.exclude_chinext)
+    setExcludeStar(next.exclude_star)
+    setData(prev => prev ? { ...prev, settings: { ...prev.settings, ...next } } : prev)
+    const ok = await saveSettings(patch)
+    if (!ok) {
+      setExcludeSt(previous.exclude_st)
+      setExcludeChiNext(previous.exclude_chinext)
+      setExcludeStar(previous.exclude_star)
+      setData(prev => prev ? { ...prev, settings: { ...prev.settings, ...previous } } : prev)
+    }
+    return ok
   }
 
   async function scanNow() {
@@ -278,11 +382,15 @@ export default function IntradayMovements() {
     setScope('all')
     setEventType('')
     setUnreadOnly(false)
-    setExcludeSt(false)
-    setExcludeChiNext(false)
-    setExcludeStar(false)
+    const patch: Partial<ExclusionValues> = {}
+    if (excludeSt) patch.exclude_st = false
+    if (excludeChiNext) patch.exclude_chinext = false
+    if (excludeStar) patch.exclude_star = false
+    if (Object.keys(patch).length > 0) void updateExclusions(patch)
   }
   const exclusionText = [excludeSt && '排除 ST', excludeChiNext && '排除创业板', excludeStar && '排除科创板'].filter(Boolean).join('、')
+  const selectedNotifyTypes = selectedPushTypes(settings?.notify_event_types)
+  const notifySummary = pushTypesSummary(settings?.notify_event_types)
 
   return (
     <div className="space-y-3">
@@ -330,6 +438,35 @@ export default function IntradayMovements() {
             <span>最近扫描 {fmtTime(status?.last_scan_at)}</span>
             <span title="直线拉升、放量突破和跳水依赖短窗历史采样；启动后约 3–6 分钟完成预热">采样 {status?.sample_symbols ?? 0} 只</span>
             {status?.last_error && <span className="text-amber-400">最近错误：{status.last_error}</span>}
+          </div>
+        )}
+
+        {settings && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/40 pt-2 text-[11px]" role="group" aria-label="消息推送事件类型">
+            <span className="mr-0.5 text-muted-foreground">推送异动</span>
+            {PUSH_EVENT_TYPES.map(([key, label]) => {
+              const active = selectedNotifyTypes.includes(key)
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  title={`${active ? '已开启' : '已关闭'}「${label}」推送；事件列表仍会记录全部异动`}
+                  disabled={savingSettings}
+                  onClick={() => void saveSettings({ notify_event_types: togglePushType(settings.notify_event_types, key) })}
+                  className={`rounded-md border px-2 py-1 text-[11px] transition disabled:opacity-60 ${
+                    active
+                      ? 'border-primary/60 bg-primary/15 text-primary'
+                      : 'border-border/60 text-muted-foreground hover:bg-accent'
+                  }`}
+                >
+                  {label}
+                </button>
+              )
+            })}
+            <span className="ml-auto text-[10px] text-muted-foreground">
+              {notifySummary} · 只影响推送，事件列表仍记录全部
+            </span>
           </div>
         )}
 
@@ -428,27 +565,30 @@ export default function IntradayMovements() {
             <button
               type="button"
               aria-pressed={excludeSt}
-              title="仅筛选当前列表，不改变扫描与推送"
-              onClick={() => setExcludeSt(value => !value)}
-              className={`rounded border px-2 py-1 transition ${excludeSt ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
+              disabled={savingSettings}
+              title="排除 ST：同时过滤事件列表和消息推送，不改变异动记录"
+              onClick={() => void updateExclusions({ exclude_st: !excludeSt })}
+              className={`rounded border px-2 py-1 transition disabled:opacity-50 ${excludeSt ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
             >
               排除 ST
             </button>
             <button
               type="button"
               aria-pressed={excludeChiNext}
-              title="仅筛选当前列表，不改变扫描与推送（300/301 开头）"
-              onClick={() => setExcludeChiNext(value => !value)}
-              className={`rounded border px-2 py-1 transition ${excludeChiNext ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
+              disabled={savingSettings}
+              title="排除创业板（300/301 开头）：同时过滤事件列表和消息推送"
+              onClick={() => void updateExclusions({ exclude_chinext: !excludeChiNext })}
+              className={`rounded border px-2 py-1 transition disabled:opacity-50 ${excludeChiNext ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
             >
               排除创业板
             </button>
             <button
               type="button"
               aria-pressed={excludeStar}
-              title="仅筛选当前列表，不改变扫描与推送（688/689 开头）"
-              onClick={() => setExcludeStar(value => !value)}
-              className={`rounded border px-2 py-1 transition ${excludeStar ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
+              disabled={savingSettings}
+              title="排除科创板（688/689 开头）：同时过滤事件列表和消息推送"
+              onClick={() => void updateExclusions({ exclude_star: !excludeStar })}
+              className={`rounded border px-2 py-1 transition disabled:opacity-50 ${excludeStar ? 'border-primary bg-primary/10 text-primary' : 'border-border/60 text-muted-foreground hover:bg-accent'}`}
             >
               排除科创板
             </button>
@@ -464,7 +604,10 @@ export default function IntradayMovements() {
         </div>
         <div className="mt-1.5 text-[10px] text-muted-foreground">
           {status?.last_summary || '首次扫描前会先积累采样；规则触发后立即显示，分钟 K 确认通过才会推送。'}
-          {hasActiveFilter && <span className="ml-2 text-primary/80">筛选只影响列表展示，不改扫描与推送。</span>}
+          {hasActiveFilter && (excludeSt || excludeChiNext || excludeStar) && (
+            <span className="ml-2 text-primary/80">排除项同时应用到列表与消息推送。</span>
+          )}
+          {hasActiveFilter && <span className="ml-2">范围 / 类型 / 未读筛选只影响当前列表。</span>}
           {data?.leader_tags_date && (
             <span className="ml-2">
               龙头标签：{data.leader_tags_date} 题材版图口径（连板 / 5日领涨 / 24h热榜人气）
